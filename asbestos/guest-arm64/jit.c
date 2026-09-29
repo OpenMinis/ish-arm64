@@ -564,6 +564,22 @@ static bool region_commit(size_t end) {
 }
 #endif
 
+// Failed reservations must not consume space: what is smaller still fits, and
+// region_used stays inside of the region, up to where jit_report() writes it.
+#define REGION_NONE SIZE_MAX
+static size_t region_reserve(size_t bytes, size_t limit) {
+    if (bytes > limit)
+        return REGION_NONE;
+    size_t aligned = (bytes + 15) & ~(size_t) 15;
+    size_t off = atomic_load_explicit(&region_used, memory_order_relaxed);
+    for (;;) {
+        if (off > limit || aligned > limit - off)
+            return REGION_NONE;
+        if (atomic_compare_exchange_weak(&region_used, &off, off + aligned))
+            return off;
+    }
+}
+
 #if ISH_JIT_FLUSH
 static size_t region_start;           // what the stubs take, kept by a flush
 static _Atomic bool flush_wanted;       // full: start over once no guest code runs
@@ -572,8 +588,8 @@ static _Atomic unsigned region_flushes;
 static size_t region_limit = REGION_SIZE;   // ISH_JIT_REGION_MB: less, to test flushes
 
 static uint8_t *region_alloc(size_t bytes) {
-    size_t off = atomic_fetch_add(&region_used, (bytes + 15) & ~(size_t) 15);
-    if (off + bytes > region_limit) {
+    size_t off = region_reserve(bytes, region_limit);
+    if (off == REGION_NONE) {
         region_full = true;
         // A recording keeps pointers to what it recorded: no flush then.
         if (region_start && !getenv("ISH_JIT_RECORD"))
@@ -588,8 +604,8 @@ bool jit_flush_pending(void) {
 }
 #else
 static uint8_t *region_alloc(size_t bytes) {
-    size_t off = atomic_fetch_add(&region_used, (bytes + 15) & ~(size_t) 15);
-    if (off + bytes > REGION_SIZE) {
+    size_t off = region_reserve(bytes, REGION_SIZE);
+    if (off == REGION_NONE) {
         region_full = true;
         return NULL;
     }
