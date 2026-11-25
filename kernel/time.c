@@ -476,6 +476,12 @@ int_t sys_timer_create(dword_t clock, addr_t sigevent_addr, addr_t timer_addr) {
     }
     if (sigev.method != SIGEV_SIGNAL_ && sigev.method != SIGEV_NONE_ && sigev.method != SIGEV_THREAD_ID_)
         return _EINVAL;
+    // [FIX-261031-04] A timer that sends a signal must name one iSH has
+    // (Linux: EINVAL unless 1..SIGRTMAX; iSH's table stops at NUM_SIGS - 1).
+    // The stored number is what posix_timer_callback hands to send_signal.
+    // SIGEV_NONE sends nothing, so its number is not looked at.
+    if (sigev.method != SIGEV_NONE_ && (sigev.signo < 1 || sigev.signo >= NUM_SIGS))
+        return _EINVAL;
 
     if (sigev.method == SIGEV_THREAD_ID_) {
         lock(&pids_lock);
@@ -531,11 +537,17 @@ int_t sys_timer_settime(dword_t timer_id, int_t flags, addr_t new_value_addr, ad
     struct itimerspec_ value;
     if (user_get(new_value_addr, value))
         return _EFAULT;
-    if (timer_id > TIMERS_MAX)
+    // [FIX-261031-04] Was `> TIMERS_MAX`: id TIMERS_MAX read one past the
+    // table. And a slot with no timer was dereferenced as if it had one.
+    if (timer_id >= TIMERS_MAX)
         return _EINVAL;
 
     lock(&current->group->lock);
     struct posix_timer *timer = &current->group->posix_timers[timer_id];
+    if (timer->timer == NULL) {
+        unlock(&current->group->lock);
+        return _EINVAL;
+    }
     struct timer_spec spec = timer_spec_to_real(value);
     struct timer_spec old_spec;
     if (flags & TIMER_ABSTIME_) {
@@ -603,6 +615,11 @@ int_t sys_timer_getoverrun(dword_t timer_id) {
 
 int_t sys_timer_delete(dword_t timer_id) {
     STRACE("timer_delete(%d)\n", timer_id);
+    // [FIX-261031-04] The id indexed posix_timers[] with no bound at all: a
+    // guest could read, then free and NULL out, a word of any host memory
+    // past the group.
+    if (timer_id >= TIMERS_MAX)
+        return _EINVAL;
     lock(&current->group->lock);
     struct posix_timer *timer = &current->group->posix_timers[timer_id];
     if (timer->timer == NULL) {

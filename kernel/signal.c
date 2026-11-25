@@ -32,6 +32,12 @@ static int signal_is_blockable(int sig) {
 #define SIGNAL_STOP 3
 
 static int signal_action(struct sighand *sighand, int sig) {
+    // [FIX-261031-04] action[] has NUM_SIGS entries: a number outside it would
+    // index past the array (on the iOS line a SIGBUS read action[0x40814800]).
+    // send_signal refuses such numbers first; this keeps any other caller
+    // from reading out of bounds.
+    if (sig < 1 || sig >= NUM_SIGS)
+        return SIGNAL_IGNORE;
     if (signal_is_blockable(sig)) {
         struct sigaction_ *action = &sighand->action[sig];
         if (action->handler == SIG_IGN_)
@@ -137,6 +143,10 @@ void deliver_signal(struct task *task, int sig, struct siginfo_ info) {
 void send_signal(struct task *task, int sig, struct siginfo_ info) {
     // signal zero is for testing whether a process exists
     if (sig == 0)
+        return;
+    // [FIX-261031-04] Not a signal number iSH has: dropped like signal zero
+    // (a POSIX timer's stored signal was the source on the iOS line).
+    if (sig < 0 || sig >= NUM_SIGS)
         return;
     if (task->zombie || task->exiting)
         return;
