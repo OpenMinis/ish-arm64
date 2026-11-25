@@ -7,6 +7,7 @@
 #include "util/timer.h"
 #include "kernel/calls.h"
 #include "kernel/task.h"
+#include "kernel/retire.h"
 #include "kernel/memory.h"
 #include "emu/tlb.h"
 
@@ -174,6 +175,32 @@ void task_destroy(struct task *task) {
 #ifdef _WIN32
 static void reap_self(void);
 #endif
+
+// [FIX-261114-33] Reaped thread groups, kept allocated for a while.
+//
+// iOS line field crash (Minis 1.16 (25), 2026-11-14): SIGABRT in
+// free(task->group) under wait4 - the free block next to the group had been
+// written to after its own free. struct task has been zeroed and freed late
+// since the leaked-thread fixes, for exactly this reason; struct tgroup was
+// freed at once, and a thread that outlives its group (the exit safety valve
+// leaves such threads running, on this line too) reaches it through
+// current->group and takes its lock - a write.
+//
+// The group is left as it is, not poisoned: a late user then finds valid
+// locks and fields and carries on to its own exit. What changes is that the
+// block is still ours. A write that arrives while it is retired is logged
+// with its offsets, which names the field and so the writer. (The iOS line
+// also counts it in /proc/ish/diag, which this line does not have.)
+static struct retire_ring retired_groups;
+
+void tgroup_retire(struct tgroup *group, pid_t_ pid) {
+    struct retire_report report;
+    retire_push(&retired_groups, group, sizeof(struct tgroup), (int) pid, &report);
+    if (!report.changed)
+        return;
+    printk("GROUP_LATE_WRITE pid=%d group=%p size=%zu changed=%zu bytes off=%zu..%zu\n",
+           report.tag, report.ptr, report.size, report.bytes, report.first, report.last);
+}
 
 static void task_run_tlb_cleanup(void *arg) {
 #ifdef GUEST_64BIT
