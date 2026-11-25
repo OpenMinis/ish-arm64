@@ -1,11 +1,14 @@
-// netfs — read-only filesystem served by host callbacks. See fs/netfs.h for
-// the contract; the design is docs/internal/network-mount-design.md §3-A in
-// the Minis app repository.
+// netfs — filesystem served by host callbacks, read-only or (when the host
+// says so) read-write. See fs/netfs.h for the contract; the design is
+// docs/internal/network-mount-design.md §3-A in the Minis app repository.
+#include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include "kernel/calls.h"
 #include "kernel/errno.h"
@@ -166,6 +169,48 @@ static int from_host(int err) {
     return err > 0 ? -err : err;
 }
 
+// MARK: - Writable switch
+
+// Whether the host lets this mount be written now. A Go call, so SIGUSR1 is
+// kept pending around it like around every host call (see call_begin).
+static bool mount_writable(struct mount *mount) {
+    struct netfs_host_ops ops;
+    if (!host_get(&ops) || ops.writable == NULL || mount_data(mount) == NULL)
+        return false;
+    sigset_t usr1, old;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &usr1, &old);
+    bool ok = ops.writable(mount_data(mount)->handle) != 0;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    return ok;
+}
+
+bool netfs_guard_should_abort(void) {
+    if (current == NULL)
+        return false;
+    return task_fatal_signal_pending(current);
+}
+
+// The host's delete confirmation for op on path (inside the mount). 0 to go
+// ahead, _EPERM when refused, _EINTR when the task is killed meanwhile.
+static int guard_check(struct mount *mount, int op, const char *path, bool is_dir) {
+    struct netfs_host_ops ops;
+    if (!host_get(&ops) || ops.guard == NULL)
+        return 0;
+    char guest[MAX_PATH];
+    if (snprintf(guest, sizeof(guest), "%s%s", mount->point, path) >= (int) sizeof(guest))
+        return _ENAMETOOLONG;
+    uint64_t ctx = (current != NULL && current->group != NULL) ? current->group->fs_context : 0;
+    int verdict = ops.guard(mount_data(mount)->handle, op, guest, is_dir, ctx);
+    NETFS_TRACE("guard op=%d %s -> %d", op, guest, verdict);
+    if (verdict >= 0)
+        return 0;
+    if (verdict == NETFS_GUARD_INTERRUPTED)
+        return _EINTR;
+    return _EPERM;
+}
+
 // MARK: - Attributes
 
 // FNV-1a over the path inside the mount: unique and stable within a mount,
@@ -182,12 +227,15 @@ static ino_t path_ino(const char *path) {
 }
 
 static void fill_stat(struct mount *mount, const char *path, const struct netfs_host_attr *attr,
-                      struct statbuf *stat) {
+                      bool writable, struct statbuf *stat) {
     memset(stat, 0, sizeof(*stat));
     stat->dev = mount_data(mount)->dev;
     stat->inode = path_ino(path);
     // Forced, whatever the server says: nothing here is ever executable.
-    stat->mode = attr->is_dir ? (S_IFDIR | 0555) : (S_IFREG | 0444);
+    if (writable)
+        stat->mode = attr->is_dir ? (S_IFDIR | 0755) : (S_IFREG | 0644);
+    else
+        stat->mode = attr->is_dir ? (S_IFDIR | 0555) : (S_IFREG | 0444);
     stat->nlink = attr->is_dir ? 2 : 1;
     stat->size = attr->is_dir ? 0 : attr->size;
     stat->blksize = 4096;
@@ -271,20 +319,126 @@ struct netfs_file {
     struct netfs_host_dirent *entries;
     size_t count;
     size_t pos;
+    bool writable; // the mount, as it was at open (for fstat's mode)
+
+    // [FEAT-261125-NETMOUNT-RW] Opened for writing: the content lives in
+    // stage_fd (an unlinked local file) and goes up whole on close / fsync.
+    int stage_fd;   // -1 when not writing
+    int accmode;    // O_RDONLY_ / O_WRONLY_ / O_RDWR_
+    bool dirty;     // stage differs from the server
+    struct netfs_host_expect expect;
 };
 
 extern const struct fd_ops netfs_fdops;
 
+// An unlinked temp file in $TMPDIR: nothing is left behind, whatever
+// happens to the process.
+static int stage_create(void) {
+    const char *dir = getenv("TMPDIR");
+    if (dir == NULL || dir[0] == '\0')
+        dir = "/tmp";
+    char tmpl[MAX_PATH];
+    size_t len = strlen(dir);
+    if (snprintf(tmpl, sizeof(tmpl), "%s%snetfs-stage-XXXXXX", dir, (len > 0 && dir[len - 1] == '/') ? "" : "/")
+            >= (int) sizeof(tmpl))
+        return _ENAMETOOLONG;
+    int fd = mkstemp(tmpl);
+    if (fd < 0)
+        return errno_map();
+    unlink(tmpl);
+    return fd;
+}
+
+static int64_t stage_size(struct netfs_file *file) {
+    struct stat st;
+    if (fstat(file->stage_fd, &st) < 0)
+        return errno_map();
+    return st.st_size;
+}
+
+// Uploads the staging file if it changed. Not while the task is being
+// killed: a cut-off copy must not replace the server's file.
+static int stage_flush(struct mount *mount, struct netfs_file *file) {
+    if (file->stage_fd < 0 || !file->dirty)
+        return 0;
+    struct netfs_host_ops ops;
+    if (!host_get(&ops) || ops.put == NULL)
+        return _ENOTCONN;
+    int64_t size = stage_size(file);
+    if (size < 0)
+        return (int) size;
+    struct host_call c;
+    int err = call_begin(&c, "put", file->path);
+    if (err < 0)
+        return err;
+    struct netfs_host_attr out = {0};
+    err = from_host(ops.put(mount_data(mount)->handle, file->path, file->stage_fd, (uint64_t) size,
+                            &file->expect, c.id, budget_key(), &out));
+    call_end(&c, err);
+    if (err < 0)
+        return err;
+    file->dirty = false;
+    file->attr = out;
+    file->attr.is_dir = false;
+    file->expect = (struct netfs_host_expect) {
+        .check = 1, .exists = 1, .size = out.size, .mtime_sec = out.mtime_sec, .mtime_nsec = out.mtime_nsec,
+    };
+    return 0;
+}
+
+static void stage_close(struct netfs_file *file) {
+    if (file->stage_fd >= 0)
+        close(file->stage_fd);
+    file->stage_fd = -1;
+}
+
+// Fills a fresh staging file with the server's copy of path; *attr becomes
+// the version fetched (what a later put expects to find).
+static int stage_fetch(struct mount *mount, const char *path, int stage_fd, struct netfs_host_attr *attr) {
+    struct netfs_host_ops ops;
+    if (!host_get(&ops) || ops.fetch == NULL)
+        return _ENOTCONN;
+    struct host_call c;
+    int err = call_begin(&c, "fetch", path);
+    if (err < 0)
+        return err;
+    struct netfs_host_attr out = {0};
+    err = from_host(ops.fetch(mount_data(mount)->handle, path, stage_fd, NETFS_STAGE_FETCH_LIMIT,
+                              c.id, budget_key(), &out));
+    call_end(&c, err);
+    if (err < 0)
+        return err;
+    *attr = out;
+    attr->is_dir = false;
+    return 0;
+}
+
+static struct fd *netfs_open_for_write(struct mount *mount, const char *path, int flags);
+
 static struct fd *netfs_fs_open(struct mount *mount, const char *path, int flags, int UNUSED(mode)) {
-    if ((flags & O_ACCMODE_) != O_RDONLY_ || (flags & (O_CREAT_ | O_TRUNC_)))
-        return ERR_PTR(_EROFS);
+    if ((flags & O_ACCMODE_) != O_RDONLY_ || (flags & O_TRUNC_)) {
+        if (!mount_writable(mount))
+            return ERR_PTR(_EROFS);
+        return netfs_open_for_write(mount, path, flags);
+    }
+    bool create = (flags & O_CREAT_) != 0;
     struct netfs_file *file = calloc(1, sizeof(*file));
     if (file == NULL)
         return ERR_PTR(_ENOMEM);
+    file->stage_fd = -1;
+    file->accmode = O_RDONLY_;
     strncpy(file->path, path, sizeof(file->path) - 1);
     int err = host_stat(mount, path, &file->attr);
+    if (create && (err == _ENOENT || (err == 0 && (flags & O_EXCL_)))) {
+        // O_RDONLY | O_CREAT creates the file: a write.
+        free(file);
+        if (!mount_writable(mount))
+            return ERR_PTR(_EROFS);
+        return netfs_open_for_write(mount, path, flags);
+    }
     if (err < 0)
         goto fail;
+    file->writable = mount_writable(mount);
     if (file->attr.is_dir) {
         struct netfs_host_ops ops;
         if (!host_get(&ops)) {
@@ -327,18 +481,100 @@ fail:
     return ERR_PTR(err);
 }
 
+// [FEAT-261125-NETMOUNT-RW] A file opened for writing (the mount is
+// writable): staged locally, uploaded on close / fsync.
+static struct fd *netfs_open_for_write(struct mount *mount, const char *path, int flags) {
+    struct netfs_file *file = calloc(1, sizeof(*file));
+    if (file == NULL)
+        return ERR_PTR(_ENOMEM);
+    file->stage_fd = -1;
+    file->writable = true;
+    file->accmode = flags & O_ACCMODE_;
+    strncpy(file->path, path, sizeof(file->path) - 1);
+    int err = host_stat(mount, path, &file->attr);
+    bool exists = err == 0;
+    if (err < 0 && !(err == _ENOENT && (flags & O_CREAT_)))
+        goto fail;
+    if (exists && (flags & O_CREAT_) && (flags & O_EXCL_)) {
+        err = _EEXIST;
+        goto fail;
+    }
+    if (exists && file->attr.is_dir) {
+        err = _EISDIR;
+        goto fail;
+    }
+    if (path[0] == '\0') {
+        err = _EISDIR;
+        goto fail;
+    }
+    file->stage_fd = stage_create();
+    if (file->stage_fd < 0) {
+        err = file->stage_fd;
+        file->stage_fd = -1;
+        goto fail;
+    }
+    if (exists) {
+        file->expect = (struct netfs_host_expect) {
+            .check = 1, .exists = 1, .size = file->attr.size,
+            .mtime_sec = file->attr.mtime_sec, .mtime_nsec = file->attr.mtime_nsec,
+        };
+        if (!(flags & O_TRUNC_) && file->attr.size > 0) {
+            // Changing part of the file or appending: start from its content.
+            err = stage_fetch(mount, path, file->stage_fd, &file->attr);
+            if (err < 0)
+                goto fail;
+            file->expect.size = file->attr.size;
+            file->expect.mtime_sec = file->attr.mtime_sec;
+            file->expect.mtime_nsec = file->attr.mtime_nsec;
+        }
+    } else {
+        // A new file: it must still not exist when it goes up.
+        file->expect = (struct netfs_host_expect) {.check = 1, .exists = 0};
+        memset(&file->attr, 0, sizeof(file->attr));
+        file->attr.mtime_sec = (int64_t) time(NULL);
+    }
+    // Created or truncated: that alone changes the server's file.
+    file->dirty = !exists || (flags & O_TRUNC_);
+    if (flags & O_TRUNC_)
+        file->attr.size = 0;
+    struct fd *fd = fd_create(&netfs_fdops);
+    if (fd == NULL) {
+        err = _ENOMEM;
+        goto fail;
+    }
+    fd->fs_data = file;
+    fd->inode = inode_get(mount, path_ino(path));
+    if (fd->inode == NULL) {
+        fd_close(fd);
+        return ERR_PTR(_ENOMEM);
+    }
+    NETFS_TRACE("open-write %s ok fd=%p exists=%d trunc=%d", path, (void *) fd, exists, (flags & O_TRUNC_) != 0);
+    return fd;
+fail:
+    NETFS_TRACE("open-write %s failed err=%d", path, err);
+    stage_close(file);
+    free(file);
+    return ERR_PTR(err);
+}
+
 static int netfs_fs_stat(struct mount *mount, const char *path, struct statbuf *stat) {
     struct netfs_host_attr attr;
     int err = host_stat(mount, path, &attr);
     if (err < 0)
         return err;
-    fill_stat(mount, path, &attr, stat);
+    fill_stat(mount, path, &attr, mount_writable(mount), stat);
     return 0;
 }
 
 static int netfs_fs_fstat(struct fd *fd, struct statbuf *stat) {
     struct netfs_file *file = fd->fs_data;
-    fill_stat(fd->mount, file->path, &file->attr, stat);
+    struct netfs_host_attr attr = file->attr;
+    if (file->stage_fd >= 0) {
+        int64_t size = stage_size(file);
+        if (size >= 0)
+            attr.size = (uint64_t) size;
+    }
+    fill_stat(fd->mount, file->path, &attr, file->writable, stat);
     return 0;
 }
 
@@ -348,13 +584,180 @@ static int netfs_fs_getpath(struct fd *fd, char *buf) {
     return 0;
 }
 
-static int netfs_rofs_path(struct mount *UNUSED(m), const char *UNUSED(p)) { return _EROFS; }
-static int netfs_rofs_2path(struct mount *UNUSED(m), const char *UNUSED(a), const char *UNUSED(b)) { return _EROFS; }
-static int netfs_rofs_mkdir(struct mount *UNUSED(m), const char *UNUSED(p), mode_t_ UNUSED(mode)) { return _EROFS; }
-static int netfs_rofs_mknod(struct mount *UNUSED(m), const char *UNUSED(p), mode_t_ UNUSED(mode), dev_t_ UNUSED(dev)) { return _EROFS; }
-static int netfs_rofs_setattr(struct mount *UNUSED(m), const char *UNUSED(p), struct attr UNUSED(a)) { return _EROFS; }
-static int netfs_rofs_fsetattr(struct fd *UNUSED(fd), struct attr UNUSED(a)) { return _EROFS; }
-static int netfs_rofs_utime(struct mount *UNUSED(m), const char *UNUSED(p), struct timespec UNUSED(a), struct timespec UNUSED(b)) { return _EROFS; }
+// MARK: - Changes by path [FEAT-261125-NETMOUNT-RW]
+//
+// Read-only mount: EROFS, as before. Writable: the host does it; deletes
+// and replacements ask guard() first.
+
+typedef int (*host_path_op)(uint64_t handle, const char *path, uint64_t call, uint64_t budget_key);
+
+static int host_change(struct mount *mount, const char *op, const char *path, host_path_op fn) {
+    if (fn == NULL)
+        return _EPERM;
+    struct host_call c;
+    int err = call_begin(&c, op, path);
+    if (err < 0)
+        return err;
+    err = from_host(fn(mount_data(mount)->handle, path, c.id, budget_key()));
+    call_end(&c, err);
+    return err;
+}
+
+static int netfs_fs_unlink(struct mount *mount, const char *path) {
+    if (!mount_writable(mount))
+        return _EROFS;
+    struct netfs_host_attr attr;
+    int err = host_stat(mount, path, &attr);
+    if (err < 0)
+        return err;
+    if (attr.is_dir)
+        return _EISDIR;
+    if ((err = guard_check(mount, NETFS_GUARD_OP_UNLINK, path, false)) < 0)
+        return err;
+    struct netfs_host_ops ops;
+    if (!host_get(&ops))
+        return _ENOTCONN;
+    return host_change(mount, "unlink", path, ops.unlink);
+}
+
+static int netfs_fs_rmdir(struct mount *mount, const char *path) {
+    if (!mount_writable(mount))
+        return _EROFS;
+    if (path[0] == '\0')
+        return _EBUSY;
+    struct netfs_host_attr attr;
+    int err = host_stat(mount, path, &attr);
+    if (err < 0)
+        return err;
+    if (!attr.is_dir)
+        return _ENOTDIR;
+    if ((err = guard_check(mount, NETFS_GUARD_OP_RMDIR, path, true)) < 0)
+        return err;
+    struct netfs_host_ops ops;
+    if (!host_get(&ops))
+        return _ENOTCONN;
+    return host_change(mount, "rmdir", path, ops.rmdir);
+}
+
+static int netfs_fs_mkdir(struct mount *mount, const char *path, mode_t_ UNUSED(mode)) {
+    if (!mount_writable(mount))
+        return _EROFS;
+    struct netfs_host_ops ops;
+    if (!host_get(&ops))
+        return _ENOTCONN;
+    return host_change(mount, "mkdir", path, ops.mkdir);
+}
+
+static int netfs_fs_rename(struct mount *mount, const char *src, const char *dst) {
+    if (!mount_writable(mount))
+        return _EROFS;
+    struct netfs_host_attr from, to;
+    int err = host_stat(mount, src, &from);
+    if (err < 0)
+        return err;
+    err = host_stat(mount, dst, &to);
+    if (err == 0) {
+        // The destination is what gets lost.
+        if ((err = guard_check(mount, NETFS_GUARD_OP_REPLACE, dst, to.is_dir)) < 0)
+            return err;
+    } else if (err != _ENOENT) {
+        return err;
+    }
+    struct netfs_host_ops ops;
+    if (!host_get(&ops) || ops.rename == NULL)
+        return _ENOTCONN;
+    struct host_call c;
+    err = call_begin(&c, "rename", src);
+    if (err < 0)
+        return err;
+    err = from_host(ops.rename(mount_data(mount)->handle, src, dst, c.id, budget_key()));
+    call_end(&c, err);
+    return err;
+}
+
+// truncate(path, size): staged like an open for writing.
+static int netfs_truncate_path(struct mount *mount, const char *path, off_t_ size) {
+    if (size < 0)
+        return _EINVAL;
+    struct netfs_file file = {.stage_fd = -1, .writable = true, .accmode = O_WRONLY_};
+    strncpy(file.path, path, sizeof(file.path) - 1);
+    int err = host_stat(mount, path, &file.attr);
+    if (err < 0)
+        return err;
+    if (file.attr.is_dir)
+        return _EISDIR;
+    if (file.attr.size == (uint64_t) size)
+        return 0;
+    file.stage_fd = stage_create();
+    if (file.stage_fd < 0)
+        return file.stage_fd;
+    file.expect = (struct netfs_host_expect) {
+        .check = 1, .exists = 1, .size = file.attr.size,
+        .mtime_sec = file.attr.mtime_sec, .mtime_nsec = file.attr.mtime_nsec,
+    };
+    if (size > 0 && file.attr.size > 0) {
+        err = stage_fetch(mount, path, file.stage_fd, &file.attr);
+        if (err < 0)
+            goto out;
+        file.expect.size = file.attr.size;
+        file.expect.mtime_sec = file.attr.mtime_sec;
+        file.expect.mtime_nsec = file.attr.mtime_nsec;
+    }
+    if (ftruncate(file.stage_fd, size) < 0) {
+        err = errno_map();
+        goto out;
+    }
+    file.dirty = true;
+    err = stage_flush(mount, &file);
+out:
+    stage_close(&file);
+    return err;
+}
+
+static int netfs_fs_setattr(struct mount *mount, const char *path, struct attr attr) {
+    if (!mount_writable(mount))
+        return _EROFS;
+    if (attr.type == attr_size)
+        return netfs_truncate_path(mount, path, attr.size);
+    // Owner and mode are not the server's to keep: accepted and ignored, so
+    // cp -p and tar do not fail.
+    return 0;
+}
+
+static int netfs_fs_fsetattr(struct fd *fd, struct attr attr) {
+    struct netfs_file *file = fd->fs_data;
+    if (!file->writable || !mount_writable(fd->mount))
+        return _EROFS;
+    if (attr.type != attr_size)
+        return 0;
+    if (attr.size < 0)
+        return _EINVAL;
+    if (file->stage_fd < 0)
+        return _EINVAL; // ftruncate on a read-only descriptor
+    if (ftruncate(file->stage_fd, attr.size) < 0)
+        return errno_map();
+    file->dirty = true;
+    return 0;
+}
+
+static int netfs_fs_utime(struct mount *mount, const char *path, struct timespec UNUSED(a), struct timespec UNUSED(b)) {
+    // The server sets modification times itself: on an existing file this
+    // is accepted and ignored, so `touch` does not fail. A missing file must
+    // say ENOENT - busybox touch creates the file only after utimensat says
+    // so.
+    if (!mount_writable(mount))
+        return _EROFS;
+    struct netfs_host_attr attr;
+    return host_stat(mount, path, &attr);
+}
+
+// No links, symlinks or device nodes on a network disk.
+static int netfs_fs_2path_unsupported(struct mount *mount, const char *UNUSED(a), const char *UNUSED(b)) {
+    return mount_writable(mount) ? _EPERM : _EROFS;
+}
+static int netfs_fs_mknod(struct mount *mount, const char *UNUSED(p), mode_t_ UNUSED(mode), dev_t_ UNUSED(dev)) {
+    return mount_writable(mount) ? _EPERM : _EROFS;
+}
 
 const struct fs_ops netfs = {
     .name = "netfs", .magic = NETFS_MAGIC,
@@ -364,18 +767,18 @@ const struct fs_ops netfs = {
     .open = netfs_fs_open,
     // No readlink: there are no symlinks here, and path_normalize skips the
     // call per component when it is NULL.
-    .link = netfs_rofs_2path,
-    .unlink = netfs_rofs_path,
-    .rmdir = netfs_rofs_path,
-    .rename = netfs_rofs_2path,
-    .symlink = netfs_rofs_2path,
-    .mknod = netfs_rofs_mknod,
-    .mkdir = netfs_rofs_mkdir,
+    .link = netfs_fs_2path_unsupported,
+    .unlink = netfs_fs_unlink,
+    .rmdir = netfs_fs_rmdir,
+    .rename = netfs_fs_rename,
+    .symlink = netfs_fs_2path_unsupported,
+    .mknod = netfs_fs_mknod,
+    .mkdir = netfs_fs_mkdir,
     .stat = netfs_fs_stat,
     .fstat = netfs_fs_fstat,
-    .setattr = netfs_rofs_setattr,
-    .fsetattr = netfs_rofs_fsetattr,
-    .utime = netfs_rofs_utime,
+    .setattr = netfs_fs_setattr,
+    .fsetattr = netfs_fs_fsetattr,
+    .utime = netfs_fs_utime,
     .getpath = netfs_fs_getpath,
 };
 
@@ -387,6 +790,12 @@ static ssize_t netfs_pread(struct fd *fd, void *buf, size_t size, off_t off) {
         return _EISDIR;
     if (off < 0)
         return _EINVAL;
+    if (file->stage_fd >= 0) {
+        if (file->accmode == O_WRONLY_)
+            return _EBADF;
+        ssize_t n = pread(file->stage_fd, buf, size, off);
+        return n < 0 ? errno_map() : n;
+    }
     if ((uint64_t) off >= file->attr.size || size == 0)
         return 0;
     struct netfs_host_ops ops;
@@ -405,6 +814,45 @@ static ssize_t netfs_pread(struct fd *fd, void *buf, size_t size, off_t off) {
     return (ssize_t) (n > size ? size : n);
 }
 
+// [FEAT-261125-NETMOUNT-RW] Writes go to the staging file.
+static ssize_t netfs_pwrite(struct fd *fd, const void *buf, size_t size, off_t off) {
+    struct netfs_file *file = fd->fs_data;
+    if (file->stage_fd < 0 || file->accmode == O_RDONLY_)
+        return _EBADF;
+    if (off < 0)
+        return _EINVAL;
+    ssize_t n = pwrite(file->stage_fd, buf, size, off);
+    if (n < 0)
+        return errno_map();
+    if (n > 0)
+        file->dirty = true;
+    return n;
+}
+
+static ssize_t netfs_write(struct fd *fd, const void *buf, size_t size) {
+    struct netfs_file *file = fd->fs_data;
+    if (file->stage_fd < 0 || file->accmode == O_RDONLY_)
+        return _EBADF;
+    off_t off = fd->offset;
+    if (fd->flags & O_APPEND_) {
+        int64_t end = stage_size(file);
+        if (end < 0)
+            return (ssize_t) end;
+        off = (off_t) end;
+    }
+    ssize_t n = netfs_pwrite(fd, buf, size, off);
+    if (n > 0)
+        fd->offset = off + n;
+    return n;
+}
+
+static int netfs_fsync(struct fd *fd) {
+    struct netfs_file *file = fd->fs_data;
+    if (file == NULL || file->stage_fd < 0)
+        return 0;
+    return stage_flush(fd->mount, file);
+}
+
 static off_t_ netfs_lseek(struct fd *fd, off_t_ off, int whence) {
     struct netfs_file *file = fd->fs_data;
     if (file->attr.is_dir) {
@@ -414,7 +862,14 @@ static off_t_ netfs_lseek(struct fd *fd, off_t_ off, int whence) {
         file->pos = (size_t) off;
         return off;
     }
-    int err = generic_seek(fd, off, whence, file->attr.size);
+    uint64_t size = file->attr.size;
+    if (file->stage_fd >= 0) {
+        int64_t staged = stage_size(file);
+        if (staged < 0)
+            return (off_t_) staged;
+        size = (uint64_t) staged;
+    }
+    int err = generic_seek(fd, off, whence, size);
     if (err < 0)
         return err;
     return fd->offset;
@@ -458,7 +913,13 @@ static int netfs_close(struct fd *fd) {
     struct netfs_file *file = fd->fs_data;
     if (file == NULL)
         return 0;
-    NETFS_TRACE("close %s fd=%p", file->path, (void *) fd);
+    NETFS_TRACE("close %s fd=%p dirty=%d", file->path, (void *) fd, file->dirty);
+    // [FEAT-261125-NETMOUNT-RW] The upload happens here; its error is
+    // close()'s (call_begin skips it when the task is being killed).
+    int err = 0;
+    if (file->stage_fd >= 0 && fd->mount != NULL)
+        err = stage_flush(fd->mount, file);
+    stage_close(file);
     if (file->entries != NULL) {
         struct netfs_host_ops ops;
         if (host_get(&ops))
@@ -468,11 +929,14 @@ static int netfs_close(struct fd *fd) {
     }
     free(file);
     fd->fs_data = NULL;
-    return 0;
+    return err;
 }
 
 const struct fd_ops netfs_fdops = {
     .pread = netfs_pread,
+    .write = netfs_write,
+    .pwrite = netfs_pwrite,
+    .fsync = netfs_fsync,
     .poll = netfs_poll,
     .lseek = netfs_lseek,
     .readdir = netfs_readdir,
@@ -484,9 +948,27 @@ const struct fd_ops netfs_fdops = {
 
 // MARK: - Mounting from the host
 
-int netfs_mount(const char *point, const char *source, const char *options) {
+int netfs_mount(const char *point, const char *source, const char *options, bool writable) {
     lock(&mounts_lock);
-    int err = do_mount(&netfs, source, point, options ? options : "", MS_READONLY_);
+    int err = do_mount(&netfs, source, point, options ? options : "", writable ? 0 : MS_READONLY_);
+    unlock(&mounts_lock);
+    return err;
+}
+
+int netfs_set_readonly(const char *point, bool readonly) {
+    lock(&mounts_lock);
+    int err = _ENOENT;
+    struct mount *m;
+    list_for_each_entry(&mounts, m, mounts) {
+        if (m->fs == &netfs && strcmp(m->point, point) == 0) {
+            if (readonly)
+                m->flags |= MS_READONLY_;
+            else
+                m->flags &= ~MS_READONLY_;
+            err = 0;
+            break;
+        }
+    }
     unlock(&mounts_lock);
     return err;
 }

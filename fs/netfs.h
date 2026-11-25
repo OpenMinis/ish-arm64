@@ -6,7 +6,8 @@
 #include <stdint.h>
 
 // ============================================================================
-// netfs — a read-only filesystem served by host callbacks
+// netfs — a filesystem served by host callbacks (read-only, or read-write
+// when the host says the mount is writable)
 // ============================================================================
 //
 // iSH knows nothing about networks, protocols or caches. The host (the app
@@ -15,9 +16,12 @@
 //   - paths: the mount point is stripped, the host gets "" for the mount root
 //     and "/a/b" below it;
 //   - inodes: st_ino is a 64-bit hash of that path, st_dev one value per mount;
-//   - permissions are forced: directories 0555, files 0444 — never an x bit,
-//     so nothing on a netfs mount can be executed (and mmap is not offered);
-//   - every write-type operation returns EROFS;
+//   - permissions are forced: directories 0555, files 0444 (0755 / 0644 on
+//     a writable mount) — never an x bit, so nothing on a netfs mount can be
+//     executed (and mmap is not offered);
+//   - while the host's writable() says no, every write-type operation
+//     returns EROFS; otherwise writes go to a local staging file and the
+//     whole file is handed to put() on close / fsync (see "Writes" below);
 //   - status: /proc/mounts lists netfs mounts, /proc/fs/netfs/<name> shows
 //     the host's status text, netfs_log_transition() writes a dmesg line.
 //
@@ -51,6 +55,20 @@
 //              host OS numbering.
 //   status:    for /proc reads; must not block (serve a snapshot).
 //
+// --- Writes (FEAT-261125-NETMOUNT-RW) ---
+//   A file opened for writing is staged in an unlinked local temp file
+//   ($TMPDIR): O_TRUNC / a new file start empty, anything else first gets
+//   the whole file through fetch(). Reads and writes of that fd go to the
+//   staging file; close() and fsync() upload it with put() when it changed.
+//   put() gets what the guest saw at open (expect) and refuses with ESTALE
+//   when the server's copy changed since - nothing is overwritten then.
+//   A task with a fatal signal pending does not upload at close: a killed
+//   `cp` leaves the server's file as it was. unlink / rmdir / rename onto
+//   an existing name first ask guard() (the host's delete confirmation) and
+//   fail with EPERM when it refuses, EINTR when the task is killed while
+//   waiting. guard runs on the guest thread with no iSH lock and no SIGUSR1
+//   block; while it waits it must poll netfs_guard_should_abort().
+//
 // ABI: abi must be NETFS_HOST_ABI and size sizeof(struct netfs_host_ops) or
 // larger; fields are only ever appended.
 // ============================================================================
@@ -71,6 +89,25 @@ struct netfs_host_dirent {
     struct netfs_host_attr attr;
 };
 
+// What a writer saw of the file when it opened it. check == 0: overwrite
+// unconditionally.
+struct netfs_host_expect {
+    int32_t check;
+    int32_t exists;
+    uint64_t size;
+    int64_t mtime_sec;
+    int32_t mtime_nsec;
+};
+
+// guard() operations and answers: the values of fs/fake.h's delete guard.
+#define NETFS_GUARD_OP_UNLINK  1
+#define NETFS_GUARD_OP_RMDIR   2
+#define NETFS_GUARD_OP_REPLACE 3   // rename onto an existing destination
+#define NETFS_GUARD_DENY        (-1)
+#define NETFS_GUARD_INTERRUPTED (-2)
+// Largest file fetched into a staging file to change part of it (EFBIG).
+#define NETFS_STAGE_FETCH_LIMIT (1ULL << 30)
+
 struct netfs_host_ops {
     uint32_t abi;
     uint32_t size;
@@ -87,6 +124,26 @@ struct netfs_host_ops {
                 uint64_t call, uint64_t budget_key, size_t *out_n);
     void (*cancel)(uint64_t call);
     int (*status)(uint64_t handle, char *buf, size_t size);
+
+    // ---- appended: writes (FEAT-261125-NETMOUNT-RW) ----
+    // 1 when the mount accepts writes now, 0 otherwise. Must not block.
+    int (*writable)(uint64_t handle);
+    // Upload size bytes of fd (read from offset 0, with pread) as path; on
+    // success *out is the file as the server now has it.
+    int (*put)(uint64_t handle, const char *path, int fd, uint64_t size,
+               const struct netfs_host_expect *expect, uint64_t call, uint64_t budget_key,
+               struct netfs_host_attr *out);
+    // Download the whole of path into fd from offset 0 (limit: EFBIG above).
+    int (*fetch)(uint64_t handle, const char *path, int fd, uint64_t limit,
+                 uint64_t call, uint64_t budget_key, struct netfs_host_attr *out);
+    int (*mkdir)(uint64_t handle, const char *path, uint64_t call, uint64_t budget_key);
+    int (*unlink)(uint64_t handle, const char *path, uint64_t call, uint64_t budget_key);
+    int (*rmdir)(uint64_t handle, const char *path, uint64_t call, uint64_t budget_key);
+    int (*rename)(uint64_t handle, const char *src, const char *dst, uint64_t call, uint64_t budget_key);
+    // Delete confirmation before op on guest_path (the full guest path).
+    // Returns >= 0 to go ahead, NETFS_GUARD_DENY or NETFS_GUARD_INTERRUPTED.
+    // May block; NULL = never asks.
+    int (*guard)(uint64_t handle, int op, const char *guest_path, bool is_dir, uint64_t fs_context);
 };
 
 // Register the callbacks (copied). Returns 0, or _EINVAL on an ABI mismatch.
@@ -97,8 +154,14 @@ int netfs_set_host_ops(const struct netfs_host_ops *ops);
 // e.g. "/var/minis/mounts/nas"; its directory must already exist in the
 // filesystem above so it shows up in listings. source is shown in
 // /proc/mounts (no credentials!), options in its option column.
-int netfs_mount(const char *point, const char *source, const char *options);
+// writable: the mount starts out read-write in /proc/mounts (what the guest
+// may do is still decided per call by the host's writable()).
+int netfs_mount(const char *point, const char *source, const char *options, bool writable);
 int netfs_umount(const char *point);
+// The "ro" / "rw" flag /proc/mounts shows, after the user flipped the
+// switch (writes themselves follow writable() at once). _ENOENT when point
+// is not a netfs mount.
+int netfs_set_readonly(const char *point, bool readonly);
 
 // Write one line to the kernel log (dmesg), prefixed "netfs: ". The host
 // calls this on state changes only. Safe from any thread.
@@ -108,6 +171,10 @@ struct task;
 // For kernel/signal.c: called when `task` gets a fatal signal while it is in
 // a netfs host call.
 void netfs_cancel_task_call(struct task *task);
+
+// For a guard() that waits: the calling guest task is to die (fatal signal
+// pending), so the wait must end with NETFS_GUARD_INTERRUPTED.
+bool netfs_guard_should_abort(void);
 
 extern const struct fs_ops netfs;
 
