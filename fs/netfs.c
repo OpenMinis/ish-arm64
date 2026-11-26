@@ -104,8 +104,23 @@ struct host_call {
     uint64_t started_ms;
 };
 
-// Returns _EINTR (and sets nothing up) when the thread already has a fatal
-// signal pending: one cancelled call must not be followed by a fresh,
+// Whether the task is being killed, as opposed to exiting on its own.
+// exit()/exit_group() also set doing_group_exit and queue SIGKILL to every
+// thread of the group - the caller included - so task_fatal_signal_pending
+// is true for a plain exit too. The exit status tells them apart: a signal
+// death leaves the signal in its low 7 bits, exit(n) leaves them 0. Without
+// this a file the process never closed itself - `(cmd) > f`, `a | b > f` -
+// was closed by do_exit with its upload skipped, and the write was lost
+// while the shell reported success. [TEST-261125-NETMOUNT-RW-VPHONE]
+static bool task_being_killed(struct task *task) {
+    struct tgroup *group = task->group;
+    if (group != NULL && group->doing_group_exit)
+        return (group->group_exit_code & 0x7f) != 0;
+    return task_fatal_signal_pending(task);
+}
+
+// Returns _EINTR (and sets nothing up) when the thread is being killed
+// (task_being_killed): one cancelled call must not be followed by a fresh,
 // uncancelled one. path_normalize ignores errors of intermediate components,
 // so `cat a/b/c` would otherwise go on to the next lookup after its first
 // call was cancelled and block a full host deadline again.
@@ -126,7 +141,7 @@ static int call_begin(struct host_call *c, const char *op, const char *path) {
         return 0;
     // Publish first, then look: see task_fatal_signal_pending.
     atomic_store_explicit(&current->netfs_call, c->id, memory_order_seq_cst);
-    if (task_fatal_signal_pending(current)) {
+    if (task_being_killed(current)) {
         atomic_store_explicit(&current->netfs_call, 0, memory_order_release);
         pthread_sigmask(SIG_SETMASK, &c->old_mask, NULL);
         NETFS_TRACE("%s %s call=%llu skipped: fatal signal pending", op, path, (unsigned long long) c->id);
