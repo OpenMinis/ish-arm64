@@ -531,6 +531,11 @@ struct netfs_file {
     int accmode;    // O_RDONLY_ / O_WRONLY_ / O_RDWR_
     bool dirty;     // stage differs from the server
     struct netfs_host_expect expect;
+    // [FIX-261126-NETMOUNT-FOLLOWUP] The opener's stderr, held for close: an
+    // upload that fails there is reported on it (shells ignore close()'s
+    // result). Held from open because the descriptor table may be locked by
+    // the time a dying process closes this file.
+    struct fd *err_fd;
 };
 
 extern const struct fd_ops netfs_fdops;
@@ -758,6 +763,8 @@ static struct fd *netfs_open_for_write(struct mount *mount, const char *path, in
     file->dirty = !exists || (flags & O_TRUNC_);
     if (flags & O_TRUNC_)
         file->attr.size = 0;
+    if (current != NULL && current->files != NULL)
+        file->err_fd = f_get_retained(2);
     struct fd *fd = fd_create(&netfs_fdops);
     if (fd == NULL) {
         err = _ENOMEM;
@@ -775,6 +782,8 @@ static struct fd *netfs_open_for_write(struct mount *mount, const char *path, in
 fail:
     NETFS_TRACE("open-write %s failed err=%d", path, err);
     stage_close(file);
+    if (file->err_fd != NULL)
+        fd_close(file->err_fd);
     free(file);
     return ERR_PTR(err);
 }
@@ -1150,6 +1159,42 @@ static int netfs_poll(struct fd *UNUSED(fd)) {
     return POLL_READ | POLL_WRITE;
 }
 
+// [FIX-261126-NETMOUNT-FOLLOWUP] What a failed upload at close means, in
+// words an agent reading the command's output can act on.
+static const char *lost_write_reason(int err) {
+    switch (err) {
+    case _EBUSY: return "the provider is refusing requests (rate limit) - do not retry now";
+    case _ESTALE: return "the file changed on the server since it was opened (conflict) - read it again and redo the change";
+    case _EROFS: return "the network disk is read-only";
+    case _ENOSPC: return "no space left on the server";
+    case _EFBIG: return "the file is too large for the server";
+    case _EACCES: case _EPERM: return "the server refused the write (no permission)";
+    case _ETIMEDOUT: return "the server did not answer in time, or this command used up its network budget";
+    case _ENOTCONN: return "the network disk is not connected";
+    default: return "the upload failed";
+    }
+}
+
+// Tells the closing process's stderr that its write did not reach the
+// server: close() is where a network disk uploads, and shells ignore its
+// result, so `echo x > f` otherwise succeeds silently. Best effort.
+static void report_lost_write(struct mount *mount, struct netfs_file *file, int err) {
+    struct fd *out = file->err_fd;
+    if (out == NULL || out->ops == NULL || out->ops->write == NULL)
+        return;
+    char msg[MAX_PATH * 2 + 512];
+    const char *name = mount_data(mount) != NULL ? mount_data(mount)->name : "";
+    int len = snprintf(msg, sizeof(msg),
+                       "netfs: %s%s: not saved to the network disk: %s (errno %d). The server's copy is unchanged; "
+                       "details: cat /proc/fs/netfs/%s (last_write_error)\n",
+                       mount->point, file->path, lost_write_reason(err), -err, name);
+    if (len <= 0)
+        return;
+    if (len >= (int) sizeof(msg))
+        len = (int) sizeof(msg) - 1;
+    out->ops->write(out, msg, (size_t) len);
+}
+
 static int netfs_close(struct fd *fd) {
     struct netfs_file *file = fd->fs_data;
     if (file == NULL)
@@ -1160,6 +1205,11 @@ static int netfs_close(struct fd *fd) {
     int err = 0;
     if (file->stage_fd >= 0 && fd->mount != NULL)
         err = stage_flush(fd->mount, file);
+    if (err < 0 && err != _EINTR && file->err_fd != NULL)
+        report_lost_write(fd->mount, file, err);
+    if (file->err_fd != NULL)
+        fd_close(file->err_fd);
+    file->err_fd = NULL;
     stage_close(file);
     if (file->entries != NULL) {
         struct netfs_host_ops ops;
