@@ -226,6 +226,195 @@ static int guard_check(struct mount *mount, int op, const char *path, bool is_di
     return _EPERM;
 }
 
+// MARK: - Replacing a file in place [FIX-261126-NETMOUNT-FOLLOWUP]
+//
+// busybox cp onto an existing file opens it O_CREAT|O_EXCL, gets EEXIST,
+// unlinks it and creates it again. Done literally, the server's file is
+// DELETEd before the new content is even read, so an upload that fails
+// afterwards loses both, and the delete confirmation asks about a "delete"
+// that is really a replacement.
+//
+// So an unlink that comes right after the same process was refused that
+// O_EXCL create of the same path is held back: the guard is asked about a
+// replacement (as mv onto an existing name is), the server is not touched,
+// and when the same process creates the path again within the window, that
+// file replaces the old one through the usual upload-then-rename - the old
+// file stays on the server until the new content is complete, and stays
+// there if the upload fails. Anything else that could notice the file still
+// being there - any other operation on that path or a listing of its
+// folder, by anyone - and the window running out (a timer thread) all carry
+// the held-back unlink out first, so to every observer it behaves as an
+// unlink that happened. A plain rm never matches (no refused create before
+// it) and deletes at once, as before.
+
+#define NETFS_REPLACE_WINDOW_MS 2000
+#define NETFS_REPLACE_SLOTS 16
+
+enum { PENDING_FREE, PENDING_EXCL_REFUSED, PENDING_UNLINK_HELD };
+
+struct pending_replace {
+    int state;
+    uint64_t handle;
+    pid_t_ tgid;
+    uint64_t at_ms;
+    char path[MAX_PATH];
+    struct netfs_host_attr attr; // the file as it was when the unlink was held
+};
+
+static lock_t pending_lock = LOCK_INITIALIZER;
+static struct pending_replace pending[NETFS_REPLACE_SLOTS];
+
+static pid_t_ current_tgid(void) {
+    return current != NULL ? current->tgid : 0;
+}
+
+static bool pending_expired(const struct pending_replace *p, uint64_t now) {
+    return now - p->at_ms > NETFS_REPLACE_WINDOW_MS;
+}
+
+// The slot for (handle, tgid, path) in state, or -1. Under pending_lock.
+static int pending_find(int state, uint64_t handle, pid_t_ tgid, const char *path) {
+    for (int i = 0; i < NETFS_REPLACE_SLOTS; i++) {
+        struct pending_replace *p = &pending[i];
+        if (p->state == state && p->handle == handle && p->tgid == tgid && strcmp(p->path, path) == 0)
+            return i;
+    }
+    return -1;
+}
+
+// The process was refused an O_CREAT|O_EXCL create of path (it exists).
+static void pending_note_excl_refused(struct mount *mount, const char *path) {
+    if (current == NULL)
+        return;
+    uint64_t now = now_ms();
+    lock(&pending_lock);
+    int slot = pending_find(PENDING_EXCL_REFUSED, mount_data(mount)->handle, current_tgid(), path);
+    for (int i = 0; slot < 0 && i < NETFS_REPLACE_SLOTS; i++) {
+        if (pending[i].state == PENDING_FREE ||
+                (pending[i].state == PENDING_EXCL_REFUSED && pending_expired(&pending[i], now)))
+            slot = i;
+    }
+    if (slot >= 0) { // all slots busy with held unlinks: no deferral this time
+        struct pending_replace *p = &pending[slot];
+        p->state = PENDING_EXCL_REFUSED;
+        p->handle = mount_data(mount)->handle;
+        p->tgid = current_tgid();
+        p->at_ms = now;
+        strncpy(p->path, path, sizeof(p->path) - 1);
+        p->path[sizeof(p->path) - 1] = '\0';
+    }
+    unlock(&pending_lock);
+}
+
+// Whether unlink(path) is the middle step of a replacement: this process
+// was just refused creating path exclusively. Returns the slot, or -1.
+static int pending_unlink_is_replace(struct mount *mount, const char *path) {
+    if (current == NULL)
+        return -1;
+    lock(&pending_lock);
+    int slot = pending_find(PENDING_EXCL_REFUSED, mount_data(mount)->handle, current_tgid(), path);
+    if (slot >= 0 && pending_expired(&pending[slot], now_ms())) {
+        pending[slot].state = PENDING_FREE;
+        slot = -1;
+    }
+    unlock(&pending_lock);
+    return slot;
+}
+
+static void *pending_timer(void *arg);
+
+// Holds the unlink back (the guard already said yes to a replacement).
+static void pending_hold_unlink(int slot, const char *path, const struct netfs_host_attr *attr) {
+    lock(&pending_lock);
+    struct pending_replace *p = &pending[slot];
+    if (p->state == PENDING_EXCL_REFUSED && strcmp(p->path, path) == 0) {
+        p->state = PENDING_UNLINK_HELD;
+        p->at_ms = now_ms();
+        p->attr = *attr;
+    }
+    unlock(&pending_lock);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, pending_timer, NULL) == 0)
+        pthread_detach(thread);
+}
+
+// The same process creates the path again: the held unlink becomes a
+// replacement. *attr is the file as it was (what the upload expects).
+static bool pending_take_replacement(struct mount *mount, const char *path, struct netfs_host_attr *attr) {
+    if (current == NULL)
+        return false;
+    bool taken = false;
+    lock(&pending_lock);
+    int slot = pending_find(PENDING_UNLINK_HELD, mount_data(mount)->handle, current_tgid(), path);
+    if (slot >= 0 && !pending_expired(&pending[slot], now_ms())) {
+        *attr = pending[slot].attr;
+        pending[slot].state = PENDING_FREE;
+        taken = true;
+    }
+    unlock(&pending_lock);
+    return taken;
+}
+
+static bool path_in_dir(const char *path, const char *dir) {
+    const char *slash = strrchr(path, '/');
+    size_t parent_len = slash != NULL ? (size_t) (slash - path) : 0;
+    return strlen(dir) == parent_len && strncmp(path, dir, parent_len) == 0;
+}
+
+// Carries out held unlinks that must not wait any longer: those past the
+// window, those of `path` (any process), and with `dir` those of its
+// entries. handle 0: every mount. The DELETE asks nothing more: the guard
+// already allowed the replacement it was part of.
+static void pending_settle(uint64_t handle, const char *path, const char *dir) {
+    struct pending_replace due[NETFS_REPLACE_SLOTS];
+    int n = 0;
+    uint64_t now = now_ms();
+    lock(&pending_lock);
+    for (int i = 0; i < NETFS_REPLACE_SLOTS; i++) {
+        struct pending_replace *p = &pending[i];
+        if (p->state == PENDING_FREE || (handle != 0 && p->handle != handle))
+            continue;
+        bool expired = pending_expired(p, now);
+        if (p->state == PENDING_EXCL_REFUSED) {
+            if (expired)
+                p->state = PENDING_FREE;
+            continue;
+        }
+        if (expired || (path != NULL && strcmp(p->path, path) == 0) || (dir != NULL && path_in_dir(p->path, dir))) {
+            due[n++] = *p;
+            p->state = PENDING_FREE;
+        }
+    }
+    unlock(&pending_lock);
+    if (n == 0)
+        return;
+    struct netfs_host_ops ops;
+    if (!host_get(&ops) || ops.unlink == NULL)
+        return;
+    for (int i = 0; i < n; i++) {
+        struct host_call c;
+        if (call_begin(&c, "unlink-held", due[i].path) < 0)
+            continue; // the caller is being killed: the file stays
+        int err = from_host(ops.unlink(due[i].handle, due[i].path, c.id, 0));
+        call_end(&c, err);
+        if (err < 0 && err != _ENOENT)
+            printk("netfs: held-back unlink of %s failed: %d\n", due[i].path, err);
+    }
+}
+
+// The window's end for a held unlink nobody came back for.
+static void *pending_timer(void *UNUSED(arg)) {
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = (NETFS_REPLACE_WINDOW_MS % 1000 + 100) * 1000000L};
+    ts.tv_sec = NETFS_REPLACE_WINDOW_MS / 1000;
+    nanosleep(&ts, NULL);
+    pending_settle(0, NULL, NULL);
+    return NULL;
+}
+
+static void settle_path(struct mount *mount, const char *path) {
+    pending_settle(mount_data(mount)->handle, path, NULL);
+}
+
 // MARK: - Attributes
 
 // FNV-1a over the path inside the mount: unique and stable within a mount,
@@ -437,6 +626,7 @@ static struct fd *netfs_fs_open(struct mount *mount, const char *path, int flags
         return netfs_open_for_write(mount, path, flags);
     }
     bool create = (flags & O_CREAT_) != 0;
+    settle_path(mount, path);
     struct netfs_file *file = calloc(1, sizeof(*file));
     if (file == NULL)
         return ERR_PTR(_ENOMEM);
@@ -455,6 +645,8 @@ static struct fd *netfs_fs_open(struct mount *mount, const char *path, int flags
         goto fail;
     file->writable = mount_writable(mount);
     if (file->attr.is_dir) {
+        // A held unlink of an entry must not be listed as still there.
+        pending_settle(mount_data(mount)->handle, NULL, path);
         struct netfs_host_ops ops;
         if (!host_get(&ops)) {
             err = _ENOTCONN;
@@ -506,11 +698,25 @@ static struct fd *netfs_open_for_write(struct mount *mount, const char *path, in
     file->writable = true;
     file->accmode = flags & O_ACCMODE_;
     strncpy(file->path, path, sizeof(file->path) - 1);
-    int err = host_stat(mount, path, &file->attr);
-    bool exists = err == 0;
+    // [FIX-261126-NETMOUNT-FOLLOWUP] cp's create after its held-back unlink:
+    // a new, empty file that replaces the old one when it is uploaded.
+    struct netfs_host_attr replaced;
+    bool replacing = (flags & O_CREAT_) && pending_take_replacement(mount, path, &replaced);
+    int err = 0;
+    bool exists;
+    if (replacing) {
+        file->attr = replaced;
+        exists = true;
+        flags |= O_TRUNC_;
+    } else {
+        settle_path(mount, path);
+        err = host_stat(mount, path, &file->attr);
+        exists = err == 0;
+    }
     if (err < 0 && !(err == _ENOENT && (flags & O_CREAT_)))
         goto fail;
-    if (exists && (flags & O_CREAT_) && (flags & O_EXCL_)) {
+    if (exists && !replacing && (flags & O_CREAT_) && (flags & O_EXCL_)) {
+        pending_note_excl_refused(mount, path);
         err = _EEXIST;
         goto fail;
     }
@@ -563,7 +769,8 @@ static struct fd *netfs_open_for_write(struct mount *mount, const char *path, in
         fd_close(fd);
         return ERR_PTR(_ENOMEM);
     }
-    NETFS_TRACE("open-write %s ok fd=%p exists=%d trunc=%d", path, (void *) fd, exists, (flags & O_TRUNC_) != 0);
+    NETFS_TRACE("open-write %s ok fd=%p exists=%d trunc=%d replacing=%d", path, (void *) fd, exists,
+                (flags & O_TRUNC_) != 0, replacing);
     return fd;
 fail:
     NETFS_TRACE("open-write %s failed err=%d", path, err);
@@ -573,6 +780,7 @@ fail:
 }
 
 static int netfs_fs_stat(struct mount *mount, const char *path, struct statbuf *stat) {
+    settle_path(mount, path);
     struct netfs_host_attr attr;
     int err = host_stat(mount, path, &attr);
     if (err < 0)
@@ -621,12 +829,23 @@ static int host_change(struct mount *mount, const char *op, const char *path, ho
 static int netfs_fs_unlink(struct mount *mount, const char *path) {
     if (!mount_writable(mount))
         return _EROFS;
+    settle_path(mount, path);
     struct netfs_host_attr attr;
     int err = host_stat(mount, path, &attr);
     if (err < 0)
         return err;
     if (attr.is_dir)
         return _EISDIR;
+    // [FIX-261126-NETMOUNT-FOLLOWUP] cp replacing the file: asked as a
+    // replacement, and the DELETE held back (see "Replacing a file in place").
+    int replace_slot = pending_unlink_is_replace(mount, path);
+    if (replace_slot >= 0) {
+        if ((err = guard_check(mount, NETFS_GUARD_OP_REPLACE, path, false)) < 0)
+            return err;
+        pending_hold_unlink(replace_slot, path, &attr);
+        NETFS_TRACE("unlink %s held back (replacement)", path);
+        return 0;
+    }
     if ((err = guard_check(mount, NETFS_GUARD_OP_UNLINK, path, false)) < 0)
         return err;
     struct netfs_host_ops ops;
@@ -640,6 +859,8 @@ static int netfs_fs_rmdir(struct mount *mount, const char *path) {
         return _EROFS;
     if (path[0] == '\0')
         return _EBUSY;
+    settle_path(mount, path);
+    pending_settle(mount_data(mount)->handle, NULL, path);
     struct netfs_host_attr attr;
     int err = host_stat(mount, path, &attr);
     if (err < 0)
@@ -657,6 +878,7 @@ static int netfs_fs_rmdir(struct mount *mount, const char *path) {
 static int netfs_fs_mkdir(struct mount *mount, const char *path, mode_t_ UNUSED(mode)) {
     if (!mount_writable(mount))
         return _EROFS;
+    settle_path(mount, path);
     struct netfs_host_ops ops;
     if (!host_get(&ops))
         return _ENOTCONN;
@@ -666,6 +888,8 @@ static int netfs_fs_mkdir(struct mount *mount, const char *path, mode_t_ UNUSED(
 static int netfs_fs_rename(struct mount *mount, const char *src, const char *dst) {
     if (!mount_writable(mount))
         return _EROFS;
+    settle_path(mount, src);
+    settle_path(mount, dst);
     struct netfs_host_attr from, to;
     int err = host_stat(mount, src, &from);
     if (err < 0)
@@ -732,6 +956,7 @@ out:
 static int netfs_fs_setattr(struct mount *mount, const char *path, struct attr attr) {
     if (!mount_writable(mount))
         return _EROFS;
+    settle_path(mount, path);
     if (attr.type == attr_size)
         return netfs_truncate_path(mount, path, attr.size);
     // Owner and mode are not the server's to keep: accepted and ignored, so
@@ -762,6 +987,7 @@ static int netfs_fs_utime(struct mount *mount, const char *path, struct timespec
     // so.
     if (!mount_writable(mount))
         return _EROFS;
+    settle_path(mount, path);
     struct netfs_host_attr attr;
     return host_stat(mount, path, &attr);
 }
