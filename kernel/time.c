@@ -608,9 +608,11 @@ int_t sys_timerfd_settime(fd_t f, int_t flags, addr_t new_value_addr, addr_t old
         spec.value = timespec_subtract(spec.value, now);
     }
 
-    lock(&fd->lock);
+    // Not under fd->lock: the timer thread runs timerfd_callback, which
+    // takes fd->lock, while holding timer->lock, and timer_set takes
+    // timer->lock. Holding fd->lock here is the reverse order (ABBA).
+    // timer->lock already serialises timer_set.
     int err = timer_set(fd->timerfd.timer, spec, &old_spec);
-    unlock(&fd->lock);
     if (err < 0)
         return err;
 
