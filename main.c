@@ -15,6 +15,7 @@
 #include "emu/cpu.h"
 #include "emu/tlb.h"
 #include "fs/xnet.h"
+#include "fs/netpolicy.h"
 #define ISH_INTERNAL
 #include "fs/fake.h"
 #undef ISH_INTERNAL
@@ -806,6 +807,15 @@ int main(int argc, char *const argv[]) {
         const char *xc = getenv("ISH_XNET_CONFIG");
         if (xc != NULL && ish_xnet_load_file(xc) < 0)
             fprintf(stderr, "ISH_XNET_CONFIG: cannot load %s\n", xc);
+    }
+
+    // Destination policy (fs/netpolicy.h), for tests: ISH_NETPOLICY_RULES=
+    // <host file> of rules, one per line. The app pushes its table through
+    // the API instead.
+    {
+        const char *np = getenv("ISH_NETPOLICY_RULES");
+        if (np != NULL && ish_netpolicy_load_file(np) < 0)
+            fprintf(stderr, "ISH_NETPOLICY_RULES: cannot load %s\n", np);
     }
 
     // Path-translate hook (fs/fake.h), for tests: ISH_TEST_PATH_HOOK=

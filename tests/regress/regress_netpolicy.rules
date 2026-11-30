@@ -1,0 +1,30 @@
+# The destination policy regress_multicast.c's "policy" mode expects
+# (ISH_NETPOLICY_RULES). iSH carries no rules of its own; this is a copy of
+# the table MinisApp pushes (ShellNetPolicyRules, FEAT-261130-01), so the
+# engine is exercised end to end with realistic rules.
+allow connect,send tcp 127.0.0.1 8200 ictrl
+allow connect,send tcp 127.0.0.1 8321 debug-server
+allow connect,send tcp ::1 8321 debug-server6
+deny all any 224.0.0.0/4 * multicast4
+deny all any ff00::/8 * multicast6
+deny connect,send udp 255.255.255.255 * broadcast4
+deny bind,connect,send udp 0.0.0.0/0 5353 mdns4
+deny bind,connect,send udp ::/0 5353 mdns6
+deny connect,send any 10.7.0.0/24 * localdevvpn
+deny connect,send tcp 0.0.0.0/0 62078 lockdownd4
+deny connect,send tcp ::/0 62078 lockdownd6
+deny connect,send tcp 0.0.0.0/0 58783 rsd4
+deny connect,send tcp ::/0 58783 rsd6
+deny connect,send any 127.0.0.0/8 27015 usbmuxd4
+deny connect,send any ::1 27015 usbmuxd6
+deny connect,send udp 127.0.0.0/8 51820 em-proxy4
+deny connect,send udp ::1 51820 em-proxy6
+allow all any fd7a:115c:a1e0::/48 * tailscale-ula
+deny connect,send any fc00::/7 * ula-tunnel
+limit connect any 127.0.0.0/8 * loopback-scan4 ports=64 window=10 block=60
+limit connect any ::1 * loopback-scan6 ports=64 window=10 block=60
+limit connect any 169.254.0.0/16 * linklocal-scan4 ports=64 window=10 block=60
+limit connect any fe80::/10 * linklocal-scan6 ports=64 window=10 block=60
+limit connect any 10.0.0.0/8 * lan-scan-10 ports=64 window=10 block=60
+limit connect any 172.16.0.0/12 * lan-scan-172 ports=64 window=10 block=60
+limit connect any 192.168.0.0/16 * lan-scan-192 ports=64 window=10 block=60

@@ -310,6 +310,22 @@ if "$CC_GUEST" -static -O1 -Wall -o "$mcast_bin" tests/regress/regress_multicast
     else
         echo "PASS: $(echo "$out" | grep -c '^PASS') multicast cases match arm64 Linux"
     fi
+    # The destination policy (fs/netpolicy.h) with the table MinisApp ships:
+    # every multicast path, UDP 5353, the LocalDevVPN range and the device
+    # services are EPERM, the rest keeps working, one log line per process.
+    # The verdicts are on stdout, iSH's log on stderr: kept apart so a log
+    # line can never split a verdict.
+    policy_log=$(mktemp -t regress_netpolicy_log)
+    out=$(ISH_NETPOLICY_RULES=tests/regress/regress_netpolicy.rules timeout 120 \
+            "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_multicast policy 2>"$policy_log")
+    echo "$out" | grep -v '^PASS'
+    if echo "$out" | grep -q '^FAIL' || [ "$(grep -c '\[Net\]\[Policy\] denied' "$policy_log")" != 1 ] ||
+            ! echo "$out" | grep -q '^PASS the allowed iCTRL port during the block is not refused$'; then
+        status=1
+    else
+        echo "PASS: $(echo "$out" | grep -c '^PASS') destination policy cases, one log line"
+    fi
+    rm -f "$policy_log"
     "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/rm -f /tmp/regress_multicast
 else
     echo "failed to build or stage regress_multicast" >&2
