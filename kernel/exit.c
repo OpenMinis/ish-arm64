@@ -209,7 +209,7 @@ noreturn void do_exit(int status) {
             pidfd_notify_exit(leader->pid);
             struct siginfo_ info = {
                 .code = SI_KERNEL_,
-                .child.pid = current->pid,
+                .child.pid = leader->pid,
                 .child.uid = current->uid,
                 .child.status = current->exit_code,
                 .child.utime = clock_from_timeval(group_rusage.utime),
@@ -219,8 +219,10 @@ noreturn void do_exit(int status) {
                 send_signal(parent, leader->exit_signal, info);
         }
 
+        // The process exited, whichever of its threads left last: report it
+        // by its leader, as wait() does. pids_lock keeps the leader unreaped.
         if (exit_hook != NULL)
-            exit_hook(current, status);
+            exit_hook(leader, status);
     skip_zombie_notify: ;
     }
 
