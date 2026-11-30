@@ -13,8 +13,43 @@ struct timer *timer_new(clockid_t clockid, timer_callback_t callback, void *data
     timer->active = false;
     timer->thread_running = false;
     lock_init(&timer->lock);
+    pthread_cond_init(&timer->cond, NULL);
     timer->dead = false;
     return timer;
+}
+
+static void timer_destroy(struct timer *timer) {
+    pthread_cond_destroy(&timer->cond);
+    free(timer);
+}
+
+// Sleeps, holding timer->lock around it, until |remaining| passes or the
+// timer is set again or freed. A signal used to interrupt a nanosleep here
+// instead, and a timer thread that didn't get it (a host process with
+// SIGUSR1 ignored or blocked, as the iOS app turned out to be) slept to the
+// old deadline: an event loop parked at a far deadline never woke for the
+// work posted after.
+static void timer_wait(struct timer *timer, struct timespec remaining) {
+    // Rechecked on waking: a far deadline needs no single wait to reach it.
+    const time_t max_wait_sec = 3600;
+    if (remaining.tv_sec > max_wait_sec) {
+        remaining.tv_sec = max_wait_sec;
+        remaining.tv_nsec = 0;
+    }
+#if LOCK_DEBUG
+    timer->lock.debug.file = NULL;
+#endif
+#ifdef __APPLE__
+    pthread_cond_timedwait_relative_np(&timer->cond, &timer->lock.m, &remaining);
+#else
+    struct timespec deadline = timespec_add(timespec_now(CLOCK_REALTIME), remaining);
+    pthread_cond_timedwait(&timer->cond, &timer->lock.m, &deadline);
+#endif
+    timer->lock.owner = pthread_self();
+#if LOCK_DEBUG
+    timer->lock.debug.file = __FILE__;
+    timer->lock.debug.line = __LINE__;
+#endif
 }
 
 void timer_free(struct timer *timer) {
@@ -22,11 +57,11 @@ void timer_free(struct timer *timer) {
     timer->active = false;
     if (timer->thread_running) {
         timer->dead = true;
-        pthread_kill(timer->thread, SIGUSR1);
+        pthread_cond_signal(&timer->cond);
         unlock(&timer->lock);
     } else {
         unlock(&timer->lock);
-        free(timer);
+        timer_destroy(timer);
     }
 }
 
@@ -36,9 +71,7 @@ static void *timer_thread(void *param) {
     while (true) {
         struct timespec remaining = timespec_subtract(timer->end, timespec_now(timer->clockid));
         while (timer->active && timespec_positive(remaining)) {
-            unlock(&timer->lock);
-            nanosleep(&remaining, NULL);
-            lock(&timer->lock);
+            timer_wait(timer, remaining);
             remaining = timespec_subtract(timer->end, timespec_now(timer->clockid));
         }
         if (timer->active)
@@ -51,10 +84,10 @@ static void *timer_thread(void *param) {
         }
     }
     timer->thread_running = false;
-    if (timer->dead)
-        free(timer);
-    else
-        unlock(&timer->lock);
+    bool dead = timer->dead;
+    unlock(&timer->lock);
+    if (dead)
+        timer_destroy(timer);
     return NULL;
 }
 
@@ -71,7 +104,7 @@ int timer_set(struct timer *timer, struct timer_spec spec, struct timer_spec *ol
     timer->interval = spec.interval;
     timer->active = !timespec_is_zero(spec.value);
     if (timer->thread_running) {
-        pthread_kill(timer->thread, SIGUSR1);
+        pthread_cond_signal(&timer->cond);
     } else if (timer->active) {
         timer->thread_running = true;
         pthread_create(&timer->thread, NULL, timer_thread, timer);
