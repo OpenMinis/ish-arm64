@@ -20,6 +20,7 @@
 #include "fs/sock.h"
 #include "fs/netlink.h"
 #include "fs/xnet_internal.h"
+#include "fs/netpolicy.h"
 #include "debug.h"
 
 #define SOCKET_TYPE_MASK 0xf
@@ -464,6 +465,42 @@ static inline int sock_xnet_gate(struct fd *sock, int guest_flags) {
     return xnet_io_gate(sock, guest_flags & MSG_DONTWAIT_);
 }
 
+// Destination policy (fs/netpolicy.h): the app's rule table decides whether
+// this connect / send / bind / join may go ahead. While the policy is off
+// this is one atomic load. 0 to go on, or EPERM.
+static int sock_policy_addr(struct fd *sock, int op, int family, const void *addr, uint16_t port) {
+    struct ish_netpolicy_query q = {.op = op, .family = family, .port = port};
+    memcpy(q.addr, addr, family == 4 ? 4 : 16);
+    if (sock->socket.type == SOCK_STREAM_)
+        q.proto = ISH_NETPOL_PROTO_TCP;
+    else if (sock->socket.type == SOCK_DGRAM_ &&
+            (sock->socket.protocol == 0 || sock->socket.protocol == IPPROTO_UDP))
+        q.proto = ISH_NETPOL_PROTO_UDP;
+    else
+        q.proto = ISH_NETPOL_PROTO_OTHER;
+    q.tgid = current->tgid;
+    q.process = (uint64_t) (uintptr_t) current->group;
+    memcpy(q.comm, current->comm, sizeof(q.comm));
+    return ish_netpolicy_check(&q) ? _EPERM : 0;
+}
+
+// The same for a host sockaddr as sockaddr_read() leaves it. Anything that
+// is not IPv4 or IPv6 (AF_LOCAL) is not the policy's business.
+static int sock_policy(struct fd *sock, int op, const void *host_sockaddr) {
+    if (!ish_netpolicy_on())
+        return 0;
+    const struct sockaddr *sa = host_sockaddr;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *in = host_sockaddr;
+        return sock_policy_addr(sock, op, 4, &in->sin_addr, ntohs(in->sin_port));
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *in6 = host_sockaddr;
+        return sock_policy_addr(sock, op, 6, &in6->sin6_addr, ntohs(in6->sin6_port));
+    }
+    return 0;
+}
+
 static uint32_t unix_socket_next_id() {
     static uint32_t next_id = 0;
     static lock_t next_id_lock = LOCK_INITIALIZER;
@@ -735,6 +772,10 @@ int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     int err = sockaddr_read_bind(sockaddr_addr, &sockaddr, &sockaddr_len, sock);
     if (err < 0)
         return err;
+    // An inet address holds no inode or abstract name, so nothing to release.
+    err = sock_policy(sock, ISH_NETPOL_OP_BIND, &sockaddr);
+    if (err < 0)
+        return err;
 
     err = bind(sock->real_fd, (void *) &sockaddr, sockaddr_len);
     if (err < 0) {
@@ -785,6 +826,11 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     }
     struct sockaddr_max_ sockaddr;
     int err = sockaddr_read(sockaddr_addr, &sockaddr, &sockaddr_len);
+    if (err < 0)
+        return err;
+    // Before forwarding: a destination the policy refuses is refused
+    // whatever route would carry it.
+    err = sock_policy(sock, ISH_NETPOL_OP_CONNECT, &sockaddr);
     if (err < 0)
         return err;
 
@@ -1151,6 +1197,9 @@ int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, a
         err = sockaddr_read(sockaddr_addr, &sockaddr, &sockaddr_len);
         if (err < 0)
             goto error;
+        err = sock_policy(sock, ISH_NETPOL_OP_SEND, &sockaddr);
+        if (err < 0)
+            goto error;
     }
 
     if (sock_xudp_send(sock)) {
@@ -1512,6 +1561,20 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
         return 0;
     if (level == SOL_SOCKET_ && option == SO_BINDTODEVICE_)
         return sock_bind_to_device(sock, value, value_len);
+    // Joining a group is asked of the policy with the group's address
+    // (struct ip_mreq / ip_mreqn and struct ipv6_mreq start with it). Setting
+    // IP(V6)_MULTICAST_IF/TTL/HOPS/LOOP is not: the JDK sets
+    // IPV6_MULTICAST_HOPS on every IPv6 datagram socket, and a datagram to a
+    // group is asked of the policy when it is sent.
+    if (ish_netpolicy_on()) {
+        int err = 0;
+        if (level == IPPROTO_IP && option == IP_ADD_MEMBERSHIP_ && value_len >= 4)
+            err = sock_policy_addr(sock, ISH_NETPOL_OP_JOIN, 4, value, 0);
+        else if (level == IPPROTO_IPV6 && option == IPV6_ADD_MEMBERSHIP_ && value_len >= 16)
+            err = sock_policy_addr(sock, ISH_NETPOL_OP_JOIN, 6, value, 0);
+        if (err < 0)
+            return err;
+    }
     if (level == IPPROTO_IP && (option == IP_MULTICAST_IF_ ||
                 option == IP_ADD_MEMBERSHIP_ || option == IP_DROP_MEMBERSHIP_))
         return sock_set_ip_multicast(sock->real_fd, option, value, value_len);
@@ -1757,6 +1820,9 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     struct sockaddr_max_ msg_name;
     if (msg_fake.msg_name != 0) {
         int err = sockaddr_read(msg_fake.msg_name, &msg_name, &msg_fake.msg_namelen);
+        if (err < 0)
+            return err;
+        err = sock_policy(sock, ISH_NETPOL_OP_SEND, &msg_name);
         if (err < 0)
             return err;
         msg.msg_name = &msg_name;

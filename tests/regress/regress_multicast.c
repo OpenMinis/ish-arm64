@@ -13,6 +13,18 @@
 // Every line printed is what arm64 Linux prints as root, except that Linux
 // skips the IPv6 datagram: its loopback has no IPv6 multicast route.
 //   aarch64-linux-musl-gcc -static -O1 -o mcast regress_multicast.c
+//
+// `regress_multicast policy` instead checks a destination policy
+// (fs/netpolicy.h) loaded with tests/regress/regress_netpolicy.rules
+// (ISH_NETPOLICY_RULES): every way to reach a multicast group - joining
+// one, sending or connecting to one, binding to one, IPv4-mapped IPv6
+// included - fails with EPERM, as do UDP port 5353, the LocalDevVPN range,
+// lockdownd and RSD, while the multicast socket options (the JDK sets
+// IPV6_MULTICAST_HOPS on every IPv6 datagram socket), plain loopback
+// datagrams and the loopback services the app allows still work. The
+// loopback scan limit lets 64 new ports through, refuses the 65th and
+// keeps the ports already reached. Linux has no such policy: this mode is
+// for iSH only.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -22,6 +34,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 static int failed;
@@ -160,9 +173,164 @@ static void bind_to_device(void) {
     close(fd);
 }
 
-int main(void) {
+static void expect_eperm(int res, const char *what) {
+    if (res < 0 && errno == EPERM) {
+        printf("PASS %s is EPERM\n", what);
+    } else {
+        printf("FAIL %s: expected EPERM, got %d (%s)\n", what, res, res < 0 ? strerror(errno) : "no error");
+        failed = 1;
+    }
+}
+
+static void expect_not_eperm(int res, const char *what) {
+    if (res < 0 && errno == EPERM) {
+        printf("FAIL %s: refused with EPERM\n", what);
+        failed = 1;
+    } else {
+        printf("PASS %s is not refused\n", what);
+    }
+}
+
+static struct sockaddr_in in4(const char *text, int port) {
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
+    inet_pton(AF_INET, text, &a.sin_addr);
+    return a;
+}
+
+static struct sockaddr_in6 in6(const char *text, int port, unsigned scope) {
+    struct sockaddr_in6 a = {.sin6_family = AF_INET6, .sin6_port = htons(port), .sin6_scope_id = scope};
+    inet_pton(AF_INET6, text, &a.sin6_addr);
+    return a;
+}
+
+static int tcp_connect4(const char *text, int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = in4(text, port);
+    int res = connect(fd, (void *) &a, sizeof(a));
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return res;
+}
+
+static void policy_ipv4(unsigned lo) {
+    int one = 1, ttl = 1;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    check_call(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl)), "IP_MULTICAST_TTL still sets");
+    check_call(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &one, sizeof(one)), "IP_MULTICAST_LOOP still sets");
+    struct in_addr loopback = {htonl(INADDR_LOOPBACK)};
+    check_call(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &loopback, sizeof(loopback)), "IP_MULTICAST_IF still sets");
+
+    struct ip_mreq mreq = {.imr_interface = loopback};
+    inet_pton(AF_INET, "224.0.0.251", &mreq.imr_multiaddr);
+    expect_eperm(setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)), "joining 224.0.0.251 (ip_mreq)");
+    struct ip_mreqn mreqn = {.imr_ifindex = lo};
+    inet_pton(AF_INET, "239.255.42.99", &mreqn.imr_multiaddr);
+    expect_eperm(setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreqn, sizeof(mreqn)), "joining 239.255.42.99 (ip_mreqn)");
+    expect_not_eperm(setsockopt(fd, IPPROTO_IP, IP_DROP_MEMBERSHIP, &mreq, sizeof(mreq)), "leaving a group");
+
+    struct sockaddr_in mdns = in4("224.0.0.251", 5353), group = in4("239.255.42.99", 4242);
+    expect_eperm(sendto(fd, "hello", 5, 0, (void *) &mdns, sizeof(mdns)), "sendto 224.0.0.251:5353");
+    expect_eperm(sendto(fd, "hello", 5, 0, (void *) &group, sizeof(group)), "sendto 239.255.42.99:4242");
+    struct iovec iov = {"hello", 5};
+    struct msghdr msg = {.msg_name = &group, .msg_namelen = sizeof(group), .msg_iov = &iov, .msg_iovlen = 1};
+    expect_eperm(sendmsg(fd, &msg, 0), "sendmsg to a group");
+    struct mmsghdr mm = {.msg_hdr = msg};
+    expect_eperm(sendmmsg(fd, &mm, 1, 0), "sendmmsg to a group");
+    expect_eperm(connect(fd, (void *) &group, sizeof(group)), "connecting a datagram socket to a group");
+    struct sockaddr_in bcast = in4("255.255.255.255", 67);
+    check_call(setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one)), "SO_BROADCAST still sets");
+    expect_eperm(sendto(fd, "hello", 5, 0, (void *) &bcast, sizeof(bcast)), "sendto 255.255.255.255");
+    close(fd);
+
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in at_group = in4("224.0.0.251", 0);
+    expect_eperm(bind(fd, (void *) &at_group, sizeof(at_group)), "binding to a group address");
+    check_call(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)), "SO_REUSEADDR still sets");
+    struct sockaddr_in any5353 = in4("0.0.0.0", 5353);
+    expect_eperm(bind(fd, (void *) &any5353, sizeof(any5353)), "binding UDP 0.0.0.0:5353");
+    struct sockaddr_in unicast5353 = in4("127.0.0.1", 5353);
+    expect_eperm(sendto(fd, "hello", 5, 0, (void *) &unicast5353, sizeof(unicast5353)), "unicast sendto 127.0.0.1:5353");
+
+    // Plain loopback datagrams still go both ways.
+    int rx = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in local = in4("127.0.0.1", 0);
+    socklen_t len = sizeof(local);
+    check_call(bind(rx, (void *) &local, sizeof(local)), "binding a loopback port");
+    getsockname(rx, (void *) &local, &len);
+    check_call(sendto(fd, "hello", 5, 0, (void *) &local, sizeof(local)), "sendto a loopback port");
+    struct pollfd pfd = {rx, POLLIN, 0};
+    char buf[8];
+    check(poll(&pfd, 1, 2000) == 1 && recv(rx, buf, sizeof(buf), 0) == 5, "the loopback datagram arrives");
+    close(rx);
+    close(fd);
+
+    // TCP: the LocalDevVPN range on any port, device services anywhere.
+    expect_eperm(tcp_connect4("10.7.0.1", 62078), "connect 10.7.0.1:62078");
+    expect_eperm(tcp_connect4("10.7.0.1", 49999), "connect 10.7.0.1 on a dynamic port");
+    expect_eperm(tcp_connect4("10.7.0.200", 1), "connect anywhere in 10.7.0.0/24");
+    expect_eperm(tcp_connect4("127.0.0.1", 62078), "connect lockdownd on the loopback");
+    expect_eperm(tcp_connect4("127.0.0.1", 58783), "connect RSD on the loopback");
+    expect_not_eperm(tcp_connect4("127.0.0.1", 8200), "connect 127.0.0.1:8200 (iCTRL)");
+    expect_not_eperm(tcp_connect4("127.0.0.1", 8321), "connect 127.0.0.1:8321 (debug server)");
+}
+
+static void policy_ipv6(unsigned lo) {
+    int hops = 1, loop = 1;
+    int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    check_call(setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops)), "IPV6_MULTICAST_HOPS still sets (the JDK needs it)");
+    check_call(setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof(loop)), "IPV6_MULTICAST_LOOP still sets");
+    check_call(setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &lo, sizeof(lo)), "IPV6_MULTICAST_IF still sets");
+    struct ipv6_mreq mreq = {.ipv6mr_interface = lo};
+    inet_pton(AF_INET6, "ff02::fb", &mreq.ipv6mr_multiaddr);
+    expect_eperm(setsockopt(fd, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, &mreq, sizeof(mreq)), "joining ff02::fb");
+    struct sockaddr_in6 mdns = in6("ff02::fb", 5353, lo), mapped = in6("::ffff:224.0.0.251", 5353, 0);
+    expect_eperm(sendto(fd, "hello", 5, 0, (void *) &mdns, sizeof(mdns)), "sendto [ff02::fb]:5353");
+    expect_eperm(sendto(fd, "hello", 5, 0, (void *) &mapped, sizeof(mapped)), "sendto [::ffff:224.0.0.251]:5353 (IPv4-mapped)");
+    struct sockaddr_in6 any5353 = in6("::", 5353, 0);
+    expect_eperm(bind(fd, (void *) &any5353, sizeof(any5353)), "binding UDP [::]:5353");
+    close(fd);
+
+    fd = socket(AF_INET6, SOCK_STREAM, 0);
+    struct sockaddr_in6 ula = in6("fd12:3456:789a::1", 443, 0);
+    expect_eperm(connect(fd, (void *) &ula, sizeof(ula)), "connect a ULA tunnel address");
+    close(fd);
+    fd = socket(AF_INET6, SOCK_STREAM, 0);
+    struct sockaddr_in6 mapped_vpn = in6("::ffff:10.7.0.1", 49999, 0);
+    expect_eperm(connect(fd, (void *) &mapped_vpn, sizeof(mapped_vpn)), "connect [::ffff:10.7.0.1]:49999 (IPv4-mapped, a port no IPv6 rule names)");
+    close(fd);
+    fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 mapped_group = in6("::ffff:239.255.42.99", 4242, 0);
+    expect_eperm(sendto(fd, "hello", 5, 0, (void *) &mapped_group, sizeof(mapped_group)), "sendto [::ffff:239.255.42.99]:4242 (IPv4-mapped)");
+    close(fd);
+}
+
+// 64 new loopback ports within the window go through (refused by nobody
+// listening), the 65th is EPERM, a port already reached still goes through.
+static void policy_scan(void) {
+    int base = 40000, refused = 0, other = 0;
+    for (int i = 0; i < 64; i++) {
+        int res = tcp_connect4("127.0.0.1", base + i);
+        if (res < 0 && errno == ECONNREFUSED)
+            refused++;
+        else if (res < 0 && errno == EPERM)
+            other++;
+    }
+    check(refused == 64 && other == 0, "64 new loopback ports within the window are not refused by the policy");
+    expect_eperm(tcp_connect4("127.0.0.1", base + 64), "the 65th new loopback port");
+    expect_not_eperm(tcp_connect4("127.0.0.1", base + 3), "a loopback port already reached in the window");
+    expect_not_eperm(tcp_connect4("127.0.0.1", 8200), "the allowed iCTRL port during the block");
+}
+
+int main(int argc, char **argv) {
     unsigned lo = if_nametoindex("lo");
     check(lo != 0, "the loopback has an index");
+    if (argc > 1 && strcmp(argv[1], "policy") == 0) {
+        policy_ipv4(lo);
+        policy_ipv6(lo);
+        policy_scan();
+        return failed;
+    }
     ipv4(lo);
     ipv6(lo);
     bind_to_device();

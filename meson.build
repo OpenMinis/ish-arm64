@@ -1766,6 +1766,7 @@ if get_option('kernel') == 'ish'
         'fs/sock.c',
         'fs/netlink.c',
         'fs/xnet.c',
+        'fs/netpolicy.c',
         'fs/pipe.c',
         'fs/sockrestart.c',
         'fs/lock.c',
