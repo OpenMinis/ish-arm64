@@ -725,6 +725,11 @@ int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) 
     update_thread_name();
     ish_diag_exec(strcmp(basename, "node") == 0);   // [FEAT-261027-15]
 
+    // Linux ends the other threads before closing the cloexec fds: one left
+    // running would find its fds gone (Dart's event loop then prints
+    // "Poll failed: Bad file descriptor" forever).
+    exec_end_other_threads();
+
     // cloexec
     // consider putting this in fd.c?
     fdtable_do_cloexec(current->files);
