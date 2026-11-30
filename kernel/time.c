@@ -71,6 +71,10 @@ dword_t sys_clock_gettime(dword_t clock, addr_t tp) {
         struct rusage_ rusage = rusage_get_current();
         ts.tv_sec = rusage.utime.sec;
         ts.tv_nsec = rusage.utime.usec * 1000;
+    } else if (clock == CLOCK_THREAD_CPUTIME_ID_) {
+        // Each guest task runs on its own host thread, and this runs on it.
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) < 0)
+            return errno_map();
     } else {
         clockid_t clock_id;
         if (clockid_to_real(clock, &clock_id)) return _EINVAL;
@@ -90,7 +94,10 @@ dword_t sys_clock_gettime(dword_t clock, addr_t tp) {
 dword_t sys_clock_getres(dword_t clock, addr_t res_addr) {
     STRACE("clock_getres(%d, %#x)", clock, res_addr);
     clockid_t clock_id;
-    if (clockid_to_real(clock, &clock_id)) return _EINVAL;
+    if (clock == CLOCK_PROCESS_CPUTIME_ID_ || clock == CLOCK_THREAD_CPUTIME_ID_)
+        clock_id = CLOCK_THREAD_CPUTIME_ID;
+    else if (clockid_to_real(clock, &clock_id))
+        return _EINVAL;
 
     struct timespec res;
     int err = clock_getres(clock_id, &res);
