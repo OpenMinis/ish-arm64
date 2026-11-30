@@ -327,8 +327,14 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
     }
     page_t page;
     if (addr != 0) {
-        if (PGOFFSET(addr) != 0)
-            return _EINVAL;
+        if (PGOFFSET(addr) != 0) {
+            // Only MAP_FIXED needs an aligned address. Otherwise it's a hint,
+            // and Linux rounds it up to a page (the Dart VM passes an
+            // unaligned one for its code pages).
+            if (flags & MMAP_FIXED)
+                return _EINVAL;
+            addr = (addr_t) PAGE_ROUND_UP(addr) << PAGE_BITS;
+        }
         page = PAGE(addr);
 #ifdef GUEST_ARM64
         // Reject hints that would overlap the stack region in low 4GB
