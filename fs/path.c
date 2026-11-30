@@ -268,6 +268,17 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
     return 0;
 }
 
+// Links under /proc (self, thread-self, <pid>/exe, cwd, fd/N) and the
+// /dev/fd and /dev/std* links into them resolve differently in every
+// process, so a process-wide cache would hand one process another's answer:
+// `readlink /proc/self/exe` failed in most freshly forked processes, and the
+// Dart SDK crashed on an empty Platform.resolvedExecutable.
+static bool path_is_per_process(const char *path) {
+    if (strncmp(path, "/proc", 5) == 0 && (path[5] == '/' || path[5] == '\0'))
+        return true;
+    return strncmp(path, "/dev/fd", 7) == 0 || strncmp(path, "/dev/std", 8) == 0;
+}
+
 int path_normalize(struct fd *at, const char *path, char *out, int flags) {
     assert(at != NULL);
     if (strcmp(path, "") == 0)
@@ -302,13 +313,14 @@ int path_normalize(struct fd *at, const char *path, char *out, int flags) {
     // lands during the walk bumps past it, so the result we then store is
     // already stale-tagged and the next lookup rejects it.
     uint64_t gen = path_cache_snapshot();
-    if (path_cache_get(full_input, flags, out, gen) == 0)
+    bool cacheable = !path_is_per_process(full_input);
+    if (cacheable && path_cache_get(full_input, flags, out, gen) == 0)
         return 0;
 
     int result = __path_normalize(at != NULL ? at_path : NULL, path, out, flags, 0);
 
     // Only successful results are cached; an error must be re-derived.
-    if (result == 0)
+    if (result == 0 && cacheable && !path_is_per_process(out))
         path_cache_set(full_input, flags, out, gen);
 
     return result;
