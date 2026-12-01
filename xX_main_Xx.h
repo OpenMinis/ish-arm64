@@ -30,7 +30,7 @@ void fakefs_set_rootfs_data_path(const char *abs_host_path);
 
 // -b GUEST=HOST[:ro]: show host directory (or file) HOST at GUEST, read-only
 // with :ro. Needs -f; the mount point is replaced by a link to HOST in the
-// rootfs and stays after exit (a later bind of GUEST replaces it).
+// rootfs, removed by a later start that finds no other ish on the rootfs.
 static int bind_from_cli(char *spec) {
     char *host = strchr(spec, '=');
     if (host == NULL || host == spec || host[1] == '\0') {

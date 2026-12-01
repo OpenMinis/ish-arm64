@@ -2437,6 +2437,7 @@ int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_o
                 g_bind_mounts[i].active = false;
                 return _EINVAL;
             }
+            bind_link_record(&g_fakefs_mount->fakefs, host_link);
             return 0;
         }
     }
@@ -2470,6 +2471,7 @@ int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_o
                 g_bind_mounts[i].active = false;
                 return _EINVAL;
             }
+            bind_link_record(&g_fakefs_mount->fakefs, host_link);
 
             /* Verify the symlink was created correctly */
             char readbuf[PATH_MAX];
@@ -2527,12 +2529,54 @@ int fakefs_bind_unmount(const char *linux_path) {
             char host_link[PATH_MAX];
             snprintf(host_link, sizeof(host_link), "%s", fix_path(linux_path));
             unlinkat(g_fakefs_mount->root_fd, host_link, 0);
+            bind_link_forget(&g_fakefs_mount->fakefs, host_link);
 
             return 0;
         }
     }
 
     return _ENOENT;
+}
+
+/* A bind mount's host link outlives the process that made it: with nothing
+ * mounted there, it still shows the host folder at the old guest path. Its
+ * target is relative, so once iOS moves the app's container (an update or
+ * reinstall changes its path), the link of the old container's path reaches
+ * the new container's folder, and deleting a file by an old path, as the
+ * Flutter tool does with the outputs of earlier builds, deletes the live one.
+ * So a mount removes the recorded links, and the host binds its folders again.
+ *
+ * Several ish processes may share a rootfs, and a link another one made may be
+ * in use. Each holds a shared lock on bind.lock, next to meta.db, from its
+ * mount until it umounts or exits; only one that finds nobody else there removes links,
+ * and a process starting meanwhile waits for it. The lock is the host's, so a
+ * crash releases it. On iOS the app is alone, and must not hold a file lock in
+ * its shared container: it would be killed for it when suspended. */
+static void remove_stale_bind_links(struct mount *mount, const char *db_path) {
+    int lock_fd = -1;
+    if (!FAKEFS_SOLE_PROCESS) {
+        char lock_path[PATH_MAX];
+        int dir_len = (int) (strrchr(db_path, '/') - db_path);
+        if (snprintf(lock_path, sizeof(lock_path), "%.*s/bind.lock", dir_len, db_path) >= (int) sizeof(lock_path))
+            return;
+        mount->fakefs.bind_lock = lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        if (lock_fd < 0)
+            return;
+
+        if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
+            while (flock(lock_fd, LOCK_SH) < 0 && errno == EINTR)
+                continue;
+            return;
+        }
+    }
+
+    if (bind_links_remove(&mount->fakefs, mount->root_fd) != SQLITE_OK)
+        printk("fakefs: could not remove the links of earlier bind mounts\n");
+
+    if (!FAKEFS_SOLE_PROCESS) {
+        while (flock(lock_fd, LOCK_SH) < 0 && errno == EINTR)
+            continue;
+    }
 }
 
 static int fakefs_mount(struct mount *mount) {
@@ -2558,6 +2602,9 @@ static int fakefs_mount(struct mount *mount) {
     if (err < 0)
         return err;
 
+    mount->fakefs.bind_lock = -1;
+    remove_stale_bind_links(mount, db_path);
+
     /* Store global reference for bind mount API */
     g_fakefs_mount = mount;
     memset(g_bind_mounts, 0, sizeof(g_bind_mounts));
@@ -2571,6 +2618,8 @@ static int fakefs_umount(struct mount *mount) {
     if (err != SQLITE_OK) {
         printk("sqlite failed to close: %d\n", err);
     }
+    if (mount->fakefs.bind_lock >= 0)
+        close(mount->fakefs.bind_lock);
     /* return realfs.umount(mount); */
     return 0;
 }
