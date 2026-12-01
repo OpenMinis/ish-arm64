@@ -63,6 +63,9 @@ if [ "$MOUNT_FLAG" = "-f" ]; then
     echo "########## bind-mount links ##########"
     sh tests/regress/regress_bind_stale.sh "$ISH" "$ROOTFS" || bind_status=1
     echo
+    echo "########## one folder at two bind mounts ##########"
+    sh tests/regress/regress_bind_cwd.sh "$ISH" "$ROOTFS" || bind_status=1
+    echo
 fi
 
 CC_GUEST="${CC_GUEST:-aarch64-linux-musl-gcc}"
