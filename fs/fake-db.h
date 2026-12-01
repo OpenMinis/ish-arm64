@@ -67,4 +67,9 @@ void inode_note_orphan(struct fakefs_db *fs, inode_t inode);
 void inode_clear_orphan(struct fakefs_db *fs, inode_t inode);
 void path_rename(struct fakefs_db *fs, const char *src, const char *dst);
 
+// The host link of a bind mount, relative to the root fd, removed at the next
+// mount (see remove_bind_links).
+void bind_link_record(struct fakefs_db *fs, const char *link);
+void bind_link_forget(struct fakefs_db *fs, const char *link);
+
 #endif
