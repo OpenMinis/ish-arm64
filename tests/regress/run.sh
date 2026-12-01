@@ -154,6 +154,20 @@ else
         echo "failed to build regress_leaked_thread_exit" >&2
         status=1
     fi
+
+    # timer after chained blocks.
+    echo
+    echo "########## timer after chained blocks ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_timer_after_chained_blocks" \
+            tests/regress/regress_timer_after_chained_blocks.c; then
+        out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_timer_after_chained_blocks 2>/dev/null)
+        echo "$out"
+        echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_timer_after_chained_blocks"
+    else
+        echo "failed to build regress_timer_after_chained_blocks" >&2
+        status=1
+    fi
 fi
 
 echo
