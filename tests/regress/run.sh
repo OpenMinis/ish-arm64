@@ -154,6 +154,20 @@ else
         echo "failed to build regress_leaked_thread_exit" >&2
         status=1
     fi
+
+    # vector fixed-point conversions.
+    echo
+    echo "########## vector fixed-point conversions ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_asimd_fixpt_cvt" \
+            tests/regress/regress_asimd_fixpt_cvt.c; then
+        out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_asimd_fixpt_cvt 2>/dev/null)
+        echo "$out"
+        echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_asimd_fixpt_cvt"
+    else
+        echo "failed to build regress_asimd_fixpt_cvt" >&2
+        status=1
+    fi
 fi
 
 echo
