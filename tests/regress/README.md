@@ -20,6 +20,8 @@ reintroduces one of them fails here instead of in a user's shell.
 | tmpfs | It could make files and folders and nothing else: no `unlink()`, `rename()`, links, `chmod()`, times, `truncate()`, `mmap()`, `pread()`, devices, pipes or sockets. | `regress_tmpfs_files.c` |
 | `run_androidfs.sh` | androidfs | `regress_androidfs.c` on a provider that behaves like Android's (`androidfs_host.c`): files, folders, names that are taken, renaming and what is left when a step of it fails, what others change, and how often the provider is asked |
 | POSIX timer `SIGEV_SIGNAL` | `sys_timer_create`'s `SIGEV_SIGNAL` branch left `timer->thread_pid` at 0, and `posix_timer_callback` resolves its target with `pid_get_task(thread_pid)`. Pid 0 is never a live task, so the lookup returned NULL and the callback dropped the signal — both syscalls reported success, the clock expired on time, and nothing was delivered. GNU coreutils `timeout` schedules its deadline this way, so `timeout 3 sleep 300` ran the full 300s and exited 0, which reads from the outside as "processes cannot be killed". busybox's `timeout` was unaffected: it polls with `kill(pid, 0)` from a watchdog grandchild and arms no timer, which is why the same command worked in one rootfs and hung in another. | `regress_syscall.c` |
+| Timer threads slept through a re-arm | Each timer's host thread slept toward its deadline in `nanosleep` and `timer_set` woke it with `SIGUSR1`. In the iOS app that signal never interrupted the sleep, so a timer set again slept to its old deadline. Flutter's event loops park their timerfd at the largest time when idle and set it to now for each task posted, so the engine's threads never woke: Raccoon's runner hung in `FlutterEngineRun` with every thread waiting. The thread now waits on a condition `timer_set` signals. | `regress_timerfd_rearm.c` |
+| `timerfd_settime` lock order | `sys_timerfd_settime` held `fd->lock` while `timer_set` took `timer->lock`; the timer thread holds `timer->lock` while `timerfd_callback` takes `fd->lock`. A timerfd re-armed as it fired deadlocked both threads (`dart pub get` froze). | `regress_timerfd_settime_race.c` |
 | JIT gadget-buffer OOM | `gen()` called `abort()` when `realloc()` could not grow the gadget buffer, so one guest process outgrowing memory (a `python3` thread pool backgrounded on a phone) killed the whole app — every other guest thread plus the UI — with SIGABRT in `gen_ldst`/`gen_step`. It also advanced `capacity` before the `realloc`, leaving it describing memory that was never allocated. | `regress_jit_oom.c` |
 | A mapped file that is cut | After `ftruncate()` the pages behind the new end raise SIGBUS in the host, too. A system call that was given such an address (`write(fd, map, n)`) ended the whole emulator; it says EFAULT now (kernel/user.c). The program that touches one itself got SIGSEGV, or a zero, or was ended as stuck, with an address that was the host's: it gets SIGBUS / BUS_ADRERR at the right one. | `regress_mmap_cut.c` |
 | A file that is cut while somebody has it mapped | Its size, what is read from it and what it grows by are right at once, and stay so when nobody has it mapped any more. A Windows host refuses to cut such a file; dbfs does without that, but with platform/nt it did not know that it has to: EBUSY. There what lies behind the new end reads as zeros and is no SIGBUS, so in a dbfs on Windows `regress_mmap_cut.c` and `regress_fault_state.c` fail. | `regress_cut_while_mapped.c` |
@@ -185,6 +187,14 @@ also checks CPU time inside timed waits. `/proc/ish/poll_spin` switches the four
 guards (`regfile`, `hupedge`, `deadline`, `backoff`) off one by one, e.g.
 `echo hupedge 0 > /proc/ish/poll_spin`; with all four off the test must fail
 (5 of 7 cases hang), which proves it catches the bug.
+
+`regress_poll_semantics.c` pins what the guards must not break, and two
+answers that differed from Linux:
+
+| Fix | What broke before it | Covered by |
+| --- | --- | --- |
+| `select` counts set bits | `select_common` returned the number of ready fds, so an fd ready to read and to write counted once. Linux returns the bits set across the three sets: 2. | `regress_poll_semantics.c` (`file/dir always ready`), `regress_ppoll_select.c` |
+| `ppoll` below a millisecond | `sys_ppoll` rounded its timespec down to `poll`'s milliseconds, so a 500 us `ppoll` returned at once and a loop around it spun (14,000 calls in 500 ms where Linux makes under 1,000). The timespec now reaches `poll_wait` as given, and an invalid one is `EINVAL`. | `regress_poll_semantics.c` (`ppoll 500us does not return early`), `regress_ppoll_select.c` |
 
 ## CLI command line longer than 4 KB (2026-10-26, ish-arm64#42)
 
