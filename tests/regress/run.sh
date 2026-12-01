@@ -138,6 +138,20 @@ else
         status=1
     fi
 
+    # SO_RCVTIMEO as aarch64 libcs number it.
+    echo
+    echo "########## SO_RCVTIMEO as aarch64 libcs number it ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_sockopt_rcvtimeo" \
+            tests/regress/regress_sockopt_rcvtimeo.c; then
+        out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_sockopt_rcvtimeo 2>/dev/null)
+        echo "$out"
+        echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_sockopt_rcvtimeo"
+    else
+        echo "failed to build regress_sockopt_rcvtimeo" >&2
+        status=1
+    fi
+
     # A process exiting while its other threads wait in epoll_wait must leave
     # the kernel able to fork. On a fast idle host the safety valve rarely
     # leaks anything, so this passing here is necessary, not sufficient; the
