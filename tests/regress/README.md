@@ -83,3 +83,11 @@ also checks CPU time inside timed waits. `/proc/ish/poll_spin` switches the four
 guards (`regfile`, `hupedge`, `deadline`, `backoff`) off one by one, e.g.
 `echo hupedge 0 > /proc/ish/poll_spin`; with all four off the test must fail
 (5 of 7 cases hang), which proves it catches the bug.
+
+`regress_poll_semantics.c` pins what the guards must not break, and two
+answers that differed from Linux:
+
+| Fix | What broke before it | Covered by |
+| --- | --- | --- |
+| `select` counts set bits | `select_common` returned the number of ready fds, so an fd ready to read and to write counted once. Linux returns the bits set across the three sets: 2. | `regress_poll_semantics.c` (`file/dir always ready`) |
+| `ppoll` below a millisecond | `sys_ppoll` rounded its timespec down to `poll`'s milliseconds, so a 500 us `ppoll` returned at once and a loop around it spun (14,000 calls in 500 ms where Linux makes under 1,000). The timespec now reaches `poll_wait` as given, and an invalid one is `EINVAL`. | `regress_poll_semantics.c` (`ppoll 500us does not return early`) |
