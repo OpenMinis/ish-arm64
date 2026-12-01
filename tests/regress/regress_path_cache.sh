@@ -37,6 +37,20 @@ check "$(cat $D/nx/f)" B "symlink created under a previously-missing intermediat
 ln -s $D/b $D/s1; ln $D/s1 $D/s2; rm $D/s1
 check "$(cat $D/s2/f)" B "hardlinked symlink still resolves after original removed"
 
+# /proc/self and the links under it resolve differently in every process, so
+# the process-wide cache must never answer them: a fresh process got the
+# previous one's /proc/self, and `readlink /proc/self/exe` failed.
+missing=0
+for i in $(seq 100); do
+    head -c 1 /proc/self/stat >/dev/null 2>&1 || missing=$((missing+1))
+done
+check "$missing" 0 "/proc/self/stat opens in 100 fresh processes"
+empty=0
+for i in $(seq 100); do
+    [ -n "$(readlink /proc/self/exe)" ] || empty=$((empty+1))
+done
+check "$empty" 0 "readlink /proc/self/exe answers in 100 fresh processes"
+
 rm -rf $D
 echo "path_cache: $pass passed, $fail failed"
 [ $fail -eq 0 ]
