@@ -14,8 +14,10 @@ pid_t_ sys_getppid() {
     STRACE("getppid()");
     pid_t_ ppid;
     lock(&pids_lock);
+    // The parent process: a child forked from a thread other than the
+    // group leader has that thread as its parent, whose tid is no process.
     if (current->parent != NULL)
-        ppid = current->parent->pid;
+        ppid = current->parent->tgid;
     else
         ppid = 0;
     unlock(&pids_lock);
