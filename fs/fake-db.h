@@ -2,6 +2,9 @@
 #define FS_FAKEFS_API_H
 
 #include <sqlite3.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "fs/fix_path.h"
 #include "misc.h"
 
@@ -66,5 +69,22 @@ void inode_note_orphan(struct fakefs_db *fs, inode_t inode);
 // After the cleanup of `inode` ran (whether or not it deleted the stats row).
 void inode_clear_orphan(struct fakefs_db *fs, inode_t inode);
 void path_rename(struct fakefs_db *fs, const char *src, const char *dst);
+
+// Whether this process is the only one that mounts its rootfs. On iOS only the
+// app does (the file provider extension opens meta.db, and mounts nothing);
+// elsewhere several ish processes may share one.
+#ifndef FAKEFS_SOLE_PROCESS
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define FAKEFS_SOLE_PROCESS 1
+#else
+#define FAKEFS_SOLE_PROCESS 0
+#endif
+#endif
+
+// The host links of bind mounts, relative to the root fd: recorded when made,
+// so a later mount can remove the ones no process uses any more.
+int bind_links_remove(struct fakefs_db *fs, int root_fd);
+void bind_link_record(struct fakefs_db *fs, const char *link);
+void bind_link_forget(struct fakefs_db *fs, const char *link);
 
 #endif

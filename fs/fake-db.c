@@ -1,4 +1,5 @@
 #include <string.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "kernel/errno.h"
@@ -289,6 +290,48 @@ static void sqlite_func_change_prefix(sqlite3_context *context, int argc, sqlite
     memcpy(out_blob, replacement, replacement_size);
     memcpy(out_blob + replacement_size, in_blob + start, in_size - start);
     sqlite3_result_blob(context, out_blob, out_size, sqlite3_free);
+}
+
+int bind_links_remove(struct fakefs_db *fs, int root_fd) {
+    static const char *select_sql = "select path from bind_links";
+    sqlite3_stmt *select = NULL;
+    int rc = db_prepare_checked(fs, select_sql, &select);
+    if (rc != SQLITE_OK)
+        return rc;
+
+    bool any = false;
+    while ((rc = db_step_checked(fs, select, select_sql)) == SQLITE_ROW) {
+        any = true;
+        const char *link = (const char *) sqlite3_column_text(select, 0);
+        struct stat stat;
+        if (link != NULL && fstatat(root_fd, link, &stat, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(stat.st_mode))
+            unlinkat(root_fd, link, 0);
+    }
+    sqlite3_finalize(select);
+    if (rc != SQLITE_DONE)
+        return rc;
+
+    // no write when there is nothing to forget
+    return any ? db_exec_oneshot(fs, "delete from bind_links") : SQLITE_OK;
+}
+
+static void bind_link_update(struct fakefs_db *fs, const char *sql, const char *link) {
+    db_begin_write(fs);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(fs->db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, link, -1, SQLITE_TRANSIENT);
+        db_exec_reset(fs, stmt);
+    }
+    sqlite3_finalize(stmt);
+    db_commit(fs);
+}
+
+void bind_link_record(struct fakefs_db *fs, const char *link) {
+    bind_link_update(fs, "insert or ignore into bind_links (path) values (?)", link);
+}
+
+void bind_link_forget(struct fakefs_db *fs, const char *link) {
+    bind_link_update(fs, "delete from bind_links where path = ?", link);
 }
 
 extern int fakefs_rebuild(struct fakefs_db *fs, int root_fd);
