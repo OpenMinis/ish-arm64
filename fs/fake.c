@@ -341,8 +341,15 @@ static void bind_mount_join(char *out, size_t out_size, const char *a, const cha
  * suppression is no-op until fakefs_set_rootfs_data_path() is called by
  * the host. */
 bool fakefs_bind_mount_resolve_path(const char *resolved, char *out_path, size_t out_size) {
-    for (int i = 0; i < FAKEFS_MAX_BIND_MOUNTS; i++) {
-        if (!g_bind_mounts[i].active)
+    return fakefs_bind_mount_resolve_path_via(-1, resolved, out_path, out_size);
+}
+
+bool fakefs_bind_mount_resolve_path_via(int slot, const char *resolved,
+                                        char *out_path, size_t out_size) {
+    /* The fd's own mount first (pass -1), then every mount in order. */
+    for (int pass = -1; pass < FAKEFS_MAX_BIND_MOUNTS; pass++) {
+        int i = pass < 0 ? slot : pass;
+        if (i < 0 || i >= FAKEFS_MAX_BIND_MOUNTS || !g_bind_mounts[i].active)
             continue;
         int hlen = g_bind_mounts[i].host_path_len;
         /* Skip mounts that contain the rootfs — reverse-mapping a
@@ -406,10 +413,12 @@ bool fakefs_bind_mount_translate_path(const char *path, char *out_path, size_t o
  * can map the same guest path to different host files per fs_context. */
 /* [FIX-261119-LP-W] 1: under a bind, `out_path` is the host path; 0: not
  * under a bind; _ENAMETOOLONG: under a bind, but the host path does not
- * fit `out_size` - callers fail the call with it, never use a cut path. */
+ * fit `out_size` - callers fail the call with it, never use a cut path.
+ * `out_slot` (or NULL): which bind mount it is, -1 for the hook's. */
 static int bind_translate(const char *path, char *out_path,
-                          size_t out_size, bool *out_via_hook) {
+                          size_t out_size, bool *out_via_hook, int *out_slot) {
     if (out_via_hook != NULL) *out_via_hook = false;
+    if (out_slot != NULL) *out_slot = -1;
     /* Normalize: if path lacks leading /, prepend it for comparison.
      * Bind mount table always stores paths with leading /. */
     char normalized[MAX_PATH];
@@ -444,6 +453,7 @@ static int bind_translate(const char *path, char *out_path,
                          cmp_path, i, out_size - 1);
                 return _ENAMETOOLONG;
             }
+            if (out_slot != NULL) *out_slot = i;
             return 1;
         }
     }
@@ -456,7 +466,7 @@ static int bind_translate(const char *path, char *out_path,
  * finds and no host call accepts - never as a cut path. */
 static bool bind_mount_translate_path_ex(const char *path, char *out_path,
                                          size_t out_size, bool *out_via_hook) {
-    int r = bind_translate(path, out_path, out_size, out_via_hook);
+    int r = bind_translate(path, out_path, out_size, out_via_hook, NULL);
     if (r < 0) {
         bind_mount_path_too_long(out_path, out_size);
         return true;
@@ -591,7 +601,7 @@ static inode_t bind_mount_ensure_inode_mode(struct fakefs_db *fs, struct mount *
     struct stat host_stat;
     char host_abs[PATH_MAX];
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs, sizeof(host_abs), NULL);
+    int tr = bind_translate(path, host_abs, sizeof(host_abs), NULL, NULL);
     if (tr < 0)
         return 0;
     if (tr > 0) {
@@ -722,7 +732,8 @@ static struct fd *fakefs_open_(struct mount *mount, const char *path, int flags,
     struct fd *fd;
     bool via_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook);
+    int bind_slot = -1;
+    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook, &bind_slot);
     if (tr < 0)
         return ERR_PTR(tr);
     bool via_bind = tr > 0;
@@ -759,6 +770,7 @@ static struct fd *fakefs_open_(struct mount *mount, const char *path, int flags,
         fd->real_fd = fd_no;
         fd->dir = NULL;
         fd->fake_via_bind = !via_hook;
+        fd->bind_mount = bind_slot + 1;
     } else {
         // A path meta.db doesn't have can only be created: no host open to
         // find out it isn't there (searches for modules, libraries and
@@ -895,8 +907,8 @@ static int fakefs_link(struct mount *mount, const char *src, const char *dst) {
     char host_src[PATH_MAX], host_dst[PATH_MAX];
     bool src_hook = false, dst_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int src_tr = bind_translate(src, host_src, sizeof(host_src), &src_hook);
-    int dst_tr = bind_translate(dst, host_dst, sizeof(host_dst), &dst_hook);
+    int src_tr = bind_translate(src, host_src, sizeof(host_src), &src_hook, NULL);
+    int dst_tr = bind_translate(dst, host_dst, sizeof(host_dst), &dst_hook, NULL);
     if (src_tr < 0)
         return src_tr;
     if (dst_tr < 0)
@@ -1232,7 +1244,7 @@ static int fakefs_unlink(struct mount *mount, const char *path) {
     char host_abs[PATH_MAX];
     bool via_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook);
+    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook, NULL);
     if (tr < 0)
         return tr;
     bool via_bind = tr > 0;
@@ -1312,7 +1324,7 @@ static int fakefs_rmdir(struct mount *mount, const char *path) {
     char host_abs[PATH_MAX];
     bool via_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook);
+    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook, NULL);
     if (tr < 0)
         return tr;
     bool via_bind = tr > 0;
@@ -1380,8 +1392,8 @@ static int fakefs_rename(struct mount *mount, const char *src, const char *dst) 
     char host_src[PATH_MAX], host_dst[PATH_MAX];
     bool src_hook = false, dst_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int src_tr = bind_translate(src, host_src, sizeof(host_src), &src_hook);
-    int dst_tr = bind_translate(dst, host_dst, sizeof(host_dst), &dst_hook);
+    int src_tr = bind_translate(src, host_src, sizeof(host_src), &src_hook, NULL);
+    int dst_tr = bind_translate(dst, host_dst, sizeof(host_dst), &dst_hook, NULL);
     if (src_tr < 0)
         return src_tr;
     if (dst_tr < 0)
@@ -1624,7 +1636,7 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
     char host_abs[PATH_MAX];
     bool via_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook);
+    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook, NULL);
     if (tr < 0) {
         ISH_SIGNPOST_SCOPE_END(fs, "fakefs_stat", _fs_spid);
         return tr;
@@ -1899,7 +1911,7 @@ static int fakefs_setattr(struct mount *mount, const char *path, struct attr att
     char host_abs_chk[PATH_MAX];
     bool _via_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs_chk, sizeof(host_abs_chk), &_via_hook);
+    int tr = bind_translate(path, host_abs_chk, sizeof(host_abs_chk), &_via_hook, NULL);
     if (tr < 0)
         return tr;
     if (tr > 0 && _via_hook) {
@@ -2012,7 +2024,7 @@ static int fakefs_mkdir(struct mount *mount, const char *path, mode_t_ mode) {
     char host_abs[PATH_MAX];
     bool via_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook);
+    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook, NULL);
     if (tr < 0)
         return tr;
     bool via_bind = tr > 0;
@@ -2158,7 +2170,7 @@ retry:
     bool entry_via_hook = false;
     /* [FIX-261119-LP-W] An entry whose host path does not fit cannot be
      * looked at: skipped, as an entry with no inode is below. */
-    if (bind_translate(entry_path, host_check, sizeof(host_check), &entry_via_hook) < 0)
+    if (bind_translate(entry_path, host_check, sizeof(host_check), &entry_via_hook, NULL) < 0)
         goto retry;
     if (entry_via_hook) {
         return res;
@@ -2674,7 +2686,7 @@ const struct fs_ops fakefs = {
 bool fakefs_bind_mount_translate_path(const char *path, char *out_path, size_t out_size) {
     /* [FIX-261119-LP-W] Too long for `out_path`: no host path (out_path is
      * left empty), so a caller cannot use a cut one. */
-    return bind_translate(path, out_path, out_size, NULL) > 0;
+    return bind_translate(path, out_path, out_size, NULL, NULL) > 0;
 }
 
 /* ===== Bind-mount file change notifications =====

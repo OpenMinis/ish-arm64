@@ -210,6 +210,10 @@ struct fd {
     // (a user-mounted host folder): fstat and fchmod then follow the bind
     // mount mode rule (see bind_mount_report_mode in fake.c).
     bool fake_via_bind;
+    // Slot + 1 of the bind mount this fd was opened through, 0 if none. Two
+    // mounts of one host folder resolve to the same host path, so only this
+    // tells getpath which guest path the process entered by.
+    int bind_mount;
     // [T-ish-exec-fewer-meta-txns] fakefs_open reads the stat row inside the
     // transaction it already holds for the path lookup and parks it here; the
     // first fstat after open (generic_openat's own) consumes it instead of
