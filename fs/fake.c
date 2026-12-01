@@ -189,8 +189,15 @@ static bool fakefs_host_path_contains_rootfs(const char *host_path, int host_pat
  * suppression is no-op until fakefs_set_rootfs_data_path() is called by
  * the host. */
 bool fakefs_bind_mount_resolve_path(const char *resolved, char *out_path, size_t out_size) {
-    for (int i = 0; i < FAKEFS_MAX_BIND_MOUNTS; i++) {
-        if (!g_bind_mounts[i].active)
+    return fakefs_bind_mount_resolve_path_via(-1, resolved, out_path, out_size);
+}
+
+bool fakefs_bind_mount_resolve_path_via(int slot, const char *resolved,
+                                        char *out_path, size_t out_size) {
+    /* The fd's own mount first (pass -1), then every mount in order. */
+    for (int pass = -1; pass < FAKEFS_MAX_BIND_MOUNTS; pass++) {
+        int i = pass < 0 ? slot : pass;
+        if (i < 0 || i >= FAKEFS_MAX_BIND_MOUNTS || !g_bind_mounts[i].active)
             continue;
         int hlen = g_bind_mounts[i].host_path_len;
         /* Skip mounts that contain the rootfs — reverse-mapping a
@@ -253,9 +260,11 @@ bool fakefs_bind_mount_translate_path(const char *path, char *out_path, size_t o
  * meta.db need to know — hook-routed paths must NOT be stored in meta.db,
  * since the `paths` table is keyed by guest path globally, while the hook
  * can map the same guest path to different host files per fs_context. */
-static bool bind_mount_translate_path_ex(const char *path, char *out_path,
-                                         size_t out_size, bool *out_via_hook) {
+static bool bind_mount_translate_path_slot(const char *path, char *out_path,
+                                           size_t out_size, bool *out_via_hook,
+                                           int *out_slot) {
     if (out_via_hook != NULL) *out_via_hook = false;
+    if (out_slot != NULL) *out_slot = -1;
     /* Normalize: if path lacks leading /, prepend it for comparison.
      * Bind mount table always stores paths with leading /. */
     char normalized[MAX_PATH];
@@ -285,10 +294,16 @@ static bool bind_mount_translate_path_ex(const char *path, char *out_path,
             (cmp_path[len] == '/' || cmp_path[len] == '\0')) {
             snprintf(out_path, out_size, "%s%s",
                      g_bind_mounts[i].host_path, cmp_path + len);
+            if (out_slot != NULL) *out_slot = i;
             return true;
         }
     }
     return false;
+}
+
+static bool bind_mount_translate_path_ex(const char *path, char *out_path,
+                                         size_t out_size, bool *out_via_hook) {
+    return bind_mount_translate_path_slot(path, out_path, out_size, out_via_hook, NULL);
 }
 
 static bool bind_mount_translate_path(const char *path, char *out_path, size_t out_size) {
@@ -393,7 +408,8 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
     char host_abs[PATH_MAX];
     struct fd *fd;
     bool via_hook = false;
-    bool via_bind = bind_mount_translate_path_ex(path, host_abs, sizeof(host_abs), &via_hook);
+    int bind_slot = -1;
+    bool via_bind = bind_mount_translate_path_slot(path, host_abs, sizeof(host_abs), &via_hook, &bind_slot);
     if (via_bind) {
         int real_flags = 0;
         if (flags & O_RDONLY_) real_flags |= O_RDONLY;
@@ -421,6 +437,7 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
         fd = fd_create(&realfs_fdops);
         fd->real_fd = fd_no;
         fd->dir = NULL;
+        fd->bind_mount = bind_slot + 1;
     } else {
         fd = realfs.open(mount, path, flags, 0666);
         if (IS_ERR(fd))
