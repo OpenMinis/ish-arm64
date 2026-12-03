@@ -1,4 +1,5 @@
 #include <string.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "kernel/errno.h"
@@ -291,6 +292,52 @@ static void sqlite_func_change_prefix(sqlite3_context *context, int argc, sqlite
     sqlite3_result_blob(context, out_blob, out_size, sqlite3_free);
 }
 
+// A bind mount's host link outlives the app: with nothing mounted there, it
+// still shows the host folder at the old guest path. Its target is relative,
+// so once iOS moves the app's container (an update or reinstall changes its
+// path), the link of the old container's path reaches the new container's
+// folder, and deleting a file by an old path, as the Flutter tool does with
+// the outputs of earlier builds, deletes the live one. The links go at every
+// mount; the host mounts its folders again.
+static int remove_bind_links(struct fakefs_db *fs, int root_fd) {
+    static const char *select_sql = "select path from bind_links";
+    sqlite3_stmt *select = NULL;
+    int rc = db_prepare_checked(fs, select_sql, &select);
+    if (rc != SQLITE_OK)
+        return rc;
+
+    while ((rc = db_step_checked(fs, select, select_sql)) == SQLITE_ROW) {
+        const char *link = (const char *) sqlite3_column_text(select, 0);
+        struct stat stat;
+        if (link != NULL && fstatat(root_fd, link, &stat, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(stat.st_mode))
+            unlinkat(root_fd, link, 0);
+    }
+    sqlite3_finalize(select);
+    if (rc != SQLITE_DONE)
+        return rc;
+
+    return db_exec_oneshot(fs, "delete from bind_links");
+}
+
+static void bind_link_update(struct fakefs_db *fs, const char *sql, const char *link) {
+    db_begin_write(fs);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(fs->db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, link, -1, SQLITE_TRANSIENT);
+        db_exec_reset(fs, stmt);
+    }
+    sqlite3_finalize(stmt);
+    db_commit(fs);
+}
+
+void bind_link_record(struct fakefs_db *fs, const char *link) {
+    bind_link_update(fs, "insert or ignore into bind_links (path) values (?)", link);
+}
+
+void bind_link_forget(struct fakefs_db *fs, const char *link) {
+    bind_link_update(fs, "delete from bind_links where path = ?", link);
+}
+
 extern int fakefs_rebuild(struct fakefs_db *fs, int root_fd);
 extern int fakefs_migrate(struct fakefs_db *fs, int root_fd);
 
@@ -386,6 +433,9 @@ int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
                             "and not exists (select 1 from paths where inode = stats.inode)") != SQLITE_OK)
         goto init_fail;
     if (db_exec_oneshot(fs, "delete from orphans") != SQLITE_OK)
+        goto init_fail;
+
+    if (remove_bind_links(fs, root_fd) != SQLITE_OK)
         goto init_fail;
 
     fs->lock = sqlite3_mutex_alloc(SQLITE_MUTEX_FAST);

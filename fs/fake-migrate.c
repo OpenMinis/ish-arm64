@@ -1,3 +1,8 @@
+#include <dirent.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "kernel/fs.h"
 #include "debug.h"
 #include "kernel/errno.h"
@@ -6,10 +11,52 @@
 
 // The value of the user_version pragma is used to decide what needs migrating.
 
+// fakefs keeps a guest's symlinks in files, so every host symlink under data/
+// is a bind mount's link, and links made before bind_links existed were never
+// recorded. Remove them all once; the host mounts its folders again at boot.
+static void remove_host_symlinks(int dir_fd) {
+    int fd = dup(dir_fd);
+    if (fd < 0)
+        return;
+    DIR *dir = fdopendir(fd);
+    if (dir == NULL) {
+        close(fd);
+        return;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+            continue;
+        unsigned char type = entry->d_type;
+        if (type == DT_UNKNOWN) {
+            struct stat stat;
+            if (fstatat(dirfd(dir), entry->d_name, &stat, AT_SYMLINK_NOFOLLOW) < 0)
+                continue;
+            type = S_ISLNK(stat.st_mode) ? DT_LNK : S_ISDIR(stat.st_mode) ? DT_DIR : DT_REG;
+        }
+        if (type == DT_LNK) {
+            unlinkat(dirfd(dir), entry->d_name, 0);
+            continue;
+        }
+        if (type != DT_DIR)
+            continue;
+        int child = openat(dirfd(dir), entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (child < 0)
+            continue;
+        remove_host_symlinks(child);
+        close(child);
+    }
+    closedir(dir);
+}
+
+static void remove_unrecorded_bind_links(struct fakefs_db *UNUSED(fs), int root_fd) {
+    remove_host_symlinks(root_fd);
+}
+
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 static struct migration {
     const char *sql;
-    void (*migrate)(struct fakefs_db *fs);
+    void (*migrate)(struct fakefs_db *fs, int root_fd);
 } migrations[] = {
     // version 1: add another index
     {
@@ -38,9 +85,15 @@ static struct migration {
         "create table orphans (inode integer primary key);"
         "delete from stats where not exists (select 1 from paths where inode = stats.inode);"
     },
+    // version 5: the host links of bind mounts, removed at the next mount so a
+    // folder the host no longer mounts there stops showing through
+    {
+        "create table bind_links (path blob primary key);",
+        remove_unrecorded_bind_links,
+    },
 };
 
-int fakefs_migrate(struct fakefs_db *fs, int UNUSED(root_fd)) {
+int fakefs_migrate(struct fakefs_db *fs, int root_fd) {
     sqlite3 *db = fs->db;
     int err;
     sqlite3_stmt *user_version = PREPARE("pragma user_version");
@@ -55,7 +108,7 @@ int fakefs_migrate(struct fakefs_db *fs, int UNUSED(root_fd)) {
         if (m.sql != NULL)
             EXEC(m.sql);
         if (m.migrate != NULL)
-            m.migrate(fs);
+            m.migrate(fs, root_fd);
         version++;
     }
     // for some reason placeholders aren't allowed in pragmas

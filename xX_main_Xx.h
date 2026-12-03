@@ -18,6 +18,27 @@
 #endif
 
 void real_tty_reset_term(void);
+int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_only);
+
+// -b <host path>[:<guest path>]: shows a host folder in a fakefs root, at its
+// own path unless a guest path is given, as an app mounts its folders.
+static int bind_mount_arg(const char *arg) {
+    char host[MAX_PATH], guest[MAX_PATH];
+    strlcpy(host, arg, sizeof(host));
+    char *colon = strchr(host, ':');
+    if (colon != NULL)
+        *colon = '\0';
+    strlcpy(guest, colon != NULL ? colon + 1 : host, sizeof(guest));
+
+    char folder[MAX_PATH];
+    strlcpy(folder, guest, sizeof(folder));
+    for (char *slash = strchr(folder + 1, '/'); slash != NULL; slash = strchr(slash + 1, '/')) {
+        *slash = '\0';
+        generic_mkdirat(AT_PWD, folder, 0755);
+        *slash = '/';
+    }
+    return fakefs_bind_mount(guest, host, false);
+}
 
 static void exit_handler(struct task *task, int code) {
     if (task->parent != NULL)
@@ -57,7 +78,9 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
     const char *workdir = NULL;
     const struct fs_ops *fs = &realfs;
     const char *console = "/dev/tty1";
-    while ((opt = getopt(argc, argv, "+r:f:d:c:n:")) != -1) {
+    const char *binds[16];
+    int bind_count = 0;
+    while ((opt = getopt(argc, argv, "+r:f:d:c:n:b:")) != -1) {
         switch (opt) {
             case 'r':
             case 'f':
@@ -74,6 +97,10 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
             case 'n':
                 if (native_offload_add(optarg) < 0)
                     fprintf(stderr, "warning: ignoring -n %s\n", optarg);
+                break;
+            case 'b':
+                if (bind_count < (int) (sizeof(binds) / sizeof(binds[0])))
+                    binds[bind_count++] = optarg;
                 break;
         }
     }
@@ -104,6 +131,12 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
         generic_mknodat(AT_PWD, "/dev/tty", S_IFCHR|0666, dev_make(TTY_ALTERNATE_MAJOR, DEV_TTY_MINOR));
         generic_mknodat(AT_PWD, "/dev/console", S_IFCHR|0666, dev_make(TTY_ALTERNATE_MAJOR, DEV_CONSOLE_MINOR));
         generic_mknodat(AT_PWD, "/dev/ptmx", S_IFCHR|0666, dev_make(TTY_ALTERNATE_MAJOR, DEV_PTMX_MINOR));
+    }
+    for (int b = 0; b < bind_count; b++) {
+        if (fs != &fakefs || bind_mount_arg(binds[b]) < 0) {
+            fprintf(stderr, "error mounting %s (needs -f)\n", binds[b]);
+            return 1;
+        }
     }
 
     char cwd[MAX_PATH + 1];
