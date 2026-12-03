@@ -371,6 +371,10 @@ extern void gadget_cmhs_scalar_i64(void);     // CMHS Dd, Dn, Dm (scalar compare
 extern void gadget_cmgt_scalar_i64(void);     // CMGT Dd, Dn, Dm (scalar compare greater than)
 extern void gadget_cmge_scalar_i64(void);     // CMGE Dd, Dn, Dm (scalar compare greater or equal)
 extern void gadget_cmeq_scalar_i64(void);     // CMEQ Dd, Dn, Dm (scalar compare equal)
+extern void gadget_scvtf_fixpt_vec(void);    // SCVTF Vd.T, Vn.T, #fbits
+extern void gadget_ucvtf_fixpt_vec(void);    // UCVTF Vd.T, Vn.T, #fbits
+extern void gadget_fcvtzs_fixpt_vec(void);   // FCVTZS Vd.T, Vn.T, #fbits
+extern void gadget_fcvtzu_fixpt_vec(void);   // FCVTZU Vd.T, Vn.T, #fbits
 extern void gadget_sri_imm_vec(void);      // SRI Vd, Vn, #imm (shift right and insert)
 extern void gadget_sli_imm_vec(void);      // SLI Vd, Vn, #imm (shift left and insert)
 extern void gadget_cmhi_vec(void);         // CMHI Vd, Vn, Vm (unsigned compare greater)
@@ -4517,6 +4521,31 @@ static int gen_simd_fp(struct gen_state *state, uint32_t insn) {
                 gen(state, rd | (rn << 8) | (shift << 16) | (esize << 24) | (Q << 28));
                 return 1;
             }
+        }
+    }
+
+    // SCVTF/UCVTF (vector, fixed-point): 0 Q U 011110 immh immb 11100 1 Rn Rd
+    // FCVTZS/FCVTZU (vector, fixed-point): 0 Q U 011110 immh immb 11111 1 Rn Rd
+    // Single (immh=01xx) and double (immh=1xxx); fbits = 2*esize_bits - immh:immb.
+    {
+        uint32_t masked = insn & 0x9f80fc00;
+        uint32_t immh = (insn >> 19) & 0xf;
+        bool to_fp = masked == 0x0f00e400;
+        bool to_int = masked == 0x0f00fc00;
+        if ((to_fp || to_int) && (immh & 0xc) != 0) {
+            uint32_t Q = (insn >> 30) & 1;
+            uint32_t U = (insn >> 29) & 1;
+            uint32_t immhb = (insn >> 16) & 0x7f;
+            uint32_t rd = insn & 0x1f;
+            uint32_t rn = (insn >> 5) & 0x1f;
+            uint32_t esize = (immh & 0x8) ? 3 : 2;
+            uint32_t fbits = (esize == 3 ? 128 : 64) - immhb;
+            void *gadget;
+            if (to_fp) gadget = U ? gadget_ucvtf_fixpt_vec : gadget_scvtf_fixpt_vec;
+            else gadget = U ? gadget_fcvtzu_fixpt_vec : gadget_fcvtzs_fixpt_vec;
+            gen(state, (unsigned long) gadget);
+            gen(state, rd | (rn << 8) | (fbits << 16) | (esize << 24) | (Q << 28));
+            return 1;
         }
     }
 

@@ -10448,6 +10448,79 @@ make_rounding_sra ursra, "urshl v3.8b, v0.8b, v1.8b", "urshl v3.16b, v0.16b, v1.
     gret
 
 /*
+ * SCVTF/UCVTF/FCVTZS/FCVTZU (vector, fixed-point), single and double
+ * Code stream: [gadget addr][rd | rn<<8 | fbits<<16 | esize<<24 | Q<<28]
+ * Scaling by 2^-fbits (or 2^fbits) is exact, so converting then scaling
+ * rounds once, as the fixed-point instruction does.
+ */
+.macro make_cvt_fixpt_vec name, to_fp, insn
+.gadget \name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #8
+    ubfx x12, x8, #24, #4
+    ubfx x17, x8, #28, #1
+
+    add x13, _cpu, #CPU_fp
+    add x14, x13, x9, lsl #4
+    add x15, x13, x10, lsl #4
+    ldr q0, [x15]
+
+    cmp x12, #3
+    b.eq 1f
+    .if \to_fp
+    mov w16, #127
+    sub w16, w16, w11
+    .else
+    mov w16, #127
+    add w16, w16, w11
+    .endif
+    lsl w16, w16, #23
+    dup v1.4s, w16
+    .if \to_fp
+    \insn v0.4s, v0.4s
+    fmul v0.4s, v0.4s, v1.4s
+    .else
+    fmul v0.4s, v0.4s, v1.4s
+    \insn v0.4s, v0.4s
+    .endif
+    b 2f
+1:
+    .if \to_fp
+    mov x16, #1023
+    sub x16, x16, x11
+    .else
+    mov x16, #1023
+    add x16, x16, x11
+    .endif
+    lsl x16, x16, #52
+    dup v1.2d, x16
+    .if \to_fp
+    \insn v0.2d, v0.2d
+    fmul v0.2d, v0.2d, v1.2d
+    .else
+    fmul v0.2d, v0.2d, v1.2d
+    \insn v0.2d, v0.2d
+    .endif
+2:
+    cbz x17, 3f
+    str q0, [x14]
+    gret
+3:
+    str d0, [x14]
+    str xzr, [x14, #8]
+    gret
+.endm
+
+make_cvt_fixpt_vec scvtf_fixpt_vec, 1, scvtf
+make_cvt_fixpt_vec ucvtf_fixpt_vec, 1, ucvtf
+make_cvt_fixpt_vec fcvtzs_fixpt_vec, 0, fcvtzs
+make_cvt_fixpt_vec fcvtzu_fixpt_vec, 0, fcvtzu
+
+/*
  * SRI (vector, immediate) - Shift right and insert
  * Code stream: [gadget addr][rd | rn<<8 | shift<<16 | esize<<24 | Q<<28]
  * For each element: rd = (rd & highmask) | (rn >> shift)
