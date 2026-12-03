@@ -41,7 +41,7 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
             task->zombie ? 'Z' :
             task->group->stopped ? 'T' :
             'R'); // I have no visibility into sleep state at the moment
-    proc_printf(buf, "%d ", task->parent ? task->parent->pid : 0);
+    proc_printf(buf, "%d ", task->parent ? task->parent->tgid : 0);
     proc_printf(buf, "%d ", task->group->pgid);
     proc_printf(buf, "%d ", task->group->sid);
     struct tty *tty = task->group->tty;
