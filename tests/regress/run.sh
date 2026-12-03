@@ -154,6 +154,34 @@ else
         echo "failed to build regress_leaked_thread_exit" >&2
         status=1
     fi
+
+    # execve must end the other threads before it closes cloexec fds.
+    echo
+    echo "########## exec ends other threads ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_exec_threads" \
+            tests/regress/regress_exec_threads.c; then
+        out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_exec_threads 2>/dev/null | tail -1)
+        echo "$out"
+        echo "$out" | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_exec_threads"
+    else
+        echo "failed to build regress_exec_threads" >&2
+        status=1
+    fi
+
+    # exit reported by the leader.
+    echo
+    echo "########## exit reported by the leader ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_exit_by_leader" \
+            tests/regress/regress_exit_by_leader.c; then
+        out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_exit_by_leader 2>/dev/null)
+        echo "$out"
+        echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_exit_by_leader"
+    else
+        echo "failed to build regress_exit_by_leader" >&2
+        status=1
+    fi
 fi
 
 echo

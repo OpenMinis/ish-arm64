@@ -209,7 +209,7 @@ noreturn void do_exit(int status) {
             pidfd_notify_exit(leader->pid);
             struct siginfo_ info = {
                 .code = SI_KERNEL_,
-                .child.pid = current->pid,
+                .child.pid = leader->pid,
                 .child.uid = current->uid,
                 .child.status = current->exit_code,
                 .child.utime = clock_from_timeval(group_rusage.utime),
@@ -219,8 +219,10 @@ noreturn void do_exit(int status) {
                 send_signal(parent, leader->exit_signal, info);
         }
 
+        // The process exited, whichever of its threads left last: report it
+        // by its leader, as wait() does. pids_lock keeps the leader unreaped.
         if (exit_hook != NULL)
-            exit_hook(current, status);
+            exit_hook(leader, status);
     skip_zombie_notify: ;
     }
 
@@ -267,6 +269,13 @@ noreturn void do_exit_group(int status) {
     struct tgroup *group = current->group;
     lock(&pids_lock);
     lock(&group->lock);
+    // Ended by a sibling's execve, not by a group exit: leave alone, so the
+    // exec'ing thread survives into its new program.
+    if (current->ended_by_exec && !group->doing_group_exit) {
+        unlock(&group->lock);
+        unlock(&pids_lock);
+        do_exit(status);
+    }
     bool is_group_leader = false;
     if (!group->doing_group_exit) {
         group->doing_group_exit = true;
@@ -473,6 +482,57 @@ noreturn void do_exit_group(int status) {
     unlock(&pids_lock);
 
     do_exit(status);
+}
+
+static int other_threads(struct tgroup *group) {
+    int count = 0;
+    struct task *task;
+    list_for_each_entry(&group->threads, task, group_links) {
+        if (task != current)
+            count++;
+    }
+    return count;
+}
+
+void exec_end_other_threads(void) {
+    struct tgroup *group = current->group;
+    lock(&pids_lock);
+    // A group exit, or another thread's exec, already under way ends this
+    // thread too.
+    if (group->doing_group_exit || current->ended_by_exec || other_threads(group) == 0) {
+        unlock(&pids_lock);
+        return;
+    }
+    struct task *task;
+    list_for_each_entry(&group->threads, task, group_links) {
+        if (task != current) {
+            task->ended_by_exec = true;
+            deliver_signal(task, SIGKILL_, SIGINFO_NIL);
+        }
+    }
+    group->stopped = false;
+    notify(&group->stopped_cond);
+    unlock(&pids_lock);
+
+    // Same bound as do_exit_group: a thread stuck in a host call must not
+    // hang the exec forever.
+    const int max_wait_ms = 10000;
+    int waited_ms = 0;
+    while (true) {
+        lock(&pids_lock);
+        int remaining = other_threads(group);
+        bool group_exiting = group->doing_group_exit;
+        unlock(&pids_lock);
+        if (remaining == 0 || group_exiting)
+            break;
+        if (waited_ms >= max_wait_ms) {
+            printk("exec: pid=%d %d threads did not end in %dms\n", current->pid, remaining, waited_ms);
+            break;
+        }
+        struct timespec pause = {0, 1000000L};
+        nanosleep(&pause, NULL);
+        waited_ms++;
+    }
 }
 
 // always called from init process
