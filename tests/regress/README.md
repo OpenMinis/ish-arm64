@@ -15,6 +15,8 @@ reintroduces one of them fails here instead of in a user's shell.
 | JIT gadget-buffer OOM | `gen()` called `abort()` when `realloc()` could not grow the gadget buffer, so one guest process outgrowing memory (a `python3` thread pool backgrounded on a phone) killed the whole app — every other guest thread plus the UI — with SIGABRT in `gen_ldst`/`gen_step`. It also advanced `capacity` before the `realloc`, leaving it describing memory that was never allocated. | `regress_jit_oom.c` |
 | AF_NETLINK stub hang | The stub answered a request only when it was sent with `sendto()`/`sendmsg()`, and its read was a bare blocking `read()` of the backing socketpair that ignored `MSG_PEEK`, `MSG_DONTWAIT` and `O_NONBLOCK`. busybox `ip` sends with `write()`, so `ip addr` waited for a reply that was never produced until the 900 s tool timeout or a manual stop (exit 143); iproute2 peeks first, and the peek consumed the only reply. Since the stub was switched on by default (`2952b439`) this hit every `ip addr \|\| ifconfig`. Now every send path is answered, links and addresses come from the host's `getifaddrs()`, what the host cannot tell us (routes, rules, neighbours) is `NLMSG_ERROR EOPNOTSUPP` at once, and no read blocks without bound. | `regress_netlink_stub.c` |
 | Leaked thread wedges every fork | `do_exit_group`'s safety valve gives up on a thread that has not left the group within 500 + 10*N ms, unlinks it and releases its sighand/files, but leaves the host thread running. A thread parked in `epoll_wait` then woke from `poll_wait`'s bounded 1 s host wait and dereferenced its torn-down `current->group`; in the idle check it did so holding `pids_lock`, faulted, and `jit_crash_handler` parked it forever with the lock held, so no `fork()` ever completed again (Minis 1.16(1), 2026-10-14, `gh` netpoller). `poll_wait` and `do_wait` now leave as soon as they wake up orphaned (`task_orphaned()`), and the post-syscall guard ends the thread. On an idle host the valve seldom leaks anything, so the test passing locally is necessary but not sufficient: the leak itself reproduces on a loaded iPhone. | `regress_leaked_thread_exit.c` |
+| Timer threads slept through a re-arm | Each timer's host thread slept toward its deadline in `nanosleep` and `timer_set` woke it with `SIGUSR1`. In the iOS app that signal never interrupted the sleep, so a timer set again slept to its old deadline. Flutter's event loops park their timerfd at the largest time when idle and set it to now for each task posted, so the engine's threads never woke: Raccoon's runner hung in `FlutterEngineRun` with every thread waiting. The thread now waits on a condition `timer_set` signals. | `regress_timerfd_rearm.c` |
+| `timerfd_settime` lock order | `sys_timerfd_settime` held `fd->lock` while `timer_set` took `timer->lock`; the timer thread holds `timer->lock` while `timerfd_callback` takes `fd->lock`. A timerfd re-armed as it fired deadlocked both threads (`dart pub get` froze). | `regress_timerfd_settime_race.c` |
 
 ## Running
 
@@ -82,3 +84,11 @@ also checks CPU time inside timed waits. `/proc/ish/poll_spin` switches the four
 guards (`regfile`, `hupedge`, `deadline`, `backoff`) off one by one, e.g.
 `echo hupedge 0 > /proc/ish/poll_spin`; with all four off the test must fail
 (5 of 7 cases hang), which proves it catches the bug.
+
+`regress_poll_semantics.c` pins what the guards must not break, and two
+answers that differed from Linux:
+
+| Fix | What broke before it | Covered by |
+| --- | --- | --- |
+| `select` counts set bits | `select_common` returned the number of ready fds, so an fd ready to read and to write counted once. Linux returns the bits set across the three sets: 2. | `regress_poll_semantics.c` (`file/dir always ready`), `regress_ppoll_select.c` |
+| `ppoll` below a millisecond | `sys_ppoll` rounded its timespec down to `poll`'s milliseconds, so a 500 us `ppoll` returned at once and a loop around it spun (14,000 calls in 500 ms where Linux makes under 1,000). The timespec now reaches `poll_wait` as given, and an invalid one is `EINVAL`. | `regress_poll_semantics.c` (`ppoll 500us does not return early`), `regress_ppoll_select.c` |

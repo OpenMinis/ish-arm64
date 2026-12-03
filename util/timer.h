@@ -62,6 +62,9 @@ struct timer {
     timer_callback_t callback;
     void *data;
     lock_t lock;
+    // What timer_set and timer_free wake the timer's thread with, from a
+    // sleep toward the old deadline.
+    pthread_cond_t cond;
 
     bool dead; // set by timer_free, the thread will free the timer if this is set when it finishes
 };

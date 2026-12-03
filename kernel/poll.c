@@ -96,13 +96,18 @@ static dword_t select_common(fd_t nfds, addr_t readfds_addr, addr_t writefds_add
     if (err < 0)
         return err;
 
+    // select counts set bits, so an fd ready to read and to write counts twice.
+    int ready = 0;
+    for (fd_t i = 0; i < nfds; i++)
+        ready += bit_test(i, readfds) + bit_test(i, writefds) + bit_test(i, exceptfds);
+
     if (readfds_addr && user_write(readfds_addr, readfds, fdset_size))
         return _EFAULT;
     if (writefds_addr && user_write(writefds_addr, writefds, fdset_size))
         return _EFAULT;
     if (exceptfds_addr && user_write(exceptfds_addr, exceptfds, fdset_size))
         return _EFAULT;
-    return err;
+    return ready;
 }
 
 dword_t sys_select(fd_t nfds, addr_t readfds_addr, addr_t writefds_addr, addr_t exceptfds_addr, addr_t timeout_addr) {
@@ -138,8 +143,10 @@ static int poll_event_callback(void *context, int types, union poll_fd_info info
     }
     return res;
 }
-dword_t sys_poll(addr_t fds, dword_t nfds, int_t timeout) {
-    STRACE("poll(0x%x, %d, %d)", fds, nfds, timeout);
+// A NULL timeout waits for ever.
+static dword_t poll_common(addr_t fds, dword_t nfds, struct timespec *timeout) {
+    STRACE("poll(0x%x, %d, %ld.%09lds)", fds, nfds,
+           timeout ? (long) timeout->tv_sec : -1L, timeout ? (long) timeout->tv_nsec : 0L);
     struct pollfd_ polls[nfds];
     if (fds != 0 || nfds != 0)
         if (user_read(fds, polls, sizeof(struct pollfd_) * nfds))
@@ -191,12 +198,7 @@ dword_t sys_poll(addr_t fds, dword_t nfds, int_t timeout) {
             polls[i].revents = POLL_NVAL;
     }
     struct poll_context context = {polls, files, nfds};
-    struct timespec timeout_ts;
-    if (timeout >= 0) {
-        timeout_ts.tv_sec = timeout / 1000;
-        timeout_ts.tv_nsec = (timeout % 1000) * 1000000;
-    }
-    int res = poll_wait(poll, poll_event_callback, &context, timeout < 0 ? NULL : &timeout_ts);
+    int res = poll_wait(poll, poll_event_callback, &context, timeout);
     poll_destroy(poll);
     for (unsigned i = 0; i < nfds; i++) {
         if (files[i] != NULL)
@@ -212,6 +214,16 @@ dword_t sys_poll(addr_t fds, dword_t nfds, int_t timeout) {
         if (user_write(fds, polls, sizeof(struct pollfd_) * nfds))
             return _EFAULT;
     return res;
+}
+
+dword_t sys_poll(addr_t fds, dword_t nfds, int_t timeout) {
+    if (timeout < 0)
+        return poll_common(fds, nfds, NULL);
+    struct timespec timeout_ts = {
+        .tv_sec = timeout / 1000,
+        .tv_nsec = (timeout % 1000) * 1000000,
+    };
+    return poll_common(fds, nfds, &timeout_ts);
 }
 
 dword_t sys_pselect(fd_t nfds, addr_t readfds_addr, addr_t writefds_addr, addr_t exceptfds_addr, addr_t timeout_addr, addr_t sigmask_addr) {
@@ -254,12 +266,19 @@ dword_t sys_pselect(fd_t nfds, addr_t readfds_addr, addr_t writefds_addr, addr_t
 }
 
 dword_t sys_ppoll(addr_t fds, dword_t nfds, addr_t timeout_addr, addr_t sigmask_addr, dword_t sigsetsize) {
-    int timeout = -1;
+    // ppoll's timeout is a timespec: rounding it to poll's milliseconds made
+    // a sub-millisecond wait return at once, so a loop around it spun.
+    struct timespec timeout_ts;
+    struct timespec *timeout = NULL;
     if (timeout_addr != 0) {
         struct timespec_ timeout_timespec;
         if (user_get(timeout_addr, timeout_timespec))
             return _EFAULT;
-        timeout = timeout_timespec.sec * 1000 + timeout_timespec.nsec / 1000000;
+        if ((int64_t) timeout_timespec.sec < 0 || (int64_t) timeout_timespec.nsec < 0 ||
+                timeout_timespec.nsec >= 1000000000)
+            return _EINVAL;
+        timeout_ts = convert_timespec(timeout_timespec);
+        timeout = &timeout_ts;
     }
 
     sigset_t_ mask;
@@ -270,5 +289,5 @@ dword_t sys_ppoll(addr_t fds, dword_t nfds, addr_t timeout_addr, addr_t sigmask_
         sigmask_set_temp(mask);
     }
 
-    return sys_poll(fds, nfds, timeout);
+    return poll_common(fds, nfds, timeout);
 }

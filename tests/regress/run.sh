@@ -154,6 +154,48 @@ else
         echo "failed to build regress_leaked_thread_exit" >&2
         status=1
     fi
+
+    # timerfd_settime while it fires.
+    echo
+    echo "########## timerfd_settime while it fires ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_timerfd_settime_race" \
+            tests/regress/regress_timerfd_settime_race.c; then
+        out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_timerfd_settime_race 2>/dev/null)
+        echo "$out"
+        echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_timerfd_settime_race"
+    else
+        echo "failed to build regress_timerfd_settime_race" >&2
+        status=1
+    fi
+
+    # timerfd set again fires.
+    echo
+    echo "########## timerfd set again fires ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_timerfd_rearm" \
+            tests/regress/regress_timerfd_rearm.c; then
+        out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_timerfd_rearm 2>/dev/null)
+        echo "$out"
+        echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_timerfd_rearm"
+    else
+        echo "failed to build regress_timerfd_rearm" >&2
+        status=1
+    fi
+
+    # ppoll below a millisecond, select's count.
+    echo
+    echo "########## ppoll below a millisecond, select's count ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_ppoll_select" \
+            tests/regress/regress_ppoll_select.c; then
+        out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_ppoll_select 2>/dev/null)
+        echo "$out"
+        echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_ppoll_select"
+    else
+        echo "failed to build regress_ppoll_select" >&2
+        status=1
+    fi
 fi
 
 echo
