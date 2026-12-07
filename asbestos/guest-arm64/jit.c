@@ -17,7 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/types.h>
 #include <sys/ucontext.h>
+#include <unistd.h>
 #include "kernel/diag.h"
 #include "asbestos/guest-arm64/jit.h"
 #include "asbestos/guest-arm64/aot.h"
@@ -110,6 +112,91 @@ static bool map_dual(void) {
     rw_delta = (intptr_t) rw - (intptr_t) rx;
     dual_map = true;
     return true;
+}
+
+// May this process run code it wrote? [FEAT-261207-02]
+//
+// On iOS an executable mapping can be created and then kill the whole app
+// (SIGKILL, uncatchable) the first time it runs, when the kernel does not
+// allow unsigned code. So the region is only mapped when that is known to be
+// allowed, and the AOT images / gadgets run otherwise:
+// - ISH_JIT_EMIT=1 - the app's go-ahead (its setting, and its OS-version
+//   policy for the debugger route);
+// - and either the `dynamic-codesigning` entitlement (TrollStore), or a
+//   debugger attached before the first block (CS_DEBUGGED: SideStore,
+//   StikDebug or Xcode on a development-signed build).
+// macOS (MAP_JIT under the hardened runtime, or no hardened runtime) is
+// unchanged.
+static const char *emit_note = "not tried";
+
+#if !TARGET_OS_OSX
+int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+#define JIT_CS_OPS_STATUS 0
+#define JIT_CS_OPS_ENTITLEMENTS_BLOB 7
+#define JIT_CS_OPS_DER_ENTITLEMENTS_BLOB 15
+#define JIT_CS_DEBUGGED 0x10000000u
+
+// The entitlement as a true boolean in the XML or DER blob the kernel holds.
+static bool has_true_entitlement(unsigned int op, const char *name) {
+    uint32_t head[2] = {0, 0};   // blob magic, total length (big-endian)
+    csops(getpid(), op, head, sizeof(head));   // ERANGE, header filled
+    uint32_t len = __builtin_bswap32(head[1]);
+    if (len <= sizeof(head) || len > (1u << 20))
+        return false;
+    uint8_t *blob = malloc(len);
+    if (!blob)
+        return false;
+    bool yes = false;
+    if (csops(getpid(), op, blob, len) == 0) {
+        size_t nlen = strlen(name);
+        for (uint8_t *p = blob + 8; p + nlen <= blob + len && !yes; p++) {
+            p = memmem(p, (size_t) (blob + len - p), name, nlen);
+            if (!p)
+                break;
+            const uint8_t *after = p + nlen, *end = blob + len;
+            if (op == JIT_CS_OPS_DER_ENTITLEMENTS_BLOB) {
+                // UTF8String key, then BOOLEAN TRUE: 01 01 ff
+                yes = end - after >= 3 && after[0] == 0x01 && after[1] == 0x01 && after[2] != 0;
+            } else {
+                // </key> then <true/> after any whitespace
+                static const char key_end[] = "</key>";
+                if (end - after < (ptrdiff_t) sizeof(key_end) - 1 || memcmp(after, key_end, sizeof(key_end) - 1))
+                    continue;
+                after += sizeof(key_end) - 1;
+                while (after < end && (*after == ' ' || *after == '\n' || *after == '\t' || *after == '\r'))
+                    after++;
+                yes = end - after >= 7 && !memcmp(after, "<true/>", 7);
+            }
+        }
+    }
+    free(blob);
+    return yes;
+}
+#endif
+
+static bool jit_exec_permitted(void) {
+#if TARGET_OS_OSX
+    emit_note = "macOS";
+    return true;
+#else
+    const char *go = getenv("ISH_JIT_EMIT");
+    if (!go || strcmp(go, "1")) {
+        emit_note = "not requested by the app (ISH_JIT_EMIT)";
+        return false;
+    }
+    if (has_true_entitlement(JIT_CS_OPS_DER_ENTITLEMENTS_BLOB, "dynamic-codesigning")
+        || has_true_entitlement(JIT_CS_OPS_ENTITLEMENTS_BLOB, "dynamic-codesigning")) {
+        emit_note = "dynamic-codesigning entitlement";
+        return true;
+    }
+    uint32_t flags = 0;
+    if (csops(getpid(), JIT_CS_OPS_STATUS, &flags, sizeof(flags)) == 0 && (flags & JIT_CS_DEBUGGED)) {
+        emit_note = "debugger attached (CS_DEBUGGED)";
+        return true;
+    }
+    emit_note = "not permitted: no dynamic-codesigning and no debugger attached at launch";
+    return false;
+#endif
 }
 
 static bool map_jit(void) {
@@ -3521,6 +3608,9 @@ size_t jit_describe(char *buf, size_t size) {
                        aot_only ? "AOT images only (no executable memory)" :
                        pic_on ? "JIT, position-independent" : "JIT";
     OUT("mode: %s\n", mode);
+#ifndef ISH_JIT_NO_EMIT
+    OUT("executable memory: %s\n", emit_note);
+#endif
     if (jit_on && !aot_only)
         OUT("code region: %.1f of %u MB used%s\n",
             (region_full ? REGION_SIZE : (size_t) region_used) / 1048576.0, REGION_SIZE >> 20,
@@ -3612,7 +3702,12 @@ static void jit_init(void) {
     bool have_region = false;
     bool dual = !TARGET_OS_OSX || getenv("ISH_JIT_DUALMAP") != NULL;
 #ifndef ISH_JIT_NO_EMIT
-    have_region = dual ? map_dual() : map_jit();
+    if (jit_exec_permitted()) {
+        have_region = dual ? map_dual() : map_jit();
+        if (!have_region)
+            emit_note = "permitted, but mapping the code region failed";
+    }
+    fprintf(stderr, "JIT: executable memory %s (%s)\n", have_region ? "on" : "off", emit_note);
 #endif
     bool have_images = aot_nregistered > 0;
     if (!have_region && !have_images) {
