@@ -85,6 +85,11 @@
 #define IPV6_RECVERR 25
 #define IPV6_V6ONLY 26
 #define IPV6_TCLASS 67
+// Linux's numbers, like the ones above: the packet-info options reach
+// px_setsockopt, which has no Winsock mapping for them and refuses.
+#define IP_PKTINFO 8
+#define IPV6_RECVPKTINFO 49
+#define IPV6_PKTINFO 50
 
 #define TCP_NODELAY 1
 #define TCP_MAXSEG 2
@@ -150,6 +155,14 @@ struct in6_addr {
 #define s6_addr __in6_u.__u6_addr8
 #define s6_addr16 __in6_u.__u6_addr16
 #define s6_addr32 __in6_u.__u6_addr32
+static const struct in6_addr px_in6addr_any;   // all zero
+#define in6addr_any px_in6addr_any
+#define IN6_IS_ADDR_UNSPECIFIED(a) \
+        (((const uint32_t *) (a))[0] == 0 && ((const uint32_t *) (a))[1] == 0 && \
+         ((const uint32_t *) (a))[2] == 0 && ((const uint32_t *) (a))[3] == 0)
+#define IN6_IS_ADDR_V4MAPPED(a) \
+        (((const uint32_t *) (a))[0] == 0 && ((const uint32_t *) (a))[1] == 0 && \
+         ((const uint32_t *) (a))[2] == __builtin_bswap32(0xffff))
 struct sockaddr_in6 {
     sa_family_t sin6_family;
     in_port_t sin6_port;

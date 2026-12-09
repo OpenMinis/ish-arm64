@@ -192,6 +192,7 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
     // smashed stack (a 16 KB command line overrunning argv_copy put
     // 0x616161616161 in main's return address) dladdr spun inside dyld
     // forever and the crashed CLI never exited.
+#if !defined(_WIN32)   // no SIGALRM there
     struct sigaction watchdog = {0};
     watchdog.sa_handler = crash_report_timeout;
     sigaction(SIGALRM, &watchdog, NULL);
@@ -200,6 +201,7 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
     sigaddset(&alrm, SIGALRM);
     sigprocmask(SIG_UNBLOCK, &alrm, NULL);
     alarm(CRASH_REPORT_TIMEOUT_S);
+#endif
 
     char buf[512];
     int len;

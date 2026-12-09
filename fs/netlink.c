@@ -5,9 +5,12 @@
 // query (no network request is made, nothing leaves the device).
 
 #include <errno.h>
+#if !defined(_WIN32)
 #include <ifaddrs.h>
+#endif
 #include <net/if.h>
-#if defined(__APPLE__)
+#if defined(_WIN32)
+#elif defined(__APPLE__)
 #include <net/if_dl.h>
 #include <net/if_types.h>
 #else
@@ -224,6 +227,12 @@ int netlink_host_snapshot(struct netlink_host_link **links, size_t *n_links,
     *links = NULL;
     *addrs = NULL;
     *n_links = *n_addrs = 0;
+#if defined(_WIN32)
+    // No getifaddrs: the guest sees the loopback link only, as the Windows
+    // line's interface ioctls do.
+    loopback_only(links, n_links, addrs, n_addrs);
+    return 0;
+#else
     struct ifaddrs *list = NULL;
     if (getifaddrs(&list) != 0 || list == NULL) {
         if (list != NULL)
@@ -370,6 +379,7 @@ int netlink_host_snapshot(struct netlink_host_link **links, size_t *n_links,
     if (*n_addrs > 0)
         qsort(*addrs, *n_addrs, sizeof(**addrs), by_index_addr);
     return 0;
+#endif
 }
 
 void netlink_host_free(struct netlink_host_link *links, struct netlink_host_addr *addrs) {

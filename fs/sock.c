@@ -5,9 +5,12 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#if !defined(_WIN32)
 #include <ifaddrs.h>
+#endif
 #include <net/if.h>
-#if defined(__APPLE__)
+#if defined(_WIN32)
+#elif defined(__APPLE__)
 #include <net/if_dl.h>
 #else
 #include <netpacket/packet.h>
