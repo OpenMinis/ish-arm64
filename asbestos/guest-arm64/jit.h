@@ -37,6 +37,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "asbestos/gen.h"
+#include "util/macopt.h"
 
 #define JIT_MAX_UNITS 1100
 
@@ -97,6 +98,12 @@ bool jit_chain_refused(struct fiber_block *from, int i, struct fiber_block *to);
 // running guest code.
 void jit_exec_ready(void);
 
+// The code region filled up: once no thread runs guest code, every block
+// of every address space goes (asbestos.c) and jit_region_reset() starts the
+// region and the translation registry over.
+bool jit_flush_pending(void);
+void jit_region_reset(void);
+
 // Module and file offset of guest address pc in the address space of tlb, the
 // same in every process (-1: not in a module), and a module's path: the block
 // profiler (ISH_BLOCK_PROF_FILE) counts by these.
@@ -105,6 +112,11 @@ void jit_module_path(int mod, char *buf, size_t size);
 
 // Host fault in native code: sync pinned guest registers into cpu_state.
 bool jit_crash_sync(void *ucontext);
+#if ISH_MAC_OPT
+// fastmem (kernel/sba.h): a host fault of native code in the window's alias.
+// true: handled (the page opened, or pc moved to the access's slow path).
+bool jit_fastmem_fault(void *ucontext);
+#endif
 
 // Guest init is exiting: ISH_JIT_STATS=1 prints counters, ISH_JIT_DUMP=<file>
 // writes the code region.

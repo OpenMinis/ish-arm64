@@ -9,9 +9,11 @@
 #endif
 #include "kernel/calls.h"
 #include "kernel/diag.h"
+#include "kernel/pmu.h"
 #include "kernel/mm.h"
 #include "kernel/futex.h"
 #include "kernel/ptrace.h"
+#include "kernel/hvf.h"
 #include "fs/fd.h"
 #include "fs/tty.h"
 #ifdef ISH_JIT
@@ -287,6 +289,11 @@ noreturn void do_exit_group(int status) {
     { extern void dump_block_prof(void);
       static int bp_dumped = 0;
       if (!bp_dumped && current && current->pid == 1) { bp_dumped = 1; dump_block_prof(); } }
+#if ISH_MAC_OPT
+    /* ISH_PMU: hardware counters of the thread that ran guest pid 1. */
+    { static int pmu_dumped = 0;
+      if (!pmu_dumped && current && current->pid == 1) { pmu_dumped = 1; pmu_report(); } }
+#endif
 #ifdef ISH_JIT
     { static int jit_reported = 0;
       if (!jit_reported && current && current->pid == 1) { jit_reported = 1; jit_report(); } }
@@ -409,6 +416,9 @@ noreturn void do_exit_group(int status) {
                     if (task != current && !task->exiting) {
                         still_alive++;
                         cpu_poke(&task->cpu);
+#if ISH_HVF
+                        hvf_kick(task);
+#endif
                         if (task->thread)
                             pthread_kill(task->thread, SIGUSR1);
                     }

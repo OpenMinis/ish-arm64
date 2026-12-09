@@ -8,6 +8,7 @@
 #include "util/list.h"
 #include "util/sync.h"
 #include "misc.h"
+#include "util/macopt.h"
 
 // Lazy reservation for MAP_NORESERVE regions (JSC heap cage, etc.).
 // Records address range and permissions without allocating page table entries.
@@ -52,6 +53,13 @@ struct mem {
 
     wrlock_t lock;
     lock_t cow_lock;
+
+#if ISH_MAC_OPT
+    struct sba_region *sba;   // kernel/sba.h, NULL when off
+    bool sba_dying;           // mem_destroy(): the shadow goes as a whole
+    bool sba_keep;            // pt_map() replacing pages: the shadow holds the new ones
+    struct hvf_mm *hvf;       // kernel/hvf.c, NULL until guest code runs in the VM
+#endif
 };
 
 // Address space layout for ARM64 guest.
@@ -60,10 +68,33 @@ struct mem {
 // walks are shallow (L0[0]→L1[0]→L2→L3 — the first two levels are always
 // index 0 and stay hot in cache). The 48-bit infrastructure remains available
 // for explicit high-address mmap hints (e.g., V8 CodeRange).
+#if ISH_MAC_OPT
+// The guard page starts a host page (16KB) of its own and the stack ends one,
+// so the stack's top host page holds stack only: fastmem (kernel/sba.h)
+// protects host pages, and gives native code the stack's top at full speed
+// only if nothing less accessible shares its host page.
+#define STACK_TOP_PAGE    0xffffcULL        // guard page at 0xffffc000
+#define STACK_INIT_PAGE   0xffffbULL        // initial stack page (growsdown)
+#define STACK_INIT_PAGES  4                 // mapped from the start: one host page
+#define STACK_TOP_ADDR    0xffffc000ULL     // SP starts here
+#else
 #define STACK_TOP_PAGE    0xffffeULL        // guard page at 0xffffe000
 #define STACK_INIT_PAGE   0xffffdULL        // initial stack page (growsdown)
 #define STACK_TOP_ADDR    0xffffe000ULL     // SP starts here
+#endif
+// mmap search starts here. Not 0xefffd like x86: the software TLB is direct
+// mapped (TLB_INDEX), and with the stack at 0xffffd the top stack pages and
+// the top mmap pages -- the executable, ld.so and the first heap, all hot --
+// shared slots (0xffffc000 and 0xefff4000 both index 0x1f83), so a busybox
+// shell loop missed the TLB ~37 times per iteration. From 0xeff74 down, the
+// top 8000 mmap pages miss every index of the top 128 stack pages (below
+// 0xffffc; 0xeff75 for a stack below 0xffffe).
+// (iOS keeps the old start, see util/macopt.h.)
+#if ISH_MAC_OPT
+#define MMAP_HOLE_START   0xeff74ULL
+#else
 #define MMAP_HOLE_START   0xefffdULL        // mmap search starts here (same as x86)
+#endif
 #define MMAP_HOLE_END     0x100ULL          // mmap search ends here (above guard pages)
 // Upper bound for valid user addresses (page number, 48-bit / 4K = 36-bit)
 #define USER_ADDR_MAX_PAGE  0xFFFFFFFFFULL
@@ -119,6 +150,14 @@ struct data {
     // Guest module id + 1 for the ARM64 JIT (asbestos/guest-arm64/jit.c), 0
     // until looked up. Not under ISH_JIT: app code sees this struct too.
     int jit_mod;
+#if ISH_MAC_OPT
+    // The shadow region data lives in (kernel/sba.h), NULL for host memory.
+    struct sba_region *sba;
+    // Where the Hypervisor.framework VM sees data (kernel/hvf.c), 0 if not,
+    // and the copy it sees when it cannot have the memory itself.
+    uint64_t hvf_ipa;
+    void *hvf_copy;
+#endif
 #if LEAK_DEBUG
     int pid;
     addr_t dest;

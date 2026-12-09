@@ -294,6 +294,62 @@ else
 fi
 rm -f "$starve_bin"
 
+# A compare, a load that takes the JIT's slow path, then a flag read: the
+# flags must come through the slow path's own compare. iSH exits 0 whatever
+# the guest does, so the verdict is read from what the test prints.
+echo
+echo "########## flags across a load's slow path ##########"
+flags_bin=$(mktemp -t regress_flags_slow_path)
+if "$CC_GUEST" -static -O1 -Wall -o "$flags_bin" tests/regress/regress_flags_slow_path.c &&
+        "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/dd of=/tmp/regress_flags_slow_path status=none < "$flags_bin" &&
+        "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/chmod 755 /tmp/regress_flags_slow_path; then
+    out=$("$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_flags_slow_path)
+    echo "$out"
+    case "$out" in ok*) echo "PASS: flags survive the slow path" ;; *) echo "FAIL: flags across the slow path"; status=1 ;; esac
+    "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/rm -f /tmp/regress_flags_slow_path
+else
+    echo "failed to build or stage regress_flags_slow_path" >&2
+    status=1
+fi
+rm -f "$flags_bin"
+
+# Stores to PROT_NONE and read-only pages that share a 16KB host page with
+# writable ones fault, in hot code too (fastmem protects host pages).
+echo
+echo "########## page rights within a host page ##########"
+rights_bin=$(mktemp -t regress_fastmem_rights)
+if "$CC_GUEST" -static -O1 -Wall -o "$rights_bin" tests/regress/regress_fastmem_rights.c &&
+        "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/dd of=/tmp/regress_fastmem_rights status=none < "$rights_bin" &&
+        "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/chmod 755 /tmp/regress_fastmem_rights; then
+    out=$("$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_fastmem_rights)
+    echo "$out"
+    case "$out" in ok*) echo "PASS: page rights within a host page" ;; *) echo "FAIL: page rights within a host page"; status=1 ;; esac
+    "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/rm -f /tmp/regress_fastmem_rights
+else
+    echo "failed to build or stage regress_fastmem_rights" >&2
+    status=1
+fi
+rm -f "$rights_bin"
+
+# What Go's asynchronous preemption does: a signal handler that pushes a
+# call at whatever instruction it interrupted, as fast as another thread can
+# send it; registers, flags and the interrupted system calls must survive.
+echo
+echo "########## a call pushed by a signal handler ##########"
+push_bin=$(mktemp -t regress_signal_pushcall)
+if "$CC_GUEST" -static -O1 -Wall -pthread -o "$push_bin" tests/regress/regress_signal_pushcall.c &&
+        "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/dd of=/tmp/regress_signal_pushcall status=none < "$push_bin" &&
+        "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/chmod 755 /tmp/regress_signal_pushcall; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_signal_pushcall 3)
+    echo "$out"
+    case "$out" in ok*) echo "PASS: pushed calls" ;; *) echo "FAIL: pushed calls"; status=1 ;; esac
+    "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/rm -f /tmp/regress_signal_pushcall
+else
+    echo "failed to build or stage regress_signal_pushcall" >&2
+    status=1
+fi
+rm -f "$push_bin"
+
 # UDP multicast over the loopback: joining and leaving groups, IP_PKTINFO
 # and IPV6_PKTINFO, a shared port, SO_BINDTODEVICE. iSH exits 0 whatever the
 # guest does, so the verdict is read from what the test prints.

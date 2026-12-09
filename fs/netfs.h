@@ -144,6 +144,16 @@ struct netfs_host_ops {
     // Returns >= 0 to go ahead, NETFS_GUARD_DENY or NETFS_GUARD_INTERRUPTED.
     // May block; NULL = never asks.
     int (*guard)(uint64_t handle, int op, const char *guest_path, bool is_dir, uint64_t fs_context);
+
+    // ---- appended: file modes (FEAT-261209-22) ----
+    // A network disk keeps no POSIX modes, so a regular file reads 0644 and
+    // nothing on it can be run. A host may keep them itself:
+    // get_mode: the permission bits (07777) kept for the regular file at
+    //   path, or -1 for none (it then reads 0644). Must not block.
+    // set_mode: chmod of the regular file at path; 0 or a positive errno.
+    // Both optional (NULL: chmod is accepted and ignored, as before).
+    int (*get_mode)(uint64_t handle, const char *path, uint64_t budget_key);
+    int (*set_mode)(uint64_t handle, const char *path, uint64_t budget_key, uint32_t mode);
 };
 
 // Register the callbacks (copied). Returns 0, or _EINVAL on an ABI mismatch.

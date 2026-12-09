@@ -10,6 +10,7 @@
 #include "kernel/vdso.h"
 #include "kernel/diag.h"
 #include "emu/interrupt.h"
+#include "kernel/hvf.h"
 
 #if is_gcc(9)
 #pragma GCC diagnostic ignored "-Waddress-of-packed-member"
@@ -171,6 +172,9 @@ void deliver_signal(struct task *task, int sig, struct siginfo_ info) {
     unlock(&sighand->lock);
     sighand_release(sighand);
     cpu_poke(&task->cpu);
+#if ISH_HVF
+    hvf_kick(task);
+#endif
 }
 
 void send_signal(struct task *task, int sig, struct siginfo_ info) {
@@ -217,6 +221,9 @@ void send_signal(struct task *task, int sig, struct siginfo_ info) {
         // boundary instead of waiting for INT_TIMER (up to 1024 cycles).
         // This reduces signal delivery latency from ~1024 to ~1 gadget.
         cpu_poke(&task->cpu);
+#if ISH_HVF
+        hvf_kick(task);
+#endif
     }
     unlock(&sighand->lock);
     sighand_release(sighand);

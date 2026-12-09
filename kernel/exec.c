@@ -20,6 +20,7 @@
 #include "kernel/vdso.h"
 #include "kernel/mm.h"
 #include "kernel/native_offload.h"
+#include "kernel/hvf.h"
 #include "tools/ptraceomatic-config.h"
 
 
@@ -169,6 +170,11 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     exec_elf_header header;
     if ((err = read_header(fd, &header)) < 0)
         return err;
+    // [FEAT-261209-22] A file that cannot be mapped (a network disk) cannot
+    // be loaded. Say so here, before the old program is torn down - found
+    // later, the caller was left with no memory and died of SIGSEGV.
+    if (fd->ops->mmap == NULL)
+        return _EACCES;
     exec_prg_header *ph;
     if ((err = read_prg_headers(fd, header, &ph)) < 0)
         return err;
@@ -274,6 +280,19 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
             current->mm->start_brk = current->mm->brk = BYTES_ROUND_UP(brk);
     }
 
+#if ISH_MAC_OPT
+    // Start the heap 12KB into a host page (16KB): musl's malloc puts a
+    // PROT_NONE page at the first brk, which then is the last page of its
+    // host page and the heap starts a host page of its own. fastmem
+    // (kernel/sba.h) protects host pages: a guard page sharing one with the
+    // heap's first pages sent every access to them the slow way. Linux
+    // places the heap at a random distance after the data anyway.
+    {
+        addr_t chunk = 16 * 1024;
+        current->mm->start_brk = current->mm->brk =
+            ((current->mm->start_brk + chunk - 1) & ~(chunk - 1)) + chunk - PAGE_SIZE;
+    }
+#endif
     addr_t entry = bias + header.entry_point;
     addr_t interp_base = 0;
 #ifdef GUEST_ARM64
@@ -324,8 +343,14 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
 
 #ifdef GUEST_ARM64
     // ARM64: stack near top of 48-bit address space
+#if ISH_MAC_OPT
+    if ((err = pt_map_nothing(current->mem, STACK_INIT_PAGE + 1 - STACK_INIT_PAGES, STACK_INIT_PAGES,
+                              P_WRITE | P_GROWSDOWN)) < 0)
+        goto beyond_hope;
+#else
     if ((err = pt_map_nothing(current->mem, STACK_INIT_PAGE, 1, P_WRITE | P_GROWSDOWN)) < 0)
         goto beyond_hope;
+#endif
     if ((err = pt_map_nothing(current->mem, STACK_TOP_PAGE, 1, P_READ)) < 0)
         goto beyond_hope;
     write_wrunlock(&current->mem->lock);
@@ -883,6 +908,18 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
     }
 
 #if defined(GUEST_ARM64)
+#if ISH_HVF
+    // Natively, in a VM (kernel/hvf.h), guest code needs none of what is
+    // injected below to work around emulating it: allocator, thread counts,
+    // V8 without its compilers. What changes behavior (NO_COLOR and the
+    // like) stays, and so does GODEBUG=asyncpreemptoff=1: Go's preemption
+    // signals break Go programs in the JIT too (esbuild: 2 runs in 12).
+    // (A thread that gets no vCPU runs it emulated anyway.)
+    bool native = hvf_on();
+#define EMULATED (!native)
+#else
+#define EMULATED 1
+#endif
     // Force-inject environment variables into every execve'd process.
     // mode=0: inject only if not present, mode=1: replace existing value
     static const struct { const char *kv; size_t prefix_len; int mode; } inject_envs[] = {
@@ -907,6 +944,12 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
         { "UV_THREADPOOL_SIZE=1", 19, 0 },
     };
     for (size_t vi = 0; vi < sizeof(inject_envs)/sizeof(inject_envs[0]); vi++) {
+#if ISH_HVF
+        if (native && (strncmp(inject_envs[vi].kv, "PYTHONMALLOC=", 13) == 0 ||
+                       strncmp(inject_envs[vi].kv, "GOMAXPROCS=", 11) == 0 ||
+                       strncmp(inject_envs[vi].kv, "UV_THREADPOOL_SIZE=", 19) == 0))
+            continue;
+#endif
         char *e = envp;
         char *found_at = NULL;
         while (*e != '\0') {
@@ -948,7 +991,7 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
     {
         const char *base = strrchr(filename, '/');
         base = base ? base + 1 : filename;
-        if (strcmp(base, "node") == 0) {
+        if (strcmp(base, "node") == 0 && EMULATED) {
             // Fallback (jitless) mode, see the mode choice below.
             static const char *inject_args_jitless[] = {
                 "--jitless",
@@ -1065,11 +1108,34 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
             }
         }
 
+#if ISH_HVF
+        // In the VM node runs as it ships but for Sparkplug: the node 22.15.1
+        // of Minis' rootfs fails in Sparkplug code on any arm64 Linux (docker
+        // too: a V8 fatal error in new FileHandle(), then a hang), and doing
+        // without it costs node ~6%.
+        if (strcmp(base, "node") == 0 && native) {
+            static const char arg[] = "--no-sparkplug";
+            char *p = argv;
+            while (*p != '\0')
+                p += strlen(p) + 1;
+            size_t total_used = (p - argv) + 1;
+            bool found = false;
+            for (char *q = argv; *q != '\0'; q += strlen(q) + 1)
+                found = found || strcmp(q, arg) == 0;
+            if (!found && total_used + sizeof(arg) + 1 <= ARGV_MAX) {
+                char *after_argv0 = argv + strlen(argv) + 1;
+                memmove(after_argv0 + sizeof(arg), after_argv0, total_used - (after_argv0 - argv));
+                memcpy(after_argv0, arg, sizeof(arg));
+                argc++;
+            }
+        }
+#endif
+
         // Inject LD_PRELOAD for zero_malloc.so to zero large malloc/free.
         // V8's Zone allocator reuses freed memory without zeroing, causing
         // stale pointer dereferences. This library zeros blocks >= 4096 bytes
         // on both malloc and free (Zone segments are >= 8KB).
-        if (strcmp(base, "node") == 0) {
+        if (strcmp(base, "node") == 0 && EMULATED) {
             static const char *ld_preload = "LD_PRELOAD=/lib/zero_free.so";
             size_t env_len = strlen(ld_preload) + 1;
 
@@ -1092,6 +1158,7 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
             }
         }
     }
+#undef EMULATED
 #endif
 
     // Native offload: check if this binary should run natively on the host.

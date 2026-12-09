@@ -29,6 +29,8 @@
 #include "emu/tlb.h"
 #include "kernel/fs.h"
 #include "kernel/memory.h"
+#include "kernel/sba.h"
+#include "util/macopt.h"
 #include "cpu-offsets.h"
 
 extern void jit_fiber_ret(void) __asm("fiber_ret");
@@ -42,6 +44,10 @@ static bool loop_off;     // ISH_JIT_LOOP=0: no register promotion in self-loops
 static bool simd_on;      // ISH_JIT_SIMD=0: leave SIMD/FP instructions to the gadgets
 static bool pin_on;       // ISH_JIT_PIN=0: no guest registers pinned in host registers
 static bool pic_on;       // ISH_JIT_PIC=1: position-independent code (see "PIC" below)
+#if ISH_MAC_OPT
+static bool sba_jit;      // ISH_SBA=0 turns off: memory accesses try the shadow window first (kernel/sba.h)
+static bool fastmem;      // ISH_FASTMEM=0 turns off: the window's alias faults instead of the byte map checks
+#endif
 static bool aot_only;     // ISH_JIT_AOT_ONLY=1: install AOT translations, translate nothing
                           // (what a build without the JIT would run)
 
@@ -214,6 +220,29 @@ static bool map_jit(void) {
 }
 #endif
 
+#if ISH_MAC_OPT
+static size_t region_start;           // what the stubs take, kept by a flush
+static _Atomic bool flush_wanted;       // full: start over once no guest code runs
+static _Atomic unsigned region_flushes;
+
+static size_t region_limit = REGION_SIZE;   // ISH_JIT_REGION_MB: less, to test flushes
+
+static uint8_t *region_alloc(size_t bytes) {
+    size_t off = atomic_fetch_add(&region_used, (bytes + 15) & ~(size_t) 15);
+    if (off + bytes > region_limit) {
+        region_full = true;
+        // A recording keeps pointers to what it recorded: no flush then.
+        if (region_start && !getenv("ISH_JIT_RECORD"))
+            flush_wanted = true;
+        return NULL;
+    }
+    return region + off;
+}
+
+bool jit_flush_pending(void) {
+    return atomic_load_explicit(&flush_wanted, memory_order_acquire);
+}
+#else
 static uint8_t *region_alloc(size_t bytes) {
     size_t off = atomic_fetch_add(&region_used, (bytes + 15) & ~(size_t) 15);
     if (off + bytes > REGION_SIZE) {
@@ -222,6 +251,7 @@ static uint8_t *region_alloc(size_t bytes) {
     }
     return region + off;
 }
+#endif
 
 // MAP_JIT W^X is per thread and only this thread's fiber runs its native
 // code, so a thread stays writable across the compiles and links of one
@@ -284,8 +314,13 @@ static inline bool fits(int64_t v, int bits) { return v >= -(1LL << (bits - 1)) 
 #define ENC_B(off) (0x14000000u | ((uint32_t) ((off) >> 2) & 0x3ffffff))
 #define NOP 0xD503201Fu
 
+#if ISH_MAC_OPT
+static void jit_segment_installed(struct fiber_block *b, const struct jit_units *U, unsigned first,
+                                  unsigned end, const uint8_t *code, unsigned words, const uint8_t *roles);
+#else
 static void jit_segment_installed(struct fiber_block *b, const struct jit_units *U, unsigned first,
                                   unsigned end, const uint8_t *code, unsigned words);
+#endif
 
 // ================================================================ native
 
@@ -301,6 +336,7 @@ static const int8_t pin_guest[] = {0, G_SP, 1, 2, 19, 3, 4, 21, 20, 22, 23, 30, 
 static const int8_t pin_host[]  = {19, 20, 21, 22, 23, 24, 25, 26, 27, 3, 4, 5, 6, 7, 13, 14};
 static const uint8_t lazy_pool[] = {16, 17, 0};
 #define H_CYC 15   // pinned mode: cpu->cycle lives in w15 between cold entry and exit
+#define SBA_REG 30 // shadow window base (kernel/sba.h) while native code runs
 static const uint8_t pool_nopin[] = {0, 3, 4, 5, 6, 7, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27};
 static int n_pinned;               // 0 when pinning is off
 static int prologue_words;          // cold-entry prologue length (hot entry offset)
@@ -325,7 +361,11 @@ static void pin_init(bool on) {
     // load_pinned(); PIC adds x9 = &code[0] before it and the link entry
     // (x29 = x9 - code) as its last word
     // x9 = &code[0] (2 words), load_pinned(), cross-module entry (1 word)
+#if ISH_MAC_OPT
+    prologue_words = n_pinned + (n_pinned ? 1 : 0) + (sba_jit ? 1 : 0) + (pic_on ? 3 : 0);
+#else
     prologue_words = n_pinned + (n_pinned ? 1 : 0) + (pic_on ? 3 : 0);
+#endif
     memset(pin_of, -1, sizeof(pin_of));
     for (int i = 0; i < n_pinned; i++)
         pin_of[pin_guest[i]] = pin_host[i];
@@ -353,6 +393,11 @@ struct em {
     uint64_t base;         // PIC: guest address the module's constants are relative to
     uint32_t buf[8192];
     unsigned n;
+#if ISH_MAC_OPT
+    // What each word is for (ISH_JIT_MAP writes it out for profiles): ROLE_*
+    uint8_t role[8192];
+    uint8_t cur_role;
+#endif
     int8_t host[33];
     uint8_t npool;
     int8_t owner[32];      // host register -> guest register (lazy pool), -1 free
@@ -361,6 +406,18 @@ struct em {
     // bailout / exit sites: branch at buf[at] must go to the stub for stream position spos
     struct { unsigned at; unsigned spos; uint8_t kind, stub; uintptr_t abs; } fix[1024];
     unsigned nfix;
+#if ISH_MAC_OPT
+    // Shadow window accesses (tlb_lookup()): the TLB lookup each falls back
+    // to, emitted after the body (finish_native()) and branching back.
+    // own: the slow path does the access itself (acc, on x9) and goes back
+    // past the folded one; chk: the register the checks looked at; flags:
+    // NZCV held the guest flags there, which the slow path's compare clobbers
+    struct { unsigned at[3], back, spos; uint8_t nat, bytes; bool write, own, flags; int8_t chk; uint32_t acc; } oop[512];
+    unsigned noop;
+    // fastmem: each access and where its slow path starts (fm_shadow)
+    struct { unsigned acc, slow; } fm[512];
+    unsigned nfm;
+#endif
     bool fail;
     bool hflags;   // host NZCV currently equals the guest flags
     int link_at[2];        // buffer index of the patchable direct-link nop per jump_ip slot
@@ -388,7 +445,33 @@ struct em {
 
 static void put(struct em *e, uint32_t x) {
     if (e->n >= sizeof(e->buf) / 4) { e->fail = true; return; }
+#if ISH_MAC_OPT
+    e->role[e->n] = e->cur_role;
+#endif
     e->buf[e->n++] = x;
+}
+
+// Word roles, for attributing profile samples (see cm_segment()).
+enum {
+    ROLE_GUEST = 'g',     // the guest instructions themselves
+    ROLE_TLB = 't',       // inline TLB lookup of a load / store
+    ROLE_SBA = 's',       // shadow window check before it (kernel/sba.h)
+    ROLE_REG = 'r',       // loads and write-backs of unpinned guest registers
+    ROLE_ENTRY = 'p',     // cold-entry prologue
+    ROLE_END = 'd',       // block end: chaining to a direct successor, cycle count
+    ROLE_RET = 'R',       // block end: ret through the return cache
+    ROLE_IND = 'I',       // block end: br / blr through the block cache
+    ROLE_SLOW = 'x',      // bail-out stubs back to the gadgets
+};
+static inline uint8_t set_role(struct em *e, uint8_t r) {
+#if ISH_MAC_OPT
+    uint8_t old = e->cur_role;
+    e->cur_role = r;
+    return old;
+#else
+    (void) e; (void) r;   // not kept on iOS (util/macopt.h)
+    return 0;
+#endif
 }
 
 static unsigned greg_off(int g) {
@@ -427,14 +510,18 @@ static int hreg(struct em *e, int g) {
     e->host[g] = (int8_t) h;
     e->owner[h] = (int8_t) g;
     e->locked |= 1u << h;
+    uint8_t r = set_role(e, ROLE_REG);
     put(e, 0xF9400000u | ((greg_off(g) / 8) << 10) | (1u << 5) | (uint32_t) h);  // ldr xh, [x1, #off]
+    set_role(e, r);
     return h;
 }
 
 static void writeback(struct em *e, int g) {
     if (e->pin[g] >= 0)
         return;   // pinned: stored at exits
+    uint8_t r = set_role(e, ROLE_REG);
     put(e, 0xF9000000u | ((greg_off(g) / 8) << 10) | (1u << 5) | (uint32_t) e->host[g]);  // str xh, [x1, #off]
+    set_role(e, r);
 }
 
 static void load_pinned(struct em *e) {
@@ -442,6 +529,14 @@ static void load_pinned(struct em *e) {
         put(e, 0xF9400000u | ((greg_off(pin_guest[i]) / 8) << 10) | (1u << 5) | (uint32_t) pin_host[i]);
     if (n_pinned)
         put(e, 0xB9400000u | ((CPU_cycle / 4) << 10) | (1u << 5) | H_CYC);   // ldr w15, [x1, #cycle]
+#if ISH_MAC_OPT
+    if (sba_jit) {
+        // x30 = the shadow window (kernel/sba.h) for as long as native code runs
+        int off = (int) (fastmem ? offsetof(struct tlb, sba_xbase) : offsetof(struct tlb, sba_base)) -
+                  (int) offsetof(struct tlb, entries);
+        put(e, 0xF8400000u | ((uint32_t) (off & 0x1ff) << 12) | (2u << 5) | SBA_REG);   // ldur x30, [x2, #sba_base or sba_xbase]
+    }
+#endif
 }
 
 // loop block: promoted registers <-> canonical pinned state
@@ -759,8 +854,18 @@ static uint32_t remap(struct em *e, uint32_t x, int kd, int kn, int km, int ka, 
 
 // Inline TLB lookup for guest address in T_A (bytes = access size); leaves
 // the host address in T_A. Branches to the unit's stub on a miss or crossing.
-static void tlb_lookup(struct em *e, unsigned bytes, bool write, unsigned spos) {
+#if ISH_MAC_OPT
+static void patch_here(struct em *e, unsigned at);
+#define TLB_LOOKUP_INLINE tlb_lookup_inline
+#else
+#define TLB_LOOKUP_INLINE tlb_lookup
+#endif
+
+// Inline TLB lookup for guest address in T_A (bytes = access size); leaves
+// the host address in T_A. Branches to the unit's stub on a miss or crossing.
+static void TLB_LOOKUP_INLINE(struct em *e, unsigned bytes, bool write, unsigned spos) {
     e->hflags = false;   // the checks below use cmp
+    uint8_t role = set_role(e, ROLE_TLB);
     put(e, 0x9240BC00u | (T_A << 5) | T_A);                    // and x9, x9, #0xffffffffffff
     put(e, 0xD34C6000u | (T_A << 5) | T_I);                    // ubfx x10, x9, #12, #13
     put(e, 0xCA400000u | (T_A << 16) | (25u << 10) | (T_I << 5) | T_I);  // eor x10, x10, x9, lsr #25
@@ -781,7 +886,88 @@ static void tlb_lookup(struct em *e, unsigned bytes, bool write, unsigned spos) 
     branch_stub(e, spos, 2);                                   // b.hi stub
     put(e, 0xF9400000u | ((offsetof(struct tlb_entry, data_minus_addr) / 8) << 10) | (T_I << 5) | T_E);  // ldr x11, [x10, #dma]
     put(e, 0x8B000000u | (T_A << 16) | (T_E << 5) | T_A);      // add x9, x11, x9
+    set_role(e, role);
 }
+
+#if ISH_MAC_OPT
+// Guest address in T_A -> host address in T_A.
+// With the shadow window (kernel/sba.h): below SBA_SPAN, a page the map
+// allows, accessed without crossing into the next one, is at x30 + address,
+// which is all the address waits for; the map byte is at x30 - map + page and the
+// checks are predicted branches. Anything else takes the TLB lookup, out of
+// line (finish_native()), which comes back here.
+// The window checks of guest address register ra (no flags touched); returns
+// the slow path's oop entry.
+static unsigned window_check(struct em *e, int ra, unsigned bytes, bool write, unsigned spos) {
+    uint8_t role = set_role(e, ROLE_SBA);
+    unsigned k = e->noop++, nat = 0;
+    if (fastmem) {
+        // Below SBA_SPAN, the alias's own protection does the rest: a page
+        // the guest may not access this way faults (jit_fastmem_fault()).
+        put(e, 0xD363FC0Au | (uint32_t) ra << 5);              // lsr x10, xa, #35
+        e->oop[k].at[nat++] = e->n; put(e, 0xB500000Au);       // cbnz x10, slow (not in the window)
+        goto done;
+    }
+    put(e, 0xD340FC0Au | (uint32_t) ra << 5 | 12u << 16);  // lsr x10, xa, #12
+    put(e, 0xD140014Au | (uint32_t) (SBA_MAP_ENTRIES >> 12) << 10);   // sub x10, x10, #entries, lsl #12 (page - map size)
+    e->oop[k].at[nat++] = e->n; put(e, 0xB6F8000Au);        // tbz x10, #63, slow (not below it: not in the window)
+    put(e, 0x386A6BCAu);                                    // ldrb w10, [x30, x10]
+    e->oop[k].at[nat++] = e->n; put(e, 0x3600000Au | (write ? 1u << 19 : 0));   // tbz w10, #(SBA_R or SBA_W), slow
+    if (bytes > 1) {
+        // the last byte in the next page: bit 12 differs (bytes <= 16)
+        put(e, 0x91000008u | (bytes - 1) << 10 | (uint32_t) ra << 5);   // add x8, xa, #(bytes - 1)
+        put(e, 0xCA000108u | (uint32_t) ra << 16);          // eor x8, x8, xa
+        e->oop[k].at[nat++] = e->n; put(e, 0x37600008u);    // tbnz x8, #12, slow (crosses into the next page)
+    }
+done:
+    e->oop[k].nat = nat;
+    e->oop[k].spos = spos;
+    e->oop[k].bytes = (uint8_t) bytes;
+    e->oop[k].write = write;
+    e->oop[k].own = false;
+    e->oop[k].flags = e->hflags;
+    e->oop[k].chk = (int8_t) ra;
+    set_role(e, role);
+    return k;
+}
+
+static void tlb_lookup(struct em *e, unsigned bytes, bool write, unsigned spos) {
+    // fastmem: the alias only for the accesses emit_ldst_window() places
+    if (!sba_jit || fastmem || e->noop == sizeof(e->oop) / sizeof(e->oop[0])) {
+        tlb_lookup_inline(e, bytes, write, spos);
+        return;
+    }
+    unsigned k = window_check(e, T_A, bytes, write, spos);
+    uint8_t role = set_role(e, ROLE_SBA);
+    put(e, 0x8B0903C9u);                                    // add x9, x30, x9
+    set_role(e, role);
+    e->oop[k].back = e->n;
+}
+
+// The TLB lookups the window accesses fall back to (tlb_lookup()).
+static void emit_window_slow_paths(struct em *e) {
+    e->nfm = 0;
+    for (unsigned k = 0; k < e->noop && !e->fail; k++) {
+        if (fastmem && e->oop[k].own) {
+            e->fm[e->nfm].acc = e->oop[k].back - 1;
+            e->fm[e->nfm++].slow = e->n;
+        }
+        for (unsigned i = 0; i < e->oop[k].nat; i++)
+            patch_here(e, e->oop[k].at[i]);
+        if (e->oop[k].chk != T_A)
+            put(e, 0xAA0003E0u | (uint32_t) e->oop[k].chk << 16 | T_A);   // mov x9, xa
+        tlb_lookup_inline(e, e->oop[k].bytes, e->oop[k].write, e->oop[k].spos);
+        // The checks leave the flags alone, so the code after the access may
+        // still read them from NZCV; cpu_state has them (store_flags()).
+        if (e->oop[k].flags)
+            load_flags(e);
+        if (e->oop[k].own)
+            put(e, e->oop[k].acc);                                          // the access, on x9
+        put(e, ENC_B(4 * ((int64_t) e->oop[k].back - (int64_t) e->n)));   // b back
+    }
+    e->noop = 0;
+}
+#endif
 
 // Load/store translation. Returns false if the form is unsupported.
 // ---- SIMD & FP: guest V registers live in cpu->fp; an instruction loads the
@@ -1050,7 +1236,147 @@ static bool emit_ldst_fp(struct em *e, uint32_t x, unsigned spos) {
     return true;
 }
 
+#if ISH_MAC_OPT
+// x9 = xn + imm (|imm| < 4096)
+static void add_x9(struct em *e, int hn, int64_t imm) {
+    if (imm >= 0) put(e, 0x91000000u | ((uint32_t) imm << 10) | ((uint32_t) hn << 5) | T_A);   // add x9, xn, #imm
+    else put(e, 0xD1000000u | ((uint32_t) -imm << 10) | ((uint32_t) hn << 5) | T_A);          // sub x9, xn, #-imm
+}
+
+// Shadow window loads and stores with the window base folded into the host
+// access (sba_jit): the checks look at the guest address - the base register
+// itself when nothing is added to it - while the access adds x30 in its own
+// addressing mode, [x30, xn] or [x11, xn] with x11 = x30 + offset, which does
+// not wait for the base. The address then takes no more steps to the load
+// than on the guest (it took two adds before), which is what loops chasing
+// pointers wait for. The slow path does the access on the TLB's host address
+// and comes back past it. Forms it does not take go to emit_ldst()'s own.
+static bool emit_ldst_window(struct em *e, uint32_t x, unsigned spos) {
+    if (!sba_jit || e->noop == sizeof(e->oop) / sizeof(e->oop[0]))
+        return false;
+    bool fp = x & (1u << 26);
+    if (fp && !simd_on)
+        return false;
+    if ((x & 0x3A000000u) == 0x28000000u) {                                   // pair
+        unsigned opc = x >> 30, L = (x >> 22) & 1, idx = (x >> 23) & 3;
+        int rt = x & 31, rt2 = (x >> 10) & 31, rn = (x >> 5) & 31;
+        unsigned scale;
+        if (fp) {
+            if (opc == 3 || idx == 0) return false;
+            scale = 2 + opc;
+        } else {
+            if (opc == 3 || (opc == 1 && !L) || idx == 0) return false;
+            scale = opc == 2 ? 3 : 2;
+            if ((idx == 1 || idx == 3) && ((rn == rt && rt != 31) || (rn == rt2 && rt2 != 31))) return false;
+            if (L && rt == rt2) return false;
+        }
+        int64_t imm = sext((x >> 15) & 0x7f, 7) << scale;
+        if (imm < -4095 || imm > 4095) return false;
+        int gn = rn == 31 ? G_SP : rn;
+        int hn = hreg(e, gn);
+        int ht = 0, ht2 = 0;
+        if (fp) {
+            if (!L) { vload(e, V_N, rt); vload(e, V_M, rt2); }
+            ht = V_N; ht2 = V_M;
+        } else {
+            ht = rt == 31 ? 31 : hreg(e, rt);
+            ht2 = rt2 == 31 ? 31 : hreg(e, rt2);
+        }
+        int64_t at = idx == 1 ? 0 : imm;   // post-index: the access is at xn
+        int ra = hn;
+        if (at) { add_x9(e, hn, at); ra = T_A; }
+        unsigned k = window_check(e, ra, 2u << scale, !L, spos);
+        uint32_t base = (x & 0xC0400000u) | (fp ? 0x2D000000u : 0x29000000u) | ((uint32_t) ht2 << 10) | (uint32_t) ht;
+        put(e, 0x8B0003CBu | (uint32_t) hn << 16);                                 // add x11, x30, xn
+        put(e, base | ((uint32_t) (at >> scale) & 0x7f) << 15 | (T_E << 5));       // ldp/stp t, t2, [x11, #at]
+        e->oop[k].own = true;
+        e->oop[k].acc = base | (T_A << 5);                                         // ldp/stp t, t2, [x9]
+        e->oop[k].back = e->n;
+        if (fp && L) { vstore(e, V_N, rt); vstore(e, V_M, rt2); }
+        if (!fp && L) {
+            if (rt != 31) writeback(e, rt);
+            if (rt2 != 31) writeback(e, rt2);
+        }
+        if (idx == 1 || idx == 3) ldst_wb(e, gn, hn, imm);
+        return true;
+    }
+    unsigned size = x >> 30, opc = (x >> 22) & 3;
+    int rt = x & 31, rn = (x >> 5) & 31;
+    unsigned scale;
+    if (fp) {
+        bool q = opc >= 2;
+        if (q && size) return false;
+        scale = q ? 4 : size;
+    } else {
+        if ((opc == 3 && size >= 2) || (size == 3 && opc == 2)) return false;   // prfm and the rest: emit_ldst()
+        scale = size;
+    }
+    bool load = fp ? (opc & 1) : opc != 0;
+    int64_t imm = 0;
+    int wbmode = 0;   // 0 none, 1 post, 2 pre
+    bool regoff = false;
+    if ((x & 0x3B000000u) == 0x39000000u) {                       // unsigned offset
+        imm = (int64_t) ((x >> 10) & 0xfff) << scale;
+        if (imm > 4095) return false;
+    } else if ((x & 0x3B200000u) == 0x38000000u) {                // imm9 forms
+        unsigned k = (x >> 10) & 3;
+        if (k == 2) return false;                                 // unprivileged
+        imm = sext((x >> 12) & 0x1ff, 9);
+        wbmode = k == 1 ? 1 : k == 3 ? 2 : 0;
+        if (!fp && wbmode && rn == rt && rt != 31) return false;
+    } else if ((x & 0x3B200C00u) == 0x38200800u) {                // register offset
+        if (!(((x >> 13) & 7) & 2)) return false;                 // 32-bit index with option<2 undefined
+        regoff = true;
+    } else {
+        return false;
+    }
+    int gn = rn == 31 ? G_SP : rn;
+    int hn = hreg(e, gn);
+    int ht;
+    if (fp) {
+        if (!load) vload(e, V_N, rt);
+        ht = V_N;
+    } else {
+        ht = rt == 31 ? 31 : hreg(e, rt);
+    }
+    // the access register-offset form: [base, index]
+    uint32_t sizeopc = x & 0xC0C00000u, vbit = fp ? 1u << 26 : 0;
+    int bse, idxr, ra;
+    if (regoff) {
+        int rm = (x >> 16) & 31;
+        int hm = rm == 31 ? 31 : hreg(e, rm);
+        unsigned option = (x >> 13) & 7, S = (x >> 12) & 1;
+        put(e, 0x8B200000u | ((uint32_t) hm << 16) | (option << 13) | ((S ? scale : 0) << 10) | ((uint32_t) hn << 5) | T_A);
+        ra = T_A; bse = SBA_REG; idxr = T_A;
+    } else {
+        int64_t at = wbmode == 1 ? 0 : imm;   // post-index: the access is at xn
+        ra = hn; bse = SBA_REG; idxr = hn;
+        if (at) {
+            add_x9(e, hn, at);
+            ra = T_A; bse = T_E;
+        }
+        if (bse == T_E) {
+            if (at >= 0) put(e, 0x91000000u | ((uint32_t) at << 10) | (SBA_REG << 5) | T_E);   // add x11, x30, #at
+            else put(e, 0xD1000000u | ((uint32_t) -at << 10) | (SBA_REG << 5) | T_E);         // sub x11, x30, #-at
+        }
+    }
+    unsigned k = window_check(e, ra, 1u << scale, !load, spos);
+    put(e, sizeopc | vbit | 0x38206800u | ((uint32_t) idxr << 16) | ((uint32_t) bse << 5) | (uint32_t) ht);   // ldr/str t, [base, index]
+    e->oop[k].own = true;
+    e->oop[k].acc = sizeopc | vbit | 0x39000000u | (T_A << 5) | (uint32_t) ht;          // ldr/str t, [x9]
+    e->oop[k].back = e->n;
+    if (fp && load) vstore(e, V_N, rt);   // the host load zeroed the rest of the register
+    if (!fp && load && rt != 31) writeback(e, rt);
+    if (wbmode) ldst_wb(e, gn, hn, imm);
+    return true;
+}
+#endif
+
 static bool emit_ldst(struct em *e, uint32_t x, unsigned spos) {
+#if ISH_MAC_OPT
+    if (emit_ldst_window(e, x, spos))
+        return true;
+#endif
     if (x & (1u << 26))
         return simd_on && emit_ldst_fp(e, x, spos);
     // --- load/store pair ---
@@ -1298,7 +1624,57 @@ static struct rec_seg *record_segment(const struct em *e) {
 
 // Resolve stub branches and append stubs: x28 = &code[spos + 1]; b code[spos].
 // Returns the installed code, NULL if the segment could not be installed.
+#if ISH_MAC_OPT
+// fastmem: for each word of the code region, where the slow path of the access
+// there starts (word index + 1), 0 for anything else; the top bits count the
+// faults that went there (FM_COUNT). jit_fastmem_fault() looks the faulting
+// access up here.
+static uint32_t *fm_shadow;
+#define FM_IDX 0x1ffffffu      // 32M words: 128MB of code
+#define FM_COUNT (1u << 25)
+#define FM_PATCH 8             // faults sent to the slow path before the access goes there for good
+
+static void fm_record(struct em *e, uint8_t *dst) {
+    if (!fastmem || !fm_shadow)
+        return;
+    uintptr_t base = (uintptr_t) (dst - region) / 4;
+    for (unsigned i = 0; i < e->nfm; i++)
+        __atomic_store_n(&fm_shadow[base + e->fm[i].acc], (uint32_t) (base + e->fm[i].slow + 1), __ATOMIC_RELEASE);
+}
+
+bool jit_fastmem_fault(void *ucontext) {
+    ucontext_t *uc = ucontext;
+    uintptr_t pc = uc->uc_mcontext->__ss.__pc;
+    if (!fastmem || !fm_shadow || pc < (uintptr_t) region || pc >= (uintptr_t) region + REGION_SIZE)
+        return false;
+    uint32_t *sh = &fm_shadow[(pc - (uintptr_t) region) / 4];
+    uint32_t ent = __atomic_load_n(sh, __ATOMIC_ACQUIRE);
+    if (!(ent & FM_IDX))
+        return false;
+    // x2 = &tlb->entries in native code
+    struct tlb *tlb = (struct tlb *) (uc->uc_mcontext->__ss.__x[2] - offsetof(struct tlb, entries));
+    uintptr_t far = uc->uc_mcontext->__es.__far, xb = (uintptr_t) tlb->sba_xbase;
+    if (!xb || far < xb || far >= xb + SBA_SPAN + SBA_CHUNK)
+        return false;
+    bool write = (uc->uc_mcontext->__es.__esr & 0x40) != 0;
+    if (sba_fault(container_of(tlb->mmu, struct mem, mmu), far - xb, write))
+        return true;   // opened: run the access again
+    uintptr_t slow = (uintptr_t) region + 4 * (uintptr_t) ((ent & FM_IDX) - 1);
+    uint32_t n = ent / FM_COUNT + 1;
+    if (n < 127)
+        __atomic_store_n(sh, (ent & FM_IDX) | n * FM_COUNT, __ATOMIC_RELAXED);
+    if (n == FM_PATCH)   // keeps faulting (a host page the guest shares out): the slow path from now on
+        patch_insn((uint32_t *) pc, ENC_B((int64_t) slow - (int64_t) pc));
+    uc->uc_mcontext->__ss.__pc = slow;
+    return true;
+}
+#endif
+
 static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t orig_first, unsigned first_pos) {
+#if ISH_MAC_OPT
+    set_role(e, ROLE_TLB);
+    emit_window_slow_paths(e);
+#endif
     // one stub per distinct stream position
     unsigned stub_pos[256], stub_at[256], ns = 0;
     for (unsigned i = 0; i < e->nfix; i++) {
@@ -1311,6 +1687,7 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
             stub_pos[ns++] = e->fix[i].spos;
         }
     }
+    set_role(e, ROLE_SLOW);
     for (unsigned s = 0; s < ns; s++) {
         stub_at[s] = e->n;
         if (e->loop) emit_canon(e);
@@ -1355,6 +1732,9 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
         e->buf[e->fix[i].at] = enc;
     }
     install_code(dst, e->buf, e->n);
+#if ISH_MAC_OPT
+    fm_record(e, dst);
+#endif
     if (e->loop) {
         b->native_loop = (uint32_t *) (dst + 4 * e->loop_head);
         loopmap_add((uintptr_t) b->native_loop, (uintptr_t) dst + 4 * e->body_end, e);
@@ -1786,7 +2166,12 @@ static void emit_chain(struct em *e, struct fiber_block *b, unsigned long *slot,
 static void emit_ret(struct em *e, struct fiber_block *b, int rn) {
     int h = rn == 31 ? 31 : hreg(e, rn);
     put(e, 0x9240BC00u | ((uint32_t) h << 5) | 10);                              // and x10, xh, #0xffffffffffff
+#if ISH_MAC_OPT
+    // pc is stored on the ways out to the run loop below, not when the return
+    // continues in native code (see emit_indirect())
+#else
     put(e, 0xF9000000u | ((CPU_pc / 8) << 10) | (1u << 5) | 10);                 // str x10, [x1, #pc]
+#endif
     unsigned miss0 = ~0u;
     if (n_pinned) {
         // ret counts a cycle: with forward edges uncounted, a loop closed by
@@ -1823,12 +2208,18 @@ static void emit_ret(struct em *e, struct fiber_block *b, int rn) {
     }
     emit_native_dispatch_ex(e, true);
     patch_here(e, unch);
+#if ISH_MAC_OPT
+    put(e, 0xF9000000u | ((CPU_pc / 8) << 10) | (1u << 5) | 10);                 // str x10, [x1, #pc]
+#endif
     put(e, 0xF9400188u);                                                         // ldr x8, [x12]
     put(e, 0xF9000000u | ((LOCAL_last_block / 8) << 10) | (1u << 5) | 8);        // str x8, [x1, #last_block]
     emit_exit(e, (uintptr_t) jit_fiber_ret);
     patch_here(e, miss1);
     patch_here(e, miss2);
     if (miss0 != ~0u) patch_here(e, miss0);
+#if ISH_MAC_OPT
+    put(e, 0xF9000000u | ((CPU_pc / 8) << 10) | (1u << 5) | 10);                 // str x10, [x1, #pc]
+#endif
     set_last_block(e, b);
     emit_exit(e, (uintptr_t) jit_fiber_ret);
 }
@@ -1858,8 +2249,14 @@ static void store_ret_cache(struct em *e, int h, uint64_t ret, int base) {
 }
 
 // x9 = the block cached for guest address x10 (tlb->block_cache, as
-// fiber_ret's lookup keeps it); the three branches go to a miss.
+// fiber_ret's lookup keeps it); the three branches go to a miss. A block
+// invalidated since it was cached is still there to look at (blocks are only
+// freed while no thread of the address space runs guest code, and the run
+// loop clears the cache before it does again), so it is enough to skip
+// jetsam blocks instead of comparing the cache's generation with the
+// address space's, which took three dependent loads.
 static void emit_block_cache_lookup(struct em *e, unsigned *miss1, unsigned *miss2, unsigned *miss3) {
+#if !ISH_MAC_OPT
     // stale cache? tlb->block_cache_gen != mmu->asbestos->invalidate_gen
     int mmu_off = (int) offsetof(struct tlb, mmu) - (int) offsetof(struct tlb, entries);
     put(e, 0xF8400000u | ((uint32_t) (mmu_off & 0x1ff) << 12) | (2u << 5) | 12);  // ldur x12, [x2, #mmu]
@@ -1869,6 +2266,7 @@ static void emit_block_cache_lookup(struct em *e, unsigned *miss1, unsigned *mis
     put(e, 0xB9400000u | (11u << 5) | 11);                                       // ldr w11, [x11]
     put(e, 0x6B0C017Fu);                                                         // cmp w11, w12
     *miss1 = e->n; put(e, 0x54000001u);                                  // b.ne miss
+#endif
     // x9 = block_cache[(ip ^ (ip >> 12)) & 4095]
     put(e, 0xCA4A314Bu);                                                         // eor x11, x10, x10, lsr #12
     put(e, 0x92402D6Bu);                                                         // and x11, x11, #0xfff
@@ -1878,6 +2276,10 @@ static void emit_block_cache_lookup(struct em *e, unsigned *miss1, unsigned *mis
     put(e, 0xF9400000u | ((FIBER_BLOCK_addr / 8) << 10) | (9u << 5) | 12);       // ldr x12, [x9, #addr]
     put(e, 0xEB0A019Fu);                                                         // cmp x12, x10
     *miss3 = e->n; put(e, 0x54000001u);                                  // b.ne miss
+#if ISH_MAC_OPT
+    put(e, 0x39400000u | ((uint32_t) offsetof(struct fiber_block, is_jetsam) << 10) | (9u << 5) | 12);  // ldrb w12, [x9, #is_jetsam]
+    *miss1 = e->n; put(e, 0x3500000Cu);                                  // cbnz w12, miss
+#endif
 }
 
 // PIC, at a block end's `unchained` exit with the slot in x9: a slot
@@ -1907,7 +2309,9 @@ static void emit_indirect(struct em *e, struct fiber_block *b, const struct jit_
         put(e, 0x91000000u | (LOCAL_ret_cache << 10) | (1u << 5) | 12);          // add x12, x1, #ret_cache
         store_ret_cache(e, h30, ret, 12);
     }
+#if !ISH_MAC_OPT
     put(e, 0xF9000000u | ((CPU_pc / 8) << 10) | (1u << 5) | 10);                 // str x10, [x1, #pc]
+#endif
     unsigned miss1, miss2, miss3;
     emit_block_cache_lookup(e, &miss1, &miss2, &miss3);
     // hit: same bookkeeping as a chained branch
@@ -1945,6 +2349,11 @@ static void emit_indirect(struct em *e, struct fiber_block *b, const struct jit_
     patch_here(e, miss1); patch_here(e, miss2); patch_here(e, miss3);
     patch_here(e, miss4);
     if (miss5 != miss4) patch_here(e, miss5);
+#if ISH_MAC_OPT
+    // pc only for the run loop: a successor entered natively needs none
+    // (direct links store none either; every exit to the gadgets does)
+    put(e, 0xF9000000u | ((CPU_pc / 8) << 10) | (1u << 5) | 10);                 // str x10, [x1, #pc]
+#endif
     set_last_block(e, b);
     emit_exit(e, (uintptr_t) jit_fiber_ret);
 }
@@ -1970,10 +2379,12 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
     if (e->loop && ((x & 0xFFFFFC1Fu) == 0xD65F0000u || (x & 0xFFFFFC1Fu) == 0xD61F0000u || (x & 0xFFFFFC1Fu) == 0xD63F0000u))
         return false;
     if ((x & 0xFFFFFC1Fu) == 0xD65F0000u) {                                 // ret
+        set_role(e, ROLE_RET);
         emit_ret(e, b, (x >> 5) & 31);
         return !e->fail;
     }
     if ((x & 0xFFFFFC1Fu) == 0xD61F0000u || (x & 0xFFFFFC1Fu) == 0xD63F0000u) {   // br / blr
+        set_role(e, ROLE_IND);
         emit_indirect(e, b, u, (x >> 5) & 31, (x & 0x00200000u) != 0, pc + 4);
         return !e->fail;
     }
@@ -2056,6 +2467,9 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     e->n = 0;
     e->nfix = 0;
     e->nrel = 0;
+#if ISH_MAC_OPT
+    e->noop = 0;
+#endif
     e->link_at[0] = e->link_at[1] = -1;
     e->fail = false;
     e->hflags = false;
@@ -2064,6 +2478,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     unsigned covered = 0, real = 0;   // real: units that emitted code
     bool ended = false;
     e->b = b;
+    set_role(e, ROLE_ENTRY);
     // Cold entry: load pinned; hot entry = +prologue_words. PIC: x9 = &code[0]
     // from x28 (= &code[first + 1] here) first, and the cross-module entry --
     // the last prologue word -- loads x29 from the block.
@@ -2081,16 +2496,22 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         emit_promote(e);
         e->loop_head = (int) e->n;
     }
+    set_role(e, ROLE_GUEST);
     while (ui < U->n) {
         const struct jit_unit *u = &U->u[ui];
         if (u->last) {
+#if ISH_MAC_OPT
+            unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, noop0 = e->noop;
+#else
             unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
+#endif
             uint8_t npool0 = e->npool, victim0 = e->victim;
             bool hf0 = e->hflags;
             int8_t host0[33], owner0[32];
             memcpy(host0, e->host, sizeof(host0));
             memcpy(owner0, e->owner, sizeof(owner0));
             e->body_end = (int) e->n;
+            set_role(e, ROLE_END);
             if (emit_block_end(e, b, u) && !e->fail) {
                 covered++;
                 real++;
@@ -2098,6 +2519,9 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
                 ended = true;
             } else {
                 e->link_at[0] = e->link_at[1] = -1;   // only the block end sets them
+#if ISH_MAC_OPT
+                e->noop = noop0;
+#endif
                 e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
                 e->victim = victim0;
                 memcpy(e->host, host0, sizeof(host0));
@@ -2108,7 +2532,11 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         if (!u->follow && (u->n == 0 || u->start == u->end))
             break;
         // snapshot for rollback
+#if ISH_MAC_OPT
+        unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, noop0 = e->noop;
+#else
         unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
+#endif
         uint8_t npool0 = e->npool, victim0 = e->victim;
         bool hf0 = e->hflags;
         int8_t host0[33], owner0[32];
@@ -2126,6 +2554,9 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
                 atomic_fetch_add_explicit(&st_unsupported_insns, 1, memory_order_relaxed);
         }
         if (!ok) {
+#if ISH_MAC_OPT
+            e->noop = noop0;
+#endif
             e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
             e->victim = victim0;
             memcpy(e->host, host0, sizeof(host0));
@@ -2137,6 +2568,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
             real++;
         ui++;
     }
+    set_role(e, ROLE_END);
     *ended_out = ended;
     *covered_out = covered;
     *real_out = real;
@@ -2227,7 +2659,11 @@ static void jit_native(struct fiber_block *b, const struct jit_units *U, struct 
             e->last_rec = NULL;
             uint8_t *code = e->fail ? NULL : finish_native(e, b, orig_first, U->u[first].start);
             if (code) {
+#if ISH_MAC_OPT
+                jit_segment_installed(b, U, first, ui, code, e->n, e->role);
+#else
                 jit_segment_installed(b, U, first, ui, code, e->n);
+#endif
                 if (e->ninst < sizeof(e->inst) / sizeof(e->inst[0])) {
                     e->inst[e->ninst].pos = U->u[first].start;
                     e->inst[e->ninst].code = code;
@@ -2451,6 +2887,36 @@ static uint64_t *mod_blocks, *mod_hits, *mod_moved;   // per module: blocks tran
                                                      // of which from an image of another version
 static unsigned mod_next_cap;
 
+#if ISH_MAC_OPT
+// Every block is gone (asbestos.c, no thread in guest code): forget every
+// translation and start the region over.
+void jit_region_reset(void) {
+    pthread_mutex_lock(&reg_lock);
+    for (unsigned i = 0; reg_table && i < REG_BUCKETS; i++) {
+        struct reg_entry *r = reg_table[i];
+        reg_table[i] = NULL;
+        while (r) {
+            struct reg_entry *next = r->next;
+            free(r->seg);
+            free(r);
+            r = next;
+        }
+    }
+    for (unsigned m = 0; m < mod_next_cap; m++)
+        mod_next_idx[m] = 0;
+    pthread_mutex_unlock(&reg_lock);
+    pthread_mutex_lock(&loopmap_lock);
+    nloopmaps = 0;
+    pthread_mutex_unlock(&loopmap_lock);
+    region_used = region_start;
+    region_full = false;
+    if (fm_shadow)
+        mmap(fm_shadow, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    atomic_fetch_add(&region_flushes, 1);
+    atomic_store_explicit(&flush_wanted, false, memory_order_release);
+}
+#endif
+
 // ---- AOT images (asbestos/guest-arm64/aot.h)
 //
 // Translations of a module recorded from this PIC code and linked into the
@@ -2480,7 +2946,11 @@ void ish_aot_register(const struct aot_module *m) {
 
 // Bump whenever the code emitted for some guest instruction, stub or exit
 // changes: images made before would still pass every other check.
+#if ISH_MAC_OPT
+#define JIT_CODE_VERSION 14
+#else
 #define JIT_CODE_VERSION 10
+#endif
 
 // Everything the emitted code bakes in besides the gadgets it names: the
 // conventions, the struct layouts it loads from and the TLB / block cache
@@ -2490,6 +2960,9 @@ void ish_aot_register(const struct aot_module *m) {
 static uint32_t jit_abi(void) {
     const uint64_t v[] = {
         JIT_CODE_VERSION, (uint64_t) prologue_words, entry_off(), (uint64_t) n_pinned, CTX_BLK, CTX_SLOT, CTX_FAR,
+#if ISH_MAC_OPT
+        (uint64_t) sba_jit, offsetof(struct tlb, sba_base), (uint64_t) fastmem, offsetof(struct tlb, sba_xbase),
+#endif
         FIBER_BLOCK_code, FIBER_BLOCK_addr, offsetof(struct fiber_block, native_entry),
         offsetof(struct fiber_block, jit_ctx),
         CPU_pc, CPU_cycle, CPU_poked_ptr, CPU_tls_ptr, offsetof(struct cpu_state, sp),
@@ -3201,7 +3674,11 @@ struct cm_module {
     uint8_t id[20], id_len;      // NT_GNU_BUILD_ID, id_len 0 if none
     uint64_t blocks, units, segments, bytes;
 };
+#if ISH_MAC_OPT
+struct cm_segment { uint64_t code, off, pc; uint32_t words, units, insn; int mod; char *roles; };
+#else
 struct cm_segment { uint64_t code, off, pc; uint32_t words, units, insn; int mod; };
+#endif
 static bool cm_on;
 static pthread_mutex_t cm_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct cm_module *cm_mods;
@@ -3542,8 +4019,18 @@ static void cm_block(struct fiber_block *b) {
     pthread_mutex_unlock(&cm_lock);
 }
 
+#if ISH_MAC_OPT
+static void cm_segment(const struct jit_units *U, unsigned first, unsigned end,
+                       const uint8_t *code, unsigned words, const uint8_t *roles) {
+    char *r = malloc(words + 1);
+    if (r) {
+        memcpy(r, roles, words);
+        r[words] = 0;
+    }
+#else
 static void cm_segment(const struct jit_units *U, unsigned first, unsigned end,
                        const uint8_t *code, unsigned words) {
+#endif
     pthread_mutex_lock(&cm_lock);
     uint64_t off;
     int mod = cm_locate(U->u[first].pc, &off, NULL);
@@ -3563,7 +4050,11 @@ static void cm_segment(const struct jit_units *U, unsigned first, unsigned end,
         cm_capsegs = cap;
     }
     cm_segs[cm_nsegs++] = (struct cm_segment) {
+#if ISH_MAC_OPT
+        (uint64_t) (uintptr_t) code, off, U->u[first].pc, words, end - first, U->u[first].w[0], mod, r};
+#else
         (uint64_t) (uintptr_t) code, off, U->u[first].pc, words, end - first, U->u[first].w[0], mod};
+#endif
     pthread_mutex_unlock(&cm_lock);
 }
 
@@ -3580,6 +4071,11 @@ static void cm_write(const char *path) {
         fprintf(f, "S %llx %u %d %llx %llx %u %08x\n", (unsigned long long) cm_segs[i].code, cm_segs[i].words,
                 cm_segs[i].mod, (unsigned long long) cm_segs[i].off, (unsigned long long) cm_segs[i].pc,
                 cm_segs[i].units, cm_segs[i].insn);
+#if ISH_MAC_OPT
+    for (size_t i = 0; i < cm_nsegs; i++)
+        if (cm_segs[i].roles)
+            fprintf(f, "R %llx %s\n", (unsigned long long) cm_segs[i].code, cm_segs[i].roles);
+#endif
     pthread_mutex_unlock(&cm_lock);
     fclose(f);
 }
@@ -3612,9 +4108,15 @@ size_t jit_describe(char *buf, size_t size) {
     OUT("executable memory: %s\n", emit_note);
 #endif
     if (jit_on && !aot_only)
+#if ISH_MAC_OPT
+        OUT("code region: %.1f of %u MB used%s, started over %u times\n",
+            (region_full ? REGION_SIZE : (size_t) region_used) / 1048576.0, REGION_SIZE >> 20,
+            region_full ? " (full: blocks compiled since run as gadgets)" : "", region_flushes);
+#else
         OUT("code region: %.1f of %u MB used%s\n",
             (region_full ? REGION_SIZE : (size_t) region_used) / 1048576.0, REGION_SIZE >> 20,
             region_full ? " (full: blocks compiled since run as gadgets)" : "");
+#endif
     OUT("AOT: %s (echo on|off > /proc/ish/jit; affects blocks compiled afterwards, i.e. new processes)\n",
         aot_off ? "off" : "on");
     OUT("blocks translated or looked up: %llu, AOT installs: %llu (moved: %llu, with pc-relative immediates "
@@ -3682,6 +4184,10 @@ void jit_report(void) {
             fprintf(stderr, "❌ JIT: the %u MB code region filled up: %s misses what ran after that\n",
                     REGION_SIZE >> 20, rec_file);
     }
+#if ISH_MAC_OPT
+    if (sba_jit && getenv("ISH_SBA_STATS"))
+        sba_stats();
+#endif
     if (!getenv("ISH_JIT_STATS"))
         return;
     fprintf(stderr,
@@ -3719,9 +4225,26 @@ static void jit_init(void) {
     loop_off = env_off("ISH_JIT_LOOP");
     simd_on = !env_off("ISH_JIT_SIMD");
     pin_on = !env_off("ISH_JIT_PIN");
+#if ISH_MAC_OPT
+    sba_jit = sba_on() && pin_on;   // the window base lives in x30, loaded with the pinned registers
+    fastmem = sba_jit && have_region && !env_off("ISH_FASTMEM") && sba_fastmem();
+    if (fastmem) {
+        void *sh = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (sh == MAP_FAILED)
+            fastmem = false;
+        else
+            fm_shadow = sh;
+    }
+#endif
     // AOT images are PIC code, so PIC is the default once one is linked in.
+    // On macOS it is the default anyway: translations are shared by every
+    // process that maps the same code, so a new process (each shell command,
+    // each python3) mostly finds its code translated already instead of
+    // translating it again -- 20 `python3 -c pass` take half the time -- and
+    // a long session no longer fills the code region with copies of the same
+    // libraries (60 starts: 11 instead of 120+ MB). ISH_JIT_PIC=0 turns it off.
     const char *pic = getenv("ISH_JIT_PIC");
-    pic_on = pic ? pic[0] == '1' : have_images;
+    pic_on = pic ? pic[0] == '1' : have_images || TARGET_OS_OSX;
     if (!have_region)
         pic_on = true;
     pin_init(pin_on);
@@ -3733,6 +4256,12 @@ static void jit_init(void) {
         if (pic_on && n_pinned && !env_off("ISH_JIT_STUBS"))
             make_stubs();
         jit_exec_ready();
+#if ISH_MAC_OPT
+        region_start = region_used;
+        const char *mb = getenv("ISH_JIT_REGION_MB");
+        if (mb && atoi(mb) > 0 && ((size_t) atoi(mb) << 20) < REGION_SIZE)
+            region_limit = (size_t) atoi(mb) << 20;
+#endif
     }
     if (pic_on)
         aot_init();
@@ -3824,11 +4353,20 @@ void jit_block(struct fiber_block *b, struct jit_units *U) {
 // A native segment covering units [first, end) of block b is installed at
 // code (words instructions, stubs included). This is where a recording mode
 // hooks in to capture translations.
+#if ISH_MAC_OPT
+static void jit_segment_installed(struct fiber_block *b, const struct jit_units *U, unsigned first,
+                                  unsigned end, const uint8_t *code, unsigned words, const uint8_t *roles) {
+#else
 static void jit_segment_installed(struct fiber_block *b, const struct jit_units *U, unsigned first,
                                   unsigned end, const uint8_t *code, unsigned words) {
+#endif
     (void) b;
     atomic_fetch_add_explicit(&st_segments, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&st_units, end - first, memory_order_relaxed);
     if (cm_on)
+#if ISH_MAC_OPT
+        cm_segment(U, first, end, code, words, roles);
+#else
         cm_segment(U, first, end, code, words);
+#endif
 }

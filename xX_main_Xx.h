@@ -12,6 +12,7 @@
 #include "fs/real.h"
 #include "kernel/native_offload.h"
 #include "kernel/calls.h"
+#include "kernel/hvf.h"
 #ifdef __APPLE__
 #include <sys/resource.h>
 #define IOPOL_TYPE_VFS_HFS_CASE_SENSITIVITY 1
@@ -106,6 +107,15 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
         generic_mknodat(AT_PWD, "/dev/console", S_IFCHR|0666, dev_make(TTY_ALTERNATE_MAJOR, DEV_CONSOLE_MINOR));
         generic_mknodat(AT_PWD, "/dev/ptmx", S_IFCHR|0666, dev_make(TTY_ALTERNATE_MAJOR, DEV_PTMX_MINOR));
     }
+#if ISH_MAC_OPT
+    // POSIX shared memory (shm_open, sem_open) lives in /dev/shm: without it
+    // Python's multiprocessing has no locks, so no process pools (black runs
+    // its files one process at a time: 32 s instead of 10). A plain directory
+    // does (on Linux it is a tmpfs: what a crashed program left stays here).
+    generic_mkdirat(AT_PWD, "/dev/shm", 01777);
+    struct attr shm_mode = {.type = attr_mode, .mode = S_IFDIR | 01777};
+    generic_setattrat(AT_PWD, "/dev/shm", shm_mode, true);
+#endif
 
     char cwd[MAX_PATH + 1];
     if (root == NULL && workdir == NULL) {
@@ -139,6 +149,15 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
     }
     size_t argv_bytes = user_bytes;
 #ifdef GUEST_ARM64
+#if ISH_HVF
+    // In a VM (kernel/hvf.h) none of the emulation workarounds below, as in
+    // sys_execve (kernel/exec.c): node as it ships but for Sparkplug.
+#define EMULATED (!hvf_on())
+    static const char native_flag[] = "--no-sparkplug";
+    bool inject_native = false;
+#else
+#define EMULATED 1
+#endif
     // Inject V8 flags for node to work around scope corruption in emulation.
     // --jitless: disable JIT (avoids V8 code gen incompatible with our JIT)
     // --predictable: disable concurrent GC/compilation (avoids race conditions)
@@ -170,7 +189,13 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
     {
         const char *base = strrchr(argv[optind], '/');
         base = base ? base + 1 : argv[optind];
-        if (strcmp(base, "node") == 0) {
+#if ISH_HVF
+        if (strcmp(base, "node") == 0 && !EMULATED && argv_bytes + sizeof(native_flag) <= ARGV_MAX) {
+            inject_native = true;
+            argv_bytes += sizeof(native_flag);
+        }
+#endif
+        if (strcmp(base, "node") == 0 && EMULATED) {
             size_t flag_bytes = 0;
             for (size_t fi = 0; fi < v8_flag_count; fi++)
                 flag_bytes += strlen(v8_flags[fi]) + 1;
@@ -202,6 +227,13 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
                 exec_argc++;
             }
         }
+#if ISH_HVF
+        if (k == optind && inject_native) {
+            memcpy(&argv_copy[p], native_flag, sizeof(native_flag));
+            p += sizeof(native_flag);
+            exec_argc++;
+        }
+#endif
 #endif
     }
     argv_copy[p] = '\0';
@@ -235,6 +267,12 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
             "UV_THREADPOOL_SIZE=1",
         };
         for (size_t vi = 0; vi < sizeof(inject_vars)/sizeof(inject_vars[0]); vi++) {
+#if ISH_HVF
+            if (!EMULATED && (strncmp(inject_vars[vi], "GOMAXPROCS=", 11) == 0 ||
+                              strncmp(inject_vars[vi], "PYTHONMALLOC=", 13) == 0 ||
+                              strncmp(inject_vars[vi], "UV_THREADPOOL_SIZE=", 19) == 0))
+                continue;
+#endif
             // Check if already present (search by prefix up to '=')
             const char *eq = strchr(inject_vars[vi], '=');
             size_t prefix_len = eq ? (size_t)(eq - inject_vars[vi] + 1) : strlen(inject_vars[vi]);
@@ -259,7 +297,7 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
         // Node-specific: LD_PRELOAD for zero_free.so
         const char *base2 = strrchr(argv[optind], '/');
         base2 = base2 ? base2 + 1 : argv[optind];
-        if (strcmp(base2, "node") == 0) {
+        if (strcmp(base2, "node") == 0 && EMULATED) {
             static const char *ld_preload = "LD_PRELOAD=/lib/zero_free.so";
             size_t plen = strlen(ld_preload) + 1;
             if (ep + plen < sizeof(envp_buf) - 2) {
@@ -270,6 +308,7 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
         envp_buf[ep] = '\0';
         err = do_execve(argv[optind], exec_argc, argv_copy, envp_buf);
     }
+#undef EMULATED
 #else
     err = do_execve(argv[optind], exec_argc, argv_copy, envp == NULL ? "\0" : envp);
 #endif

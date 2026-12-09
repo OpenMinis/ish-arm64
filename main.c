@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <execinfo.h>
 #include "util/signpost.h"
+#include "kernel/pmu.h"
 #include <termios.h>
 #include <unistd.h>
 #include <mach/mach.h>
@@ -82,6 +83,10 @@ static void crash_report_timeout(int sig) {
 }
 
 static void crash_handler(int sig, siginfo_t *info, void *ctx) {
+#if defined(__aarch64__) && defined(GUEST_ARM64) && defined(ISH_JIT) && ISH_MAC_OPT
+    if ((sig == SIGSEGV || sig == SIGBUS) && jit_fastmem_fault(ctx))
+        return;
+#endif
 #if defined(__aarch64__) && defined(GUEST_ARM64)
     // If we're inside JIT code and got SIGSEGV/SIGBUS, recover by redirecting
     // execution to jit_crash_trampoline via ucontext PC manipulation.
@@ -858,6 +863,9 @@ int main(int argc, char *const argv[]) {
     sigaction(SIGABRT, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGTRAP, &sa, NULL);
+#if ISH_MAC_OPT
+    pmu_start();
+#endif
     char envp[512] = {0};
     size_t p = 0;
     if (getenv("TERM"))

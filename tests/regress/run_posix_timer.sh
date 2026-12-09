@@ -64,7 +64,15 @@ fi
 status=0
 
 BUILD_DIR=$(dirname "$ISH")
-if [ -f "$BUILD_DIR/libish.a" ]; then
+# [FIX-261123-ISHMAC-CRASH] A tree without the diag module (kernel/diag.c,
+# /proc/ish/diag; the Mac line has a no-op kernel/diag.h) cannot run the
+# checks that read the probes: the host checks and the guest cases diag and
+# leak. The behaviour cases run either way.
+HAS_DIAG=1
+[ -f kernel/diag.c ] || HAS_DIAG=0
+if [ "$HAS_DIAG" -eq 0 ]; then
+    echo "  SKIP  host checks and cases diag, leak: no kernel/diag.c in this tree"
+elif [ -f "$BUILD_DIR/libish.a" ]; then
     echo
     echo "########## posix timer: host checks ##########"
     HOST_BIN=$(mktemp)
@@ -85,6 +93,10 @@ fi
 for c in signo ids normal thread_id diag leak stale; do
     echo
     echo "########## posix timer: $c ##########"
+    if [ "$HAS_DIAG" -eq 0 ] && { [ "$c" = diag ] || [ "$c" = leak ]; }; then
+        echo "  SKIP  $c: reads /proc/ish/diag"
+        continue
+    fi
     out=$("$TIMEOUT" 20 "$ISH" -r "$ROOTFS" /tmp/regress_posix_timer_bounds "$c")
     rc=$?
     printf '%s\n' "$out"

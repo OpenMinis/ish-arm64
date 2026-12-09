@@ -20,9 +20,16 @@
 #include "kernel/task.h"
 #include "kernel/resource.h"
 #include "fs/fd.h"
+#include "kernel/sba.h"
+#include "kernel/hvf.h"
 
 // increment the change count
 static void mem_changed(struct mem *mem);
+#if ISH_MAC_OPT
+static void mem_changed_range(struct mem *mem, page_t start, pages_t pages);
+#else
+#define mem_changed_range(mem, start, pages) mem_changed(mem)
+#endif
 static struct mmu_ops mem_mmu_ops;
 
 #include "kernel/mm.h"
@@ -46,6 +53,12 @@ void mem_init(struct mem *mem) {
     list_init(&mem->mmu.tlbs);
     wrlock_init(&mem->lock);
     lock_init(&mem->cow_lock);
+#if ISH_SBA
+    sba_init(mem);
+#endif
+#if ISH_HVF
+    mem->hvf = NULL;
+#endif
 }
 
 int pt_map_lazy(struct mem *mem, page_t start, pages_t pages, unsigned flags) {
@@ -57,7 +70,7 @@ int pt_map_lazy(struct mem *mem, page_t start, pages_t pages, unsigned flags) {
     res->flags = flags | P_ANONYMOUS;
     res->next = mem->reservations;
     mem->reservations = res;
-    mem_changed(mem);
+    mem_changed_range(mem, start, pages);
     return 0;
 }
 
@@ -85,6 +98,9 @@ void mem_destroy(struct mem *mem) {
            current ? current->pid : -1, (void *) mem,
            (unsigned long long) MM_OF_MEM(mem)->seq, mem->lock.val, mem->lock.pid);
     write_wrlock(&mem->lock);
+#if ISH_SBA
+    mem->sba_dying = true;   // no point giving pages of the shadow back one by one
+#endif
     pt_unmap_always(mem, 0, MEM_PAGES);
     while (mem->reservations) {
         struct mem_reservation *r = mem->reservations;
@@ -97,6 +113,12 @@ void mem_destroy(struct mem *mem) {
     mem->mmu.asbestos = NULL;
     pt_node_free(mem->pgdir, 0);
     mem->pgdir = NULL;
+#if ISH_HVF
+    hvf_mm_destroy(mem);
+#endif
+#if ISH_SBA
+    sba_destroy(mem);
+#endif
     write_wrunlock(&mem->lock);
     wrlock_destroy(&mem->lock);
 }
@@ -313,8 +335,34 @@ static page_t pt_find_hole_high(struct mem *mem, pages_t size) {
 //    pointer and V8's later deref lands on an unmapped page. Placing
 //    the heap above 4GB makes such values obviously non-canonical so
 //    V8's own null-checks catch them.
+#if ISH_SBA
+page_t sba_find_hole(struct mem *mem, pages_t size) {
+    if (mem->sba == NULL)
+        return BAD_PAGE;
+    page_t start = (page_t) (SBA_SPAN >> PAGE_BITS) - 1;
+    for (int attempt = 0; attempt < 10; attempt++) {
+        page_t result = pt_find_hole_from(mem, size, start);
+        if (result == BAD_PAGE || result < 0x100000)
+            return BAD_PAGE;
+        struct mem_reservation *r;
+        for (r = mem->reservations; r; r = r->next)
+            if (r->start < result + size && r->start + r->pages > result)
+                break;
+        if (r == NULL)
+            return result;
+        start = r->start - 1;
+    }
+    return BAD_PAGE;
+}
+#endif
+
 static page_t pt_find_hole_impl(struct mem *mem, pages_t size, bool prefer_high) {
     if (prefer_high) {
+#if ISH_SBA
+        page_t in_window = sba_find_hole(mem, size);
+        if (in_window != BAD_PAGE)
+            return in_window;
+#endif
         page_t result = pt_find_hole_high(mem, size);
         if (result != BAD_PAGE && !hole_overlaps_reservation(mem, result, size))
             return result;
@@ -375,6 +423,25 @@ static page_t pt_find_hole_impl(struct mem *mem, pages_t size, bool prefer_high)
 }
 
 page_t pt_find_hole(struct mem *mem, pages_t size) {
+    // Shadow-backed address space (kernel/sba.h): put mappings of 64KB or
+    // more on 64KB boundaries, as Linux on arm64 with 64KB pages would. An
+    // ELF is linked for that (its segments' addresses and file offsets agree
+    // modulo 64KB), so its file mappings can then be host mappings of the
+    // file, page for page, instead of copies.
+#if ISH_SBA
+    if (mem->sba && size >= 16) {
+        page_t p = pt_find_hole_impl(mem, size + 15, /*prefer_high=*/false);
+        return p == BAD_PAGE ? p : (p + 15) & ~(page_t) 15;
+    }
+    // The rest on host page (16KB) boundaries: each mapping then starts a
+    // host page of its own, which fastmem protects as a whole -- a guard page
+    // or the vvar below one mapping and the start of the next in one host
+    // page sent every access to them the slow way.
+    if (mem->sba) {
+        page_t p = pt_find_hole_impl(mem, size + 3, /*prefer_high=*/false);
+        return p == BAD_PAGE ? p : (p + 3) & ~(page_t) 3;
+    }
+#endif
     return pt_find_hole_impl(mem, size, /*prefer_high=*/false);
 }
 
@@ -583,7 +650,13 @@ int pt_map(struct mem *mem, page_t start, pages_t pages, void *memory, size_t of
         return errno_map();
 
     // If this fails, the munmap in pt_unmap would probably fail.
+#if ISH_SBA
+    assert((uintptr_t) memory % real_page_size == 0 || memory == vdso_data ||
+           (mem->sba && (char *) memory >= mem->sba->base && (char *) memory < mem->sba->base + SBA_SPAN));
+    sba_invalidate(mem, start, pages);
+#else
     assert((uintptr_t) memory % real_page_size == 0 || memory == vdso_data);
+#endif
 
     struct data *data = malloc(sizeof(struct data));
     if (data == NULL)
@@ -598,6 +671,9 @@ int pt_map(struct mem *mem, page_t start, pages_t pages, void *memory, size_t of
 #endif
     };
 
+#if ISH_SBA
+    mem->sba_keep = true;
+#endif
     for (page_t page = start; page < start + pages; page++) {
         if (mem_pt(mem, page) != NULL)
             pt_unmap(mem, page, 1);
@@ -608,6 +684,15 @@ int pt_map(struct mem *mem, page_t start, pages_t pages, void *memory, size_t of
         pt->flags = flags;
 
     }
+#if ISH_SBA
+    mem->sba_keep = false;
+    // Shadow memory: the caller says so too (with its reference to the
+    // region), but fastmem looks at it right now.
+    if (mem->sba && (char *) memory >= mem->sba->base && (char *) memory < mem->sba->base + SBA_SPAN) {
+        data->sba = mem->sba;
+        sba_open(mem, start, pages);
+    }
+#endif
     return 0;
 }
 
@@ -625,6 +710,9 @@ int pt_unmap_always(struct mem *mem, page_t start, pages_t pages) {
         mem->mmap_hint = start + pages - 1;
 
     mem_remove_reservations(mem, start, pages);
+#if ISH_SBA
+    sba_invalidate(mem, start, pages);
+#endif
 
     // [FEAT-261027-15] Whether another task shares this address space while
     // its host memory goes back (a thread, or a vfork parent).
@@ -639,6 +727,13 @@ int pt_unmap_always(struct mem *mem, page_t start, pages_t pages) {
         if (pt == NULL)
             continue;
 
+#if ISH_MAC_OPT && defined(GUEST_ARM64)
+        // Only pages blocks were compiled from are P_CODE, and every such
+        // page is. Looking at the others walked a page-hash bucket holding
+        // the blocks of every page congruent to it: node's 128MB munmaps
+        // spent 9% of its startup there.
+        if (pt->flags & P_CODE)
+#endif
         asbestos_invalidate_page(mem->mmu.asbestos, page);
         struct data *data = pt->data;
 #if ANON_MMAP_LIMIT_PAGES > 0
@@ -657,7 +752,15 @@ int pt_unmap_always(struct mem *mem, page_t start, pages_t pages) {
         mem_pt_del(mem, page);
         unmapped++;
         if (--data->refcount == 0) {
+#if ISH_HVF
+            hvf_data_free(data);
+#endif
             // vdso wasn't allocated with mmap, it's just in our data segment
+#if ISH_SBA
+            if (data->sba) {
+                sba_region_put(data->sba);   // its pages: sba_release() below
+            } else
+#endif
             if (data->data != vdso_data) {
                 munmap(data->data, data->size);
                 host_frees++;
@@ -672,7 +775,11 @@ int pt_unmap_always(struct mem *mem, page_t start, pages_t pages) {
     ish_diag_add(DIAG_UNMAP_HOST_FREES, host_frees);
     if (unmapped >= 256)   // 1 MB and more
         ish_diag_event(DIAG_EV_BIG_MUNMAP, (int64_t) unmapped, sharers);
-    mem_changed(mem);
+#if ISH_SBA
+    if (!mem->sba_dying && !mem->sba_keep)
+        sba_release(mem, start, pages);
+#endif
+    mem_changed_range(mem, start, pages);
     return 0;
 }
 
@@ -692,7 +799,14 @@ int pt_map_nothing(struct mem *mem, page_t start, pages_t pages, unsigned flags)
     if (!(flags & P_READ) && !(flags & P_WRITE) && !(flags & P_EXEC))
         host_prot = PROT_NONE;
     size_t map_size = (size_t)pages * PAGE_SIZE;
+#if ISH_SBA
+    struct sba_region *sba = NULL;
+    void *memory = host_prot != PROT_NONE ? sba_anon(mem, start, pages, &sba) : NULL;
+    if (memory == NULL)
+        memory = mmap(NULL, map_size, host_prot, MAP_PRIVATE | MAP_ANONYMOUS, 0, 0);
+#else
     void *memory = mmap(NULL, map_size, host_prot, MAP_PRIVATE | MAP_ANONYMOUS, 0, 0);
+#endif
     if (memory == MAP_FAILED)
         return _ENOMEM;
     if (host_prot != PROT_NONE) {
@@ -703,6 +817,14 @@ int pt_map_nothing(struct mem *mem, page_t start, pages_t pages, unsigned flags)
                                   memory_order_relaxed);
     }
     int err = pt_map(mem, start, pages, memory, 0, flags | P_ANONYMOUS);
+#if ISH_SBA
+    if (sba) {
+        if (err >= 0)
+            mem_pt(mem, start)->data->sba = sba;
+        else
+            sba_region_put(sba);
+    }
+#endif
 #if ANON_MMAP_LIMIT_PAGES > 0
     // [T-ish-anon-count-negative] Charge HERE, not at the call sites.
     //
@@ -881,7 +1003,63 @@ _Atomic uint64_t st_wx_clears = 0;
 // need to invalidate its blocks on the first store.
 #define P_META_FLAGS (P_ANONYMOUS | P_GROWSDOWN | P_COW | P_SHARED | P_CODE)
 
+#if ISH_SBA
+// Shadow window (kernel/sba.h): private anonymous pages that mprotect makes
+// accessible move into the shadow, contents and all. V8 reserves its heap
+// PROT_NONE -- host PROT_NONE memory, outside the shadow, since that is what
+// makes a guest access fault -- and commits it by mprotect.
+static bool sba_adoptable(struct pt_entry *e) {
+    return e != NULL && e->data->sba == NULL && e->data->fd == NULL && e->data->data != vdso_data &&
+           (e->flags & P_ANONYMOUS) && !(e->flags & (P_SHARED | P_COW)) &&
+           (e->flags & (P_READ | P_WRITE | P_EXEC));
+}
+
+static void sba_adopt(struct mem *mem, page_t start, pages_t pages) {
+    if (mem->sba == NULL)
+        return;
+    page_t end = start + pages, lim = (page_t) (SBA_SPAN >> PAGE_BITS);
+    if (end > lim)
+        end = lim;
+    page_t page = start;
+    while (page < end) {
+        struct pt_entry *e = mem_pt(mem, page);
+        if (!sba_adoptable(e)) {
+            page++;
+            continue;
+        }
+        unsigned flags = e->flags;
+        page_t run = page;
+        while (page < end && (e = mem_pt(mem, page)) != NULL && sba_adoptable(e) && e->flags == flags) {
+            memcpy(mem->sba->base + ((uint64_t) page << PAGE_BITS), (char *) e->data->data + e->offset, PAGE_SIZE);
+            page++;
+        }
+        pages_t n = page - run;
+        sba_resync_host(mem, mem->sba->base + ((uint64_t) run << PAGE_BITS), (size_t) n << PAGE_BITS);
+        if (pt_map(mem, run, n, mem->sba->base + ((uint64_t) run << PAGE_BITS), 0, flags) < 0)
+            continue;
+        mem_pt(mem, run)->data->sba = mem->sba;
+        atomic_fetch_add(&mem->sba->refs, 1);
+#if ANON_MMAP_LIMIT_PAGES > 0
+        // pt_map took the old pages' charge back; they are still mapped
+        if (anon_page_is_charged(flags))
+            atomic_fetch_add(&anon_page_count, (long) n);
+#endif
+    }
+}
+#endif
+
+#if ISH_SBA
+static int pt_set_flags_(struct mem *mem, page_t start, pages_t pages, int flags);
 int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
+    sba_invalidate(mem, start, pages);
+    int err = pt_set_flags_(mem, start, pages, flags);
+    sba_open(mem, start, pages);
+    return err;
+}
+static int pt_set_flags_(struct mem *mem, page_t start, pages_t pages, int flags) {
+#else
+int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
+#endif
     for (page_t page = start; page < start + pages; page++) {
         if (mem_pt(mem, page) == NULL) {
             if (mem_find_reservation(mem, page) != NULL)
@@ -985,7 +1163,11 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
                 return errno_map();
         }
     }
-    mem_changed(mem);
+#if ISH_SBA
+    if (flags & (P_READ | P_WRITE | P_EXEC))
+        sba_adopt(mem, start, pages);
+#endif
+    mem_changed_range(mem, start, pages);
     return 0;
 }
 
@@ -993,14 +1175,53 @@ int pt_copy_on_write(struct mem *src, struct mem *dst, page_t start, page_t page
 #if ANON_MMAP_LIMIT_PAGES > 0
     long anon_copied = 0;
 #endif
+#if ISH_SBA
+    struct sba_fork *sba_fork = sba_fork_begin(src, dst);
+    // dst is new (mm_copy()): nothing of its shadow to close or give back
+    // for the pt_unmap_always() of each page below -- a protect and an mmap
+    // per page of the parent, the most of what a fork took.
+    bool dying = dst->sba_dying;
+    dst->sba_dying = true;
+#endif
     for (page_t page = start; page < start + pages; mem_next_page(src, &page)) {
         struct pt_entry *entry = mem_pt(src, page);
         if (entry == NULL)
             continue;
-        if (pt_unmap_always(dst, page, 1) < 0)
+        if (pt_unmap_always(dst, page, 1) < 0) {
+#if ISH_SBA
+            dst->sba_dying = dying;
+            sba_fork_finish(sba_fork);
+#endif
             return -1;
+        }
+#if ISH_SBA
+        // Shadow memory (kernel/sba.h): the child's own copy, not shared.
+        struct data *copy = entry->flags & P_SHARED ? NULL : sba_fork_page(sba_fork, entry->data, page);
+        if (copy != NULL) {
+            copy->refcount++;
+            struct pt_entry *dst_entry = mem_pt_new(dst, page);
+            dst_entry->data = copy;
+            dst_entry->offset = entry->offset;
+            dst_entry->flags = entry->flags & ~P_CODE;
+#if ANON_MMAP_LIMIT_PAGES > 0
+            if ((entry->flags & P_ANONYMOUS) && anon_page_is_charged(entry->flags))
+                anon_copied++;
+#endif
+            continue;
+        }
+        if (!(entry->flags & P_SHARED)) {
+            entry->flags |= P_COW;
+            if (entry->data->sba)
+                sba_invalidate(src, page, 1);   // a store must copy it now
+#if ISH_HVF
+            else
+                hvf_invalidate(src, page, 1);
+#endif
+        }
+#else
         if (!(entry->flags & P_SHARED))
             entry->flags |= P_COW;
+#endif
         entry->data->refcount++;
         struct pt_entry *dst_entry = mem_pt_new(dst, page);
         dst_entry->data = entry->data;
@@ -1034,11 +1255,37 @@ int pt_copy_on_write(struct mem *src, struct mem *dst, page_t start, page_t page
             dst->reservations = copy;
         }
     }
+#if ISH_SBA
+    sba_fork_finish(sba_fork);
+    dst->sba_dying = dying;
+#endif
     mem_changed(src);
     mem_changed(dst);
     return 0;
 }
 
+#if ISH_MAC_OPT
+// Every thread's TLB must drop what it caches of [start, start + pages).
+static void mem_changed_range(struct mem *mem, page_t start, pages_t pages) {
+    uint64_t gen = __atomic_add_fetch(&mem->mmu.changes, 1, __ATOMIC_SEQ_CST);
+    ish_diag_add(DIAG_MEM_CHANGED, 1);   // [FEAT-261027-15]
+#ifdef GUEST_ARM64
+    struct mmu_change *c = &mem->mmu.log[gen % MMU_LOG];
+    __atomic_store_n(&c->gen, 0, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    c->start = start;
+    c->pages = pages;
+    __atomic_store_n(&c->gen, gen, __ATOMIC_RELEASE);
+    mmu_tlbs_stale(&mem->mmu);
+#else
+    (void) start; (void) pages;
+#endif
+}
+
+static void mem_changed(struct mem *mem) {
+    mem_changed_range(mem, 0, ~(pages_t) 0);
+}
+#else
 static void mem_changed(struct mem *mem) {
     __atomic_add_fetch(&mem->mmu.changes, 1, __ATOMIC_SEQ_CST);
     ish_diag_add(DIAG_MEM_CHANGED, 1);   // [FEAT-261027-15]
@@ -1046,6 +1293,7 @@ static void mem_changed(struct mem *mem) {
     mmu_tlbs_stale(&mem->mmu);
 #endif
 }
+#endif
 
 // Public wrapper: bump the memory-change generation so other threads' TLB
 // coherence checks force a re-translate. Used by paths that mutate page
@@ -1199,6 +1447,17 @@ void *mem_ptr(struct mem *mem, addr_t addr, int type) {
             const pages_t max_grow = 256;   // pre-map window (1 MB)
             pages_t grow_end = p; // first already-mapped page
             pages_t grow_start = page;
+#if ISH_SBA
+            // A whole host page at a time (16KB): fastmem (kernel/sba.h)
+            // counts nothing below a stack as accessible, so a stack's
+            // lowest host page holds stack only.
+            if (mem->sba) {
+                page_t chunk = grow_start & ~(page_t) ((SBA_CHUNK >> PAGE_BITS) - 1);
+                while (grow_start > chunk && mem_pt(mem, grow_start - 1) == NULL &&
+                       mem_find_reservation(mem, grow_start - 1) == NULL)
+                    grow_start--;
+            }
+#endif
             if ((pages_t)(grow_end - grow_start) > max_grow)
                 grow_end = grow_start + max_grow; // keep fault page, cap upward
             pages_t grow_count = grow_end - grow_start;
@@ -1215,8 +1474,10 @@ void *mem_ptr(struct mem *mem, addr_t addr, int type) {
             // not fit we shrink to 1 page and let pt_map_nothing charge it
             // even if that nudges the cap — a 4KB overrun is noise, a
             // corrupted stack is not.
-            if (!anon_pages_reserve((long)grow_count))
+            if (!anon_pages_reserve((long)grow_count)) {
                 grow_count = 1;
+                grow_start = page;   // the fault page, not a page below it
+            }
 #endif
             // [T-ish-cluster-commit] A multi-page window is already one host
             // allocation shared by refcount, so it needs no clustering. Only
@@ -1334,7 +1595,11 @@ have_entry:
             // TODO: Is P_WRITE really correct? The page shouldn't be writable without ptrace.
             entry->flags |= P_WRITE | P_COW;
         }
-        // get rid of any compiled blocks in this page
+        // get rid of any compiled blocks in this page (only P_CODE pages
+        // have any, see pt_unmap_always)
+#if ISH_MAC_OPT && defined(GUEST_ARM64)
+        if (entry->flags & P_CODE)
+#endif
         asbestos_invalidate_page(mem->mmu.asbestos, page);
         // W^X: the page holds compiled guest code. Unprotect it and bump
         // mmu->changes so every thread's cached writable TLB entry for the
@@ -1347,7 +1612,7 @@ have_entry:
             __atomic_fetch_and(&entry->flags, ~P_CODE, __ATOMIC_ACQ_REL);
             atomic_fetch_add_explicit(&st_wx_clears, 1, memory_order_relaxed);
             ish_diag_add(DIAG_WX_CLEARS, 1);   // [FEAT-261027-15] under the mem read lock
-            mem_changed(mem);
+            mem_changed_range(mem, page, 1);
             // Order the bump before the caller's store: a compiling thread
             // that observes the (torn) store bytes must also observe the
             // bump when it verifies.
@@ -1388,7 +1653,7 @@ have_entry:
                     atomic_fetch_add(&anon_page_count, 1);
 #endif
                 pt_map(mem, page, 1, copy, 0, entry->flags &~ P_COW);
-                mem_changed(mem);
+                mem_changed_range(mem, page, 1);
             } else {
                 munmap(copy, PAGE_SIZE);
             }
@@ -1436,7 +1701,10 @@ int mmu_mark_code_page(struct mmu *mmu, page_t page) {
     unsigned old = __atomic_fetch_or(&entry->flags, P_CODE, __ATOMIC_ACQ_REL);
     if (old & P_CODE)
         return 0;
-    mem_changed(mem);
+#if ISH_SBA
+    sba_invalidate(mem, page, 1);
+#endif
+    mem_changed_range(mem, page, 1);
     return 1;
 }
 
