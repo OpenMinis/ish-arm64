@@ -61,7 +61,7 @@ __thread volatile uint64_t jit_last_x7 = 0;
 __thread volatile uint64_t jit_last_x10 = 0;
 __thread volatile int jit_crash_count = 0;
 
-static _Atomic(ish_timer_tick_hook_t) g_timer_tick_hook = NULL;
+static _Atomic(ish_timer_tick_hook_t) g_timer_tick_hook;   // NULL (static zero; glibc's NULL is no constant for an _Atomic initializer)
 
 bool ish_timer_tick_hook_set(void) {
     return atomic_load_explicit(&g_timer_tick_hook, memory_order_acquire) != NULL;

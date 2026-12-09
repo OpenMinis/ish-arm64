@@ -2,14 +2,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#if defined(__APPLE__) || defined(__GLIBC__)
 #include <execinfo.h>
+#define HAVE_BACKTRACE 1
+#endif
 #include "util/signpost.h"
 #include "kernel/pmu.h"
 #include <termios.h>
 #include <unistd.h>
 #include <pthread.h>
-#ifdef __APPLE__
+#if defined(__APPLE__)
 #include <mach/mach.h>
+#elif defined(__linux__)
+#include <sys/sysinfo.h>
+#endif
+#if defined(__APPLE__)
 #include <sys/sysctl.h>   // [T-ish-cli-memory-governor] hw.memsize
 #endif
 #include "kernel/calls.h"
@@ -115,6 +122,7 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
     if ((sig == SIGSEGV || sig == SIGBUS) && jit_fastmem_fault(ctx))
         return;
 #endif
+// The recovery and register dump read Darwin's mcontext layout.
 #if defined(__aarch64__) && defined(GUEST_ARM64) && defined(__APPLE__)
     // If we're inside JIT code and got SIGSEGV/SIGBUS, recover by redirecting
     // execution to jit_crash_trampoline via ucontext PC manipulation.
@@ -208,6 +216,7 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
         uc->uc_mcontext->__ss.__x[7], uc->uc_mcontext->__ss.__x[28]);
     write(STDERR_FILENO, buf, len);
 #endif
+#if HAVE_BACKTRACE
     void *bt[20];
     int n = backtrace(bt, 20);
     // Symbolize frames up to the first one that cannot be a return address;
@@ -230,6 +239,7 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
         len = snprintf(buf, sizeof(buf), "%-3d ??? 0x%016lx (not a code address)\n", i, (unsigned long) (uintptr_t) bt[i]);
         write(STDERR_FILENO, buf, len);
     }
+#endif
     _exit(139);
 }
 
@@ -440,7 +450,7 @@ static uint64_t ish_cli_host_ram(void) {
     px_mem_info(&total, &avail);
     return total;
 }
-#else
+#elif defined(__APPLE__)
 static uint64_t ish_cli_phys_footprint(void) {
     task_vm_info_data_t info;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -458,8 +468,26 @@ static uint64_t ish_cli_host_ram(void) {
         return 0;
     return bytes;
 }
-#endif
+#else
+static uint64_t ish_cli_phys_footprint(void) {
+    // resident pages, the closest Linux has to phys_footprint
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f == NULL)
+        return 0;
+    unsigned long long size = 0, resident = 0;
+    int n = fscanf(f, "%llu %llu", &size, &resident);
+    fclose(f);
+    return n == 2 ? (uint64_t) resident * (uint64_t) sysconf(_SC_PAGESIZE) : 0;
+}
 
+static uint64_t ish_cli_host_ram(void) {
+    struct sysinfo si;
+    if (sysinfo(&si) != 0)
+        return 0;
+    return (uint64_t) si.totalram * si.mem_unit;
+}
+
+#endif
 static void ish_cli_memory_governor_tick(void) {
     uint64_t ram = ish_cli_host_ram();
     uint64_t footprint = ish_cli_phys_footprint();
