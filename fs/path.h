@@ -1,5 +1,7 @@
 #ifndef PATH_H
 #define PATH_H
+#include <stdbool.h>
+#include <stdint.h>
 
 #define AT_PWD (struct fd *) -2
 

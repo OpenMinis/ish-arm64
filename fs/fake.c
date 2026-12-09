@@ -30,6 +30,7 @@
 #include "fs/real.h"
 #define ISH_INTERNAL
 #include "fs/fake.h"
+#include "util/strl.h"
 
 // Linux names the stat times st_atim/st_mtim/st_ctim and has no F_GETPATH.
 #if defined(__linux__)
@@ -37,7 +38,6 @@
 #define st_mtimespec st_mtim
 #define st_ctimespec st_ctim
 #endif
-#include "util/strl.h"
 static int fd_host_path(int fd, char *buf) {
 #if defined(__linux__)
     char proc_fd[32];
@@ -492,7 +492,7 @@ static bool is_under_bind_mount(const char *path) {
  * modifications with EROFS. Root bypasses the DAC access_check path, so
  * relying on the meta.db 0555 mode bits alone is insufficient — we enforce
  * it here instead. */
-static _Atomic(fakefs_path_readonly_hook_t) g_path_readonly_hook = NULL;
+static _Atomic(fakefs_path_readonly_hook_t) g_path_readonly_hook;   // NULL (static zero)
 void fakefs_set_path_readonly_hook(fakefs_path_readonly_hook_t hook) {
     atomic_store_explicit(&g_path_readonly_hook, hook, memory_order_release);
 }
@@ -902,8 +902,8 @@ static int fakefs_link(struct mount *mount, const char *src, const char *dst) {
 }
 
 /* ===== Delete guard (see fs/fake.h) ===== [FEAT-261116-11] */
-static _Atomic(fakefs_guard_hook_t) g_guard_hook = NULL;
-static _Atomic(fakefs_guard_hook_t) g_guard_commit_hook = NULL;
+static _Atomic(fakefs_guard_hook_t) g_guard_hook;   // NULL (static zero)
+static _Atomic(fakefs_guard_hook_t) g_guard_commit_hook;   // NULL (static zero)
 static _Atomic unsigned g_guard_scope = 0;
 static _Atomic uint64_t g_guard_calls = 0;
 
@@ -2165,7 +2165,7 @@ static void remove_tree_at(int dir_fd, const char *path) {
 /* Whether the link at root_fd/host_link already leads to host_path. */
 static bool bind_link_matches(int root_fd, const char *host_link, const char *host_path) {
     char root_abs[PATH_MAX], link_abs[PATH_MAX], a[PATH_MAX], b[PATH_MAX];
-    if (fcntl(root_fd, F_GETPATH, root_abs) != 0)
+    if (fd_host_path(root_fd, root_abs) != 0)
         return false;
     if (!fits_snprintf(link_abs, sizeof(link_abs), "%s/%s", root_abs, host_link))
         return false;
@@ -2605,7 +2605,7 @@ static uint64_t g_change_head, g_change_tail;  /* under g_change_lock */
 static _Atomic uint64_t g_change_dropped = 0;
 static pthread_mutex_t g_change_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_change_cond = PTHREAD_COND_INITIALIZER;
-static _Atomic(fakefs_change_handler_t) g_change_handler = NULL;
+static _Atomic(fakefs_change_handler_t) g_change_handler;   // NULL (static zero)
 
 static void *fakefs_change_consumer(void *arg) {
     (void) arg;

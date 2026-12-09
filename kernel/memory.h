@@ -120,7 +120,9 @@ struct mem {
 };
 #endif
 
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#include "platform/host.h"
+#if ISH_HOST_WINDOW
+#include "platform/hostmem.h"
 // The guest window: the low 4 GB of each address space mapped at
 // mmu.fm_base, so that translated code (asbestos/guest-x86_64/xlat.c) reaches
 // a guest address with no check. Private memory there is the guest's memory

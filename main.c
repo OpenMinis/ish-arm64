@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
-#if defined(__APPLE__) || defined(__GLIBC__)
+#if defined(__APPLE__) || defined(__GLIBC__) || defined(_WIN32)
 #include <execinfo.h>
 #define HAVE_BACKTRACE 1
 #endif
@@ -18,6 +18,8 @@
 #endif
 #if defined(__APPLE__)
 #include <sys/sysctl.h>   // [T-ish-cli-memory-governor] hw.memsize
+#elif defined(__linux__)
+#include <sys/sysinfo.h>
 #endif
 #include "kernel/calls.h"
 #include "kernel/mm.h"    // [T-ish-cli-memory-governor] ish_set_memory_status

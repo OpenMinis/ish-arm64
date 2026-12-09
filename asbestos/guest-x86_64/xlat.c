@@ -1740,7 +1740,7 @@ void xjit_poked(struct asbestos *asbestos) {
 static __thread unsigned fm_npending, fm_cappending;
 
 
-#ifdef _WIN32
+#if ISH_HOST_WINDOW
 static unsigned fm_bucket(uintptr_t pc) {
     return (unsigned) (pc >> 6) & (FM_BUCKETS - 1);
 }
@@ -2525,7 +2525,7 @@ static void xlat_dump_stats(FILE *out) {
     if (fm_xlat) {
         fprintf(out, "[xlat] window: faults=%llu demoted=%llu\n", (unsigned long long) st_fm_faults,
                 (unsigned long long) st_fm_demoted);
-#ifdef _WIN32
+#if ISH_HOST_WINDOW
         extern void fm_stats_print(FILE *out);   // kernel/memory.c
         fm_stats_print(out);
 #endif
@@ -4252,7 +4252,7 @@ static void xlat_init(void) {
         have_bmi2 = false;
     e = getenv("ISH_XCACHE");
     xc_on = !(e && e[0] == '0');
-#ifdef _WIN32
+#if ISH_HOST_WINDOW
     e = getenv("ISH_FASTMEM");
     fm_xlat = e != NULL && (e[0] == '1' || e[0] == '2');
     if (fm_xlat)
