@@ -28,6 +28,27 @@
 #include "fs/real.h"
 #define ISH_INTERNAL
 #include "fs/fake.h"
+#include "util/strl.h"
+
+// Linux names the stat times st_atim/st_mtim/st_ctim and has no F_GETPATH.
+#if defined(__linux__)
+#define st_atimespec st_atim
+#define st_mtimespec st_mtim
+#define st_ctimespec st_ctim
+#endif
+static int fd_host_path(int fd, char *buf) {
+#if defined(__linux__)
+    char proc_fd[32];
+    snprintf(proc_fd, sizeof proc_fd, "/proc/self/fd/%d", fd);
+    ssize_t size = readlink(proc_fd, buf, PATH_MAX - 1);
+    if (size < 0)
+        return -1;
+    buf[size] = '\0';
+    return 0;
+#else
+    return fcntl(fd, F_GETPATH, buf);
+#endif
+}
 
 // TODO document database
 
@@ -1468,7 +1489,7 @@ static int create_relative_symlink(int root_fd, const char *host_link,
     /* Get the absolute path of root_fd (F_GETPATH resolves symlinks,
      * e.g. /var -> /private/var on iOS) */
     char root_abs[PATH_MAX];
-    if (fcntl(root_fd, F_GETPATH, root_abs) != 0) {
+    if (fd_host_path(root_fd, root_abs) != 0) {
         fprintf(stderr, "create_relative_symlink: F_GETPATH failed\n");
         /* Fall back to absolute symlink */
         return symlinkat(host_path, root_fd, host_link);
@@ -1538,7 +1559,7 @@ static void remove_tree_at(int dir_fd, const char *path) {
 /* Whether the link at root_fd/host_link already leads to host_path. */
 static bool bind_link_matches(int root_fd, const char *host_link, const char *host_path) {
     char root_abs[PATH_MAX], link_abs[PATH_MAX], a[PATH_MAX], b[PATH_MAX];
-    if (fcntl(root_fd, F_GETPATH, root_abs) != 0)
+    if (fd_host_path(root_fd, root_abs) != 0)
         return false;
     if (!fits_snprintf(link_abs, sizeof(link_abs), "%s/%s", root_abs, host_link))
         return false;
@@ -1589,7 +1610,7 @@ int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_o
     /* Log root_fd info for context */
     {
         char fd_path[PATH_MAX];
-        if (fcntl(g_fakefs_mount->root_fd, F_GETPATH, fd_path) == 0) {
+        if (fd_host_path(g_fakefs_mount->root_fd, fd_path) == 0) {
             BIND_LOG("fakefs_bind_mount: root_fd=%d path=\"%s\"\n",
                     g_fakefs_mount->root_fd, fd_path);
         } else {

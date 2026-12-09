@@ -303,6 +303,9 @@ __attribute__((constructor)) static void create_attr() {
 #ifndef _WIN32
     pthread_attr_setdetachstate(&task_thread_attr, PTHREAD_CREATE_DETACHED);
 #endif
+    // Darwin's default for a secondary thread. musl's is 128KB, which
+    // execve's frames overrun (sh's fork + exec crashed in generic_openat).
+    pthread_attr_setstacksize(&task_thread_attr, 512 * 1024);
 }
 
 #ifdef _WIN32

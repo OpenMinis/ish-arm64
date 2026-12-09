@@ -2,7 +2,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#if defined(__APPLE__) || defined(__GLIBC__) || defined(_WIN32)
 #include <execinfo.h>
+#define HAVE_BACKTRACE 1
+#endif
 #include "util/signpost.h"
 #include <termios.h>
 #include <unistd.h>
@@ -10,6 +13,8 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <sys/sysctl.h>   // [T-ish-cli-memory-governor] hw.memsize
+#elif defined(__linux__)
+#include <sys/sysinfo.h>
 #endif
 #include "kernel/calls.h"
 #include "kernel/mm.h"    // [T-ish-cli-memory-governor] ish_set_memory_status
@@ -172,9 +177,11 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
         uc->uc_mcontext->__ss.__x[7], uc->uc_mcontext->__ss.__x[28]);
     write(STDERR_FILENO, buf, len);
 #endif
+#if HAVE_BACKTRACE
     void *bt[20];
     int n = backtrace(bt, 20);
     backtrace_symbols_fd(bt, n, STDERR_FILENO);
+#endif
     _exit(139);
 }
 
@@ -368,6 +375,24 @@ static uint64_t ish_cli_host_ram(void) {
     uint64_t total, avail;
     px_mem_info(&total, &avail);
     return total;
+}
+#elif defined(__linux__)
+static uint64_t ish_cli_phys_footprint(void) {
+    // resident pages, the closest Linux has to phys_footprint
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f == NULL)
+        return 0;
+    unsigned long long size = 0, resident = 0;
+    int n = fscanf(f, "%llu %llu", &size, &resident);
+    fclose(f);
+    return n == 2 ? (uint64_t) resident * (uint64_t) sysconf(_SC_PAGESIZE) : 0;
+}
+
+static uint64_t ish_cli_host_ram(void) {
+    struct sysinfo si;
+    if (sysinfo(&si) != 0)
+        return 0;
+    return (uint64_t) si.totalram * si.mem_unit;
 }
 #else
 static uint64_t ish_cli_phys_footprint(void) {

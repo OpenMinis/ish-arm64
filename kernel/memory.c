@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <stdatomic.h>
 #include <limits.h>
+#include <signal.h>
 
 #define DEFAULT_CHANNEL memory
 #include "debug.h"
