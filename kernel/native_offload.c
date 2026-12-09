@@ -47,7 +47,10 @@
 #undef ISH_INTERNAL
 #endif
 
-#if !__APPLE__ && !defined(_WIN32)
+// [MinisApp FEAT-261209-25] Linux hosts (ish-cli) register in-process
+// handlers like macOS and Windows; only host-binary offload (posix_spawn,
+// HAS_POSIX_SPAWN) stays macOS / Windows. Android keeps the stubs.
+#if !__APPLE__ && !defined(_WIN32) && (!defined(__linux__) || defined(__ANDROID__))
 int native_offload_add(const char *spec) { (void)spec; return -1; }
 const char *native_offload_lookup(const char *guest_path) { (void)guest_path; return NULL; }
 const char *native_offload_lookup_exec(const char *guest_path, const char *envp, bool *generic_out) {
