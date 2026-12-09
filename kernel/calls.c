@@ -1511,6 +1511,15 @@ void handle_interrupt(int interrupt) {
             .code = TRAP_TRACE_,
         });
         unlock(&pids_lock);
+    } else if (interrupt == INT_DIV || interrupt == INT_FPU_FAULT || interrupt == INT_SIMD) {
+        // #DE, #MF, #XM, from a backend that runs the instruction as is (a
+        // hypervisor VM, hostproc): SIGFPE, as Linux sends it
+        lock(&pids_lock);
+        send_signal(current, SIGFPE_, (struct siginfo_) {
+            .sig = SIGFPE_,
+            .code = interrupt == INT_DIV ? FPE_INTDIV_ : FPE_FLTINV_,
+        });
+        unlock(&pids_lock);
     } else if (interrupt == INT_TIMER) {
         ish_timer_tick_hook_t hook =
             atomic_load_explicit(&g_timer_tick_hook, memory_order_acquire);
