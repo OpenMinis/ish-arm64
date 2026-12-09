@@ -33,7 +33,7 @@ if [ -z "$TARBALL" ] || [ ! -f "$TARBALL" ] || [ ! -x "$FAKEFSIFY" ]; then
     echo "SKIP: need -t <rootfs tarball> and $FAKEFSIFY" >&2
     exit 0
 fi
-W=$(mktemp -d -t regress_delete_guard)
+W=$(mktemp -d "${TMPDIR:-/tmp}/regress_delete_guard.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 BASE=$W/base
 "$FAKEFSIFY" "$TARBALL" "$BASE" || exit 1

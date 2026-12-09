@@ -34,7 +34,7 @@ if [ -z "$TARBALL" ] || [ ! -f "$TARBALL" ] || [ ! -x "$FAKEFSIFY" ]; then
     echo "SKIP: need -t <rootfs tarball> and $FAKEFSIFY" >&2
     exit 0
 fi
-W=$(mktemp -d -t regress_bind_long_path)
+W=$(mktemp -d "${TMPDIR:-/tmp}/regress_bind_long_path.XXXXXX")
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$W"' EXIT
 BASE=$W/base
 "$FAKEFSIFY" "$TARBALL" "$BASE" || exit 1

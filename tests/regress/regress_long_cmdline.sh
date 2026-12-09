@@ -30,7 +30,7 @@ if [ -z "$TARBALL" ] || [ ! -f "$TARBALL" ] || [ ! -x "$FAKEFSIFY" ]; then
     echo "SKIP: need -t <rootfs tarball> and $FAKEFSIFY" >&2
     exit 0
 fi
-W=$(mktemp -d -t regress_long_cmdline)
+W=$(mktemp -d "${TMPDIR:-/tmp}/regress_long_cmdline.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 R=$W/rootfs
 "$FAKEFSIFY" "$TARBALL" "$R" || exit 1

@@ -29,7 +29,7 @@ if [ -z "$TARBALL" ] || [ ! -f "$TARBALL" ] || [ ! -x "$FAKEFSIFY" ]; then
     echo "SKIP: need -t <rootfs tarball> and $FAKEFSIFY" >&2
     exit 0
 fi
-W=$(mktemp -d -t regress_hook_paths)
+W=$(mktemp -d "${TMPDIR:-/tmp}/regress_hook_paths.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 R=$W/rootfs; A=$W/sessA; B=$W/sessB
 mkdir -p "$A" "$B"

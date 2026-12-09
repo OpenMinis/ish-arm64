@@ -37,7 +37,7 @@ if [ -z "$TARBALL" ] || [ ! -f "$TARBALL" ] || [ ! -x "$FAKEFSIFY" ]; then
     echo "SKIP: need -t <rootfs tarball> and $FAKEFSIFY" >&2
     exit 0
 fi
-W=$(mktemp -d -t regress_bind_mode)
+W=$(mktemp -d "${TMPDIR:-/tmp}/regress_bind_mode.XXXXXX")
 trap 'chmod -R u+rwx "$W" 2>/dev/null; rm -rf "$W"' EXIT
 BASE=$W/base
 "$FAKEFSIFY" "$TARBALL" "$BASE" || exit 1

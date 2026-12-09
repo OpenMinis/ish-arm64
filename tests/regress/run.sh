@@ -202,14 +202,14 @@ fi
 # initial mask (host_block_sigusr1), which is how an app that starts guest
 # processes from a GCD worker runs them. A guest thread must be woken either
 # way, or kill -9 cannot end a thread blocked in a host read or write.
-host_mask=$(mktemp -t host_block_sigusr1)
+host_mask=$(mktemp "${TMPDIR:-/tmp}/host_block_sigusr1.XXXXXX")
 if ! cc -O1 -o "$host_mask" tests/regress/host_block_sigusr1.c; then
     echo "failed to build host_block_sigusr1" >&2
     status=1
 fi
 echo
 echo "########## signals vs blocking calls ##########"
-sig_bin=$(mktemp -t regress_signal_eintr)
+sig_bin=$(mktemp "${TMPDIR:-/tmp}/regress_signal_eintr.XXXXXX")
 if "$CC_GUEST" -static -O1 -Wall -pthread -o "$sig_bin" tests/regress/regress_signal_eintr.c &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/dd of=/tmp/regress_signal_eintr status=none < "$sig_bin" &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/chmod 755 /tmp/regress_signal_eintr; then
@@ -230,7 +230,7 @@ if "$CC_GUEST" -static -O1 -Wall -pthread -o "$sig_bin" tests/regress/regress_si
             status=1
         fi
     done
-    sig_out=$(mktemp -t regress_9f)
+    sig_out=$(mktemp "${TMPDIR:-/tmp}/regress_9f.XXXXXX")
     "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_signal_eintr -n 9f > "$sig_out" 2>/dev/null &
     ish_pid=$!
     # only once the case runs: before iSH installs its handler SIGUSR1 kills it
@@ -255,7 +255,7 @@ rm -f "$sig_bin"
 # kill -9 or a sibling's _exit, with or without SIGUSR1 in iSH's mask.
 echo
 echo "########## kill threads blocked in host calls ##########"
-kill_bin=$(mktemp -t regress_kill_blocked)
+kill_bin=$(mktemp "${TMPDIR:-/tmp}/regress_kill_blocked.XXXXXX")
 if "$CC_GUEST" -static -O1 -Wall -pthread -o "$kill_bin" tests/regress/regress_kill_blocked.c &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/dd of=/tmp/regress_kill_blocked status=none < "$kill_bin" &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/chmod 755 /tmp/regress_kill_blocked; then
@@ -282,7 +282,7 @@ rm -f "$kill_bin" "$host_mask"
 # spin in guest code.
 echo
 echo "########## address-space writer vs spinning threads ##########"
-starve_bin=$(mktemp -t regress_writer_starve)
+starve_bin=$(mktemp "${TMPDIR:-/tmp}/regress_writer_starve.XXXXXX")
 if "$CC_GUEST" -static -O1 -Wall -pthread -o "$starve_bin" tests/regress/regress_writer_starve.c &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/dd of=/tmp/regress_writer_starve status=none < "$starve_bin" &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/chmod 755 /tmp/regress_writer_starve; then
@@ -299,7 +299,7 @@ rm -f "$starve_bin"
 # the guest does, so the verdict is read from what the test prints.
 echo
 echo "########## flags across a load's slow path ##########"
-flags_bin=$(mktemp -t regress_flags_slow_path)
+flags_bin=$(mktemp "${TMPDIR:-/tmp}/regress_flags_slow_path.XXXXXX")
 if "$CC_GUEST" -static -O1 -Wall -o "$flags_bin" tests/regress/regress_flags_slow_path.c &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/dd of=/tmp/regress_flags_slow_path status=none < "$flags_bin" &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/chmod 755 /tmp/regress_flags_slow_path; then
@@ -317,7 +317,7 @@ rm -f "$flags_bin"
 # writable ones fault, in hot code too (fastmem protects host pages).
 echo
 echo "########## page rights within a host page ##########"
-rights_bin=$(mktemp -t regress_fastmem_rights)
+rights_bin=$(mktemp "${TMPDIR:-/tmp}/regress_fastmem_rights.XXXXXX")
 if "$CC_GUEST" -static -O1 -Wall -o "$rights_bin" tests/regress/regress_fastmem_rights.c &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/dd of=/tmp/regress_fastmem_rights status=none < "$rights_bin" &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/chmod 755 /tmp/regress_fastmem_rights; then
@@ -336,7 +336,7 @@ rm -f "$rights_bin"
 # send it; registers, flags and the interrupted system calls must survive.
 echo
 echo "########## a call pushed by a signal handler ##########"
-push_bin=$(mktemp -t regress_signal_pushcall)
+push_bin=$(mktemp "${TMPDIR:-/tmp}/regress_signal_pushcall.XXXXXX")
 if "$CC_GUEST" -static -O1 -Wall -pthread -o "$push_bin" tests/regress/regress_signal_pushcall.c &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/dd of=/tmp/regress_signal_pushcall status=none < "$push_bin" &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/chmod 755 /tmp/regress_signal_pushcall; then
@@ -355,7 +355,7 @@ rm -f "$push_bin"
 # guest does, so the verdict is read from what the test prints.
 echo
 echo "########## UDP multicast ##########"
-mcast_bin=$(mktemp -t regress_multicast)
+mcast_bin=$(mktemp "${TMPDIR:-/tmp}/regress_multicast.XXXXXX")
 if "$CC_GUEST" -static -O1 -Wall -o "$mcast_bin" tests/regress/regress_multicast.c &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/dd of=/tmp/regress_multicast status=none < "$mcast_bin" &&
         "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/chmod 755 /tmp/regress_multicast; then
@@ -371,7 +371,7 @@ if "$CC_GUEST" -static -O1 -Wall -o "$mcast_bin" tests/regress/regress_multicast
     # services are EPERM, the rest keeps working, one log line per process.
     # The verdicts are on stdout, iSH's log on stderr: kept apart so a log
     # line can never split a verdict.
-    policy_log=$(mktemp -t regress_netpolicy_log)
+    policy_log=$(mktemp "${TMPDIR:-/tmp}/regress_netpolicy_log.XXXXXX")
     out=$(ISH_NETPOLICY_RULES=tests/regress/regress_netpolicy.rules timeout 120 \
             "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_multicast policy 2>"$policy_log")
     echo "$out" | grep -v '^PASS'
@@ -395,7 +395,7 @@ rm -f "$mcast_bin"
 # with it on.
 echo
 echo "########## transparent TCP forwarding (xnet) ##########"
-xnet_dir=$(mktemp -d -t regress_xnet)
+xnet_dir=$(mktemp -d "${TMPDIR:-/tmp}/regress_xnet.XXXXXX")
 if ! command -v python3 >/dev/null 2>&1; then
     echo "SKIP: no python3 for the fake entry"
 elif "$CC_GUEST" -static -O1 -Wall -o "$xnet_dir/bin" tests/regress/regress_xnet.c -lpthread &&
@@ -449,7 +449,7 @@ rm -rf "$xnet_dir"
 # plain datagram sockets are untouched while off.
 echo
 echo "########## transparent UDP and DNS forwarding (xnet) ##########"
-xudp_dir=$(mktemp -d -t regress_xnet_udp)
+xudp_dir=$(mktemp -d "${TMPDIR:-/tmp}/regress_xnet_udp.XXXXXX")
 if ! command -v python3 >/dev/null 2>&1; then
     echo "SKIP: no python3 for the fake entry"
 elif "$CC_GUEST" -static -O1 -Wall -o "$xudp_dir/bin" tests/regress/regress_xnet_udp.c &&
