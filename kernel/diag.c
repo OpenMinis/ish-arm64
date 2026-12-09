@@ -1,4 +1,7 @@
 // [FEAT-261027-15] See diag.h.
+#if defined(__linux__)
+#define _GNU_SOURCE   // pthread_getname_np
+#endif
 #if __APPLE__
 #include <execinfo.h>
 #endif
@@ -12,6 +15,16 @@
 #include "kernel/diag.h"
 #include "kernel/task.h"
 #include "util/timer.h"
+
+// The calling thread's name; empty where the host has no way to ask
+// (winpthreads).
+static void diag_thread_name(char *buf, size_t size) {
+    buf[0] = '\0';
+#if !defined(_WIN32)
+    if (pthread_getname_np(pthread_self(), buf, size) != 0)
+        buf[0] = '\0';
+#endif
+}
 
 _Atomic uint64_t ish_diag_counters[DIAG_COUNTER_COUNT];
 _Atomic int64_t ish_diag_live_node, ish_diag_peak_procs, ish_diag_peak_node;
@@ -132,8 +145,7 @@ void ish_diag_event(enum ish_diag_event type, int64_t a, int64_t b) {
     e->b = b;
     e->pid = current ? (int32_t) current->pid : -1;
     e->type = (uint16_t) type;
-    if (pthread_getname_np(pthread_self(), e->thread, sizeof(e->thread)) != 0)
-        e->thread[0] = '\0';
+    diag_thread_name(e->thread, sizeof(e->thread));
     atomic_store_explicit(&e->seq, idx + 1, memory_order_release);
 }
 
@@ -467,7 +479,7 @@ void ish_diag_write_crash(int fd) {
         return;
     crash_len = 0;
     char name[16] = {0};
-    pthread_getname_np(pthread_self(), name, sizeof(name));
+    diag_thread_name(name, sizeof(name));
     uint64_t tid = 0;
 #if __APPLE__
     pthread_threadid_np(NULL, &tid);

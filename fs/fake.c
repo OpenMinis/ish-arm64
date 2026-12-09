@@ -992,7 +992,7 @@ static bool guard_plain_path(struct mount *mount, const char *path, char *out, s
     if (!hit)
         return false;
     char root[PATH_MAX];
-    if (fcntl(mount->root_fd, F_GETPATH, root) < 0)
+    if (fd_host_path(mount->root_fd, root) < 0)
         return false;
     return snprintf(out, out_size, "%s/%s", root, rel) < (int) out_size;
 }
@@ -1405,7 +1405,7 @@ static int fakefs_rename(struct mount *mount, const char *src, const char *dst) 
          * prefix. The source's host path is the one under the rootfs too. */
         char root[PATH_MAX];
         struct stat dst_st, src_st;
-        if (fcntl(mount->root_fd, F_GETPATH, root) == 0 &&
+        if (fd_host_path(mount->root_fd, root) == 0 &&
             snprintf(host_src, sizeof(host_src), "%s/%s", root, src[0] == '/' ? src + 1 : src) < (int) sizeof(host_src) &&
             lstat(host_dst, &dst_st) == 0 &&
             !(lstat(host_src, &src_st) == 0 && src_st.st_dev == dst_st.st_dev &&
