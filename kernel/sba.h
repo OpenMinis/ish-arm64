@@ -16,7 +16,7 @@
 // code. Everything else -- shared mappings, PROT_NONE, the vdso, addresses
 // above the window -- takes the TLB path as before, whose misses also fill
 // the map (sba_populate()); every page table change clears it first.
-// On by default on macOS, ISH_SBA=0 turns it off.
+// On by default (macOS, Linux arm64), ISH_SBA=0 turns it off.
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -24,7 +24,11 @@
 
 #define SBA_BITS 35          // the window: guest addresses below 32GB
 #define SBA_SPAN (1ull << SBA_BITS)
+#ifdef __APPLE__
 #define SBA_CHUNK_BITS 14    // host page: what sba_release() can give back
+#else
+#define SBA_CHUNK_BITS 12    // Linux: 4KB host pages (sba_init() checks)
+#endif
 #define SBA_CHUNK (1ull << SBA_CHUNK_BITS)
 #define SBA_MAP_BITS 12      // map granularity: a guest page
 #define SBA_MAP_ENTRIES (SBA_SPAN >> SBA_MAP_BITS)   // the map sits right below the window
@@ -42,6 +46,9 @@ struct sba_region {
     // there opens the page (sba_fault()) or sends the access the slow way.
     // NULL when off.
     char *alias;
+    // Linux: the memfd behind the window and the alias, -1 if none (the
+    // window is anonymous memory then, and there is no alias)
+    int fd;
     _Atomic int refs;
     // Where the Hypervisor.framework VM sees each 2MB of the window
     // (kernel/hvf.c): its block of guest physical addresses, 0 if none.

@@ -1754,10 +1754,41 @@ static void fm_record(struct em *e, uint8_t *dst) {
         __atomic_store_n(&fm_shadow[base + e->fm[i].acc], (uint32_t) (base + e->fm[i].slow + 1), __ATOMIC_RELEASE);
 }
 
-#if ISH_SBA   // the window's alias, and Darwin's mcontext
+#if ISH_SBA   // the window's alias
+#ifdef __APPLE__
+#define FM_PC(uc) ((uc)->uc_mcontext->__ss.__pc)
+#define FM_X(uc, i) ((uc)->uc_mcontext->__ss.__x[i])
+#define FM_FAR(uc) ((uc)->uc_mcontext->__es.__far)
+#define FM_WRITE(uc) (((uc)->uc_mcontext->__es.__esr & 0x40) != 0)
+#else
+#define FM_PC(uc) ((uc)->uc_mcontext.pc)
+#define FM_X(uc, i) ((uc)->uc_mcontext.regs[i])
+#define FM_FAR(uc) ((uc)->uc_mcontext.fault_address)
+#define FM_WRITE(uc) ((fm_linux_esr(uc) & 0x40) != 0)
+// The ESR of the fault, from the esr_context record Linux leaves in the
+// signal frame; 0 (a read) if there is none.
+static uint64_t fm_linux_esr(ucontext_t *uc) {
+    const uint8_t *p = (const uint8_t *) &uc->uc_mcontext.__reserved;
+    const uint8_t *end = p + sizeof(uc->uc_mcontext.__reserved);
+    while (p + 8 <= end) {
+        uint32_t magic, size;
+        memcpy(&magic, p, 4);
+        memcpy(&size, p + 4, 4);
+        if (magic == 0 || size < 8 || p + size > end)
+            break;
+        if (magic == 0x45535201 && size >= 16) {   // ESR_MAGIC
+            uint64_t esr;
+            memcpy(&esr, p + 8, 8);
+            return esr;
+        }
+        p += size;
+    }
+    return 0;
+}
+#endif
 bool jit_fastmem_fault(void *ucontext) {
     ucontext_t *uc = ucontext;
-    uintptr_t pc = uc->uc_mcontext->__ss.__pc;
+    uintptr_t pc = FM_PC(uc);
     if (!fastmem || !fm_shadow || pc < (uintptr_t) region || pc >= (uintptr_t) region + REGION_SIZE)
         return false;
     uint32_t *sh = &fm_shadow[(pc - (uintptr_t) region) / 4];
@@ -1765,11 +1796,11 @@ bool jit_fastmem_fault(void *ucontext) {
     if (!(ent & FM_IDX))
         return false;
     // x2 = &tlb->entries in native code
-    struct tlb *tlb = (struct tlb *) (uc->uc_mcontext->__ss.__x[2] - offsetof(struct tlb, entries));
-    uintptr_t far = uc->uc_mcontext->__es.__far, xb = (uintptr_t) tlb->sba_xbase;
+    struct tlb *tlb = (struct tlb *) (FM_X(uc, 2) - offsetof(struct tlb, entries));
+    uintptr_t far = FM_FAR(uc), xb = (uintptr_t) tlb->sba_xbase;
     if (!xb || far < xb || far >= xb + SBA_SPAN + SBA_CHUNK)
         return false;
-    bool write = (uc->uc_mcontext->__es.__esr & 0x40) != 0;
+    bool write = FM_WRITE(uc);
     if (sba_fault(container_of(tlb->mmu, struct mem, mmu), far - xb, write))
         return true;   // opened: run the access again
     uintptr_t slow = (uintptr_t) region + 4 * (uintptr_t) ((ent & FM_IDX) - 1);
@@ -1778,7 +1809,7 @@ bool jit_fastmem_fault(void *ucontext) {
         __atomic_store_n(sh, (ent & FM_IDX) | n * FM_COUNT, __ATOMIC_RELAXED);
     if (n == FM_PATCH)   // keeps faulting (a host page the guest shares out): the slow path from now on
         patch_insn((uint32_t *) pc, ENC_B((int64_t) slow - (int64_t) pc));
-    uc->uc_mcontext->__ss.__pc = slow;
+    FM_PC(uc) = slow;
     return true;
 }
 #endif   // ISH_SBA

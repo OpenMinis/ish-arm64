@@ -17,19 +17,24 @@
 // ISH_OPT: the part of those that is no Darwin's -- precise TLB invalidation,
 // P_CODE pages, the code region flush, the leaner dispatch, the mm-writer
 // exit, the mmap start -- on Linux arm64 hosts too. ISH_MAC_OPT keeps what
-// needs Darwin or its 16KB pages: the PMU, HVF, the shadow window's layout.
+// needs Darwin or its 16KB pages: the PMU, HVF, the 16KB stack layout.
 #if ISH_MAC_OPT || (defined(__linux__) && defined(__aarch64__) && defined(GUEST_ARM64))
 #define ISH_OPT 1
 #else
 #define ISH_OPT 0
 #endif
-// the shadow window (kernel/sba.h) is for the ARM64 guest
-#if ISH_MAC_OPT && defined(GUEST_ARM64)
+// the shadow window (kernel/sba.h) is for the ARM64 guest, on macOS and on
+// Linux arm64 hosts
+#if ISH_OPT && defined(GUEST_ARM64)
 #define ISH_SBA 1
 #else
 #define ISH_SBA 0
 #endif
 // guest code run in a Hypervisor.framework VM (kernel/hvf.h), on the window
-#define ISH_HVF ISH_SBA
+#if ISH_SBA && ISH_MAC_OPT
+#define ISH_HVF 1
+#else
+#define ISH_HVF 0
+#endif
 
 #endif

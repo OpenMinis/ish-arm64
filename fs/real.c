@@ -434,7 +434,9 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
                 file = len;
             uint64_t lo = 0, hi = 0;   // [lo, hi): mapped from the file
             uintptr_t at = (uintptr_t) memory;
-            if (((at - (uint64_t) offset) & (real_page_size - 1)) == 0) {
+            // (Not where the window is a memfd, kernel/sba.c: a file mapped
+            // there would be the window's own, not the alias's too.)
+            if (((at - (uint64_t) offset) & (real_page_size - 1)) == 0 && sba->fd < 0) {
                 lo = ((at + real_page_size - 1) & ~(uintptr_t) (real_page_size - 1)) - at;
                 hi = ((at + file) & ~(uintptr_t) (real_page_size - 1)) - at;
                 if (lo >= hi || mmap(memory + lo, hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,

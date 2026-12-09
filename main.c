@@ -144,7 +144,7 @@ static void crash_report_timeout(int sig) {
 }
 
 static void crash_handler(int sig, siginfo_t *info, void *ctx) {
-#if defined(__aarch64__) && defined(GUEST_ARM64) && defined(ISH_JIT) && ISH_MAC_OPT
+#if defined(__aarch64__) && defined(GUEST_ARM64) && defined(ISH_JIT) && ISH_SBA
     if ((sig == SIGSEGV || sig == SIGBUS) && jit_fastmem_fault(ctx))
         return;
 #endif

@@ -1,17 +1,60 @@
 #include "util/macopt.h"
 #if ISH_SBA   // util/macopt.h: nothing at all on iOS, nothing calls in
+#ifdef __linux__
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#endif
 #include "kernel/sba.h"
 #include "fs/fd.h"
 #include "kernel/memory.h"
 #include "kernel/hvf.h"
+
+// What differs between the hosts. On macOS the window is anonymous memory
+// and the alias shares its pages by mach_vm_remap(); on Linux, which can't
+// share anonymous pages between two places, the window and the alias both
+// map one memfd (when there is an alias), so they share pages from the
+// start: nothing to remap, and what gives a page back punches a hole in the
+// file instead of mapping fresh memory over it.
+#if !ISH_HVF
+static inline bool hvf_on(void) { return false; }
+static inline void hvf_region_remap(struct sba_region *r, uint64_t a, uint64_t b) { (void) r; (void) a; (void) b; }
+static inline void hvf_region_free(struct sba_region *r) { (void) r; }
+static inline void hvf_invalidate(struct mem *mem, page_t start, pages_t pages) { (void) mem; (void) start; (void) pages; }
+#endif
+
+// The alias's protection of [p, p + len).
+static void alias_protect(char *p, uint64_t len, bool read, bool write) {
+#ifdef __APPLE__
+    mach_vm_protect(mach_task_self(), (mach_vm_address_t) p, len, FALSE,
+                    (read ? VM_PROT_READ : 0) | (write ? VM_PROT_WRITE : 0));
+#else
+    mprotect(p, len, (read ? PROT_READ : 0) | (write ? PROT_WRITE : 0));
+#endif
+}
+
+// Fresh zero pages for the window's [a, a + len) (shadow offsets, host page
+// aligned).
+static void base_fresh(struct sba_region *r, uint64_t a, uint64_t len) {
+#ifdef __linux__
+    if (r->fd >= 0) {
+        fallocate(r->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t) a, (off_t) len);
+        return;
+    }
+#endif
+    mmap(r->base + a, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+}
 
 
 static int sba_state = -1, fastmem_state = -1;
@@ -23,7 +66,7 @@ void sba_stats(void) {
             st_unreadable, st_raced, st_faults);
 }
 
-// On by default (macOS only); ISH_SBA=0 turns it off.
+// On by default; ISH_SBA=0 turns it off.
 bool sba_on(void) {
     if (sba_state < 0) {
         const char *v = getenv("ISH_SBA");
@@ -43,7 +86,11 @@ static bool fastmem_on(void) {
         const char *v = getenv("ISH_FASTMEM");
         // Not for guest code run in a VM (kernel/hvf.h): there the alias
         // would only be kept up to date for nothing.
+#ifdef __linux__
+        fastmem_state = v && v[0] == '1';   // off unless asked for, for now
+#else
         fastmem_state = !(v && v[0] == '0') && !hvf_on();
+#endif
     }
     return fastmem_state;
 }
@@ -56,13 +103,15 @@ static void resync(struct sba_region *r, uint64_t a, uint64_t b) {
         return;
     a &= ~(SBA_CHUNK - 1);
     b = (b + SBA_CHUNK - 1) & ~(SBA_CHUNK - 1);
+#ifdef __APPLE__
     mach_vm_address_t t = (mach_vm_address_t) (r->alias + a);
     vm_prot_t cur, max;
     if (mach_vm_remap(mach_task_self(), &t, b - a, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
                       (mach_vm_address_t) (r->base + a), FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS)
         fprintf(stderr, "SBA: alias remap failed at %#llx\n", (unsigned long long) a);
+#endif
     // closed either way: an alias page that is not the window's only ever faults
-    mach_vm_protect(mach_task_self(), (mach_vm_address_t) (r->alias + a), b - a, FALSE, VM_PROT_NONE);
+    alias_protect(r->alias + a, b - a, false, false);
 }
 
 // The alias's host pages of [a, b) let go of what they showed (released
@@ -72,7 +121,11 @@ static void unsync(struct sba_region *r, uint64_t a, uint64_t b) {
     hvf_region_remap(r, a, b);
     if (r->alias == NULL || b <= a)
         return;
+#ifdef __APPLE__
     mmap(r->alias + a, b - a, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+#else
+    alias_protect(r->alias + a, b - a, false, false);   // the hole punched took the pages
+#endif
 }
 
 void sba_resync_host(struct mem *mem, void *host, size_t len) {
@@ -108,6 +161,18 @@ void sba_init(struct mem *mem) {
     mem->mmu.sba_xbase = fastmem_on() && sba_on() ? dead_alias() : NULL;
     if (!sba_on())
         return;
+#ifdef __linux__
+    if (sysconf(_SC_PAGESIZE) != (long) SBA_CHUNK)
+        return;   // a host page the size sba.h has in mind, or no window
+    int fd = -1;
+    if (fastmem_on()) {
+        fd = (int) syscall(SYS_memfd_create, "ish-sba", 1u /* MFD_CLOEXEC */);
+        if (fd >= 0 && ftruncate(fd, (off_t) (SBA_SPAN + SBA_CHUNK)) < 0) {
+            close(fd);
+            fd = -1;
+        }
+    }
+#endif
     // Address space only: the map's pages and the shadow's are committed as
     // they are touched. [map][window, 4GB][one chunk of slack, for accesses
     // the map lets start in the last page]
@@ -118,12 +183,36 @@ void sba_init(struct mem *mem) {
     struct sba_region *r = malloc(sizeof(*r));
     if (r == NULL) {
         munmap(p, size);
+#ifdef __linux__
+        if (fd >= 0)
+            close(fd);
+#endif
         return;
     }
     r->base = p + SBA_MAP_ENTRIES;
     r->alias = NULL;
     r->refs = 1;
     r->hvf_blk = NULL;
+    r->fd = -1;
+#ifdef __linux__
+    // fastmem: the window and the alias, both the memfd
+    if (fd >= 0) {
+        void *a = mmap(NULL, SBA_SPAN + SBA_CHUNK, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (a != MAP_FAILED && mmap(r->base, SBA_SPAN + SBA_CHUNK, PROT_READ | PROT_WRITE,
+                                    MAP_SHARED | MAP_FIXED | MAP_NORESERVE, fd, 0) != MAP_FAILED &&
+                mmap(a, SBA_SPAN + SBA_CHUNK, PROT_NONE, MAP_SHARED | MAP_FIXED | MAP_NORESERVE, fd, 0) != MAP_FAILED) {
+            r->alias = a;
+            r->fd = fd;
+        } else {
+            // the window anonymous again, no alias
+            mmap(r->base, SBA_SPAN + SBA_CHUNK, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+            if (a != MAP_FAILED)
+                munmap(a, SBA_SPAN + SBA_CHUNK);
+            close(fd);
+        }
+    }
+#else
     if (fastmem_on()) {
         // Closed address space to begin with: whatever puts memory in the
         // window shows it to the alias (resync()), closed, and pt_map()
@@ -132,6 +221,7 @@ void sba_init(struct mem *mem) {
         if (a != MAP_FAILED)
             r->alias = a;
     }
+#endif
     mem->sba = r;
     mem->mmu.sba_base = r->base;
     mem->mmu.sba_map = (uint8_t *) p;
@@ -144,6 +234,10 @@ static void region_free(struct sba_region *r) {
     munmap(r->base - SBA_MAP_ENTRIES, SBA_MAP_ENTRIES + SBA_SPAN + SBA_CHUNK);
     if (r->alias)
         munmap(r->alias, SBA_SPAN + SBA_CHUNK);
+#ifdef __linux__
+    if (r->fd >= 0)
+        close(r->fd);
+#endif
     free(r);
 }
 
@@ -209,7 +303,7 @@ static void zero_range(struct sba_region *r, uint64_t a, uint64_t b) {
         memset(base + a, 0, b - a);
     } else {
         memset(base + a, 0, lo - a);
-        mmap(base + lo, hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+        base_fresh(r, lo, hi - lo);
         memset(base + hi, 0, b - hi);
     }
     // the partial host pages too: released before, the alias let go of them
@@ -247,16 +341,14 @@ void sba_release(struct mem *mem, page_t start, pages_t pages) {
             continue;
         }
         if (run < end) {
-            mmap(mem->sba->base + run, end - run, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+            base_fresh(mem->sba, run, end - run);
             unsync(mem->sba, run, end);
         }
         run = c;
         end = free_chunk ? c + SBA_CHUNK : c;
     }
     if (run < end) {
-        mmap(mem->sba->base + run, end - run, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+        base_fresh(mem->sba, run, end - run);
         unsync(mem->sba, run, end);
     }
 }
@@ -279,7 +371,7 @@ void sba_invalidate(struct mem *mem, page_t start, pages_t pages) {
     if (mem->sba->alias) {
         a &= ~(SBA_CHUNK - 1);
         b = (b + SBA_CHUNK - 1) & ~(SBA_CHUNK - 1);
-        mach_vm_protect(mach_task_self(), (mach_vm_address_t) (mem->sba->alias + a), b - a, FALSE, VM_PROT_NONE);
+        alias_protect(mem->sba->alias + a, b - a, false, false);
     }
 }
 
@@ -317,6 +409,7 @@ static void fork_copy(struct sba_fork *f) {
         return;
     char *s = f->src->sba->base + f->run_lo, *d = f->dst->sba->base + f->run_lo;
     size_t len = f->run_hi - f->run_lo;
+#ifdef __APPLE__
     // A copy-on-write mapping of the parent's pages. mach_vm_copy() copies
     // them outright when the alias (fastmem) shares them.
     mach_vm_address_t t = (mach_vm_address_t) d;
@@ -325,6 +418,10 @@ static void fork_copy(struct sba_fork *f) {
                       (mach_vm_address_t) s, TRUE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS &&
             mach_vm_copy(mach_task_self(), (mach_vm_address_t) s, len, (mach_vm_address_t) d) != KERN_SUCCESS)
         memcpy(d, s, len);
+#else
+    // Linux has no copy-on-write copy of memory at another place: a copy
+    memcpy(d, s, len);
+#endif
     resync(f->dst->sba, f->run_lo, f->run_hi);
     f->run_lo = f->run_hi = 0;
 }
@@ -481,8 +578,7 @@ void sba_open(struct mem *mem, page_t start, pages_t pages) {
         if (v == rv)
             continue;
         if (rv)
-            mach_vm_protect(mach_task_self(), (mach_vm_address_t) (r->alias + run), c - run, FALSE,
-                            rv & SBA_W ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ);
+            alias_protect(r->alias + run, c - run, true, rv & SBA_W);
         run = c;
         rv = v;
     }
@@ -507,15 +603,20 @@ int sba_fault(struct mem *mem, uint64_t addr, bool write) {
         lo -= SBA_CHUNK;
     for (int i = 0; i < FASTMEM_RUN && hi < SBA_SPAN && chunk_rights(mem, hi) == v; i++)
         hi += SBA_CHUNK;
+#ifdef __APPLE__
     vm_prot_t prot = v & SBA_W ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ;
     if (mach_vm_protect(mach_task_self(), (mach_vm_address_t) (r->alias + lo), hi - lo, FALSE, prot) != KERN_SUCCESS)
         return 0;
+#else
+    if (mprotect(r->alias + lo, hi - lo, v & SBA_W ? PROT_READ | PROT_WRITE : PROT_READ) != 0)
+        return 0;
+#endif
     // Marking a page as code runs under the read lock too: it sets P_CODE,
     // then closes the alias. Seen now, close again; not seen yet, its close
     // comes after ours.
     for (uint64_t x = lo; x < hi; x += SBA_CHUNK) {
         if (chunk_rights(mem, x) != v) {
-            mach_vm_protect(mach_task_self(), (mach_vm_address_t) (r->alias + lo), hi - lo, FALSE, VM_PROT_NONE);
+            alias_protect(r->alias + lo, hi - lo, false, false);
             return 0;
         }
     }
