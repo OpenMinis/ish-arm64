@@ -1292,3 +1292,17 @@ static void init_once(void) {
     table[2].d = stdio_desc(STD_ERROR_HANDLE);
     table[0].d = stdio_desc(STD_INPUT_HANDLE);
 }
+
+void *px_dup_handle(int fd) {
+    struct px_desc *d = px_get(fd);
+    if (d == NULL)
+        return NULL;
+    HANDLE out = NULL;
+    if (d->h == NULL || d->h == INVALID_HANDLE_VALUE ||
+        !DuplicateHandle(GetCurrentProcess(), d->h, GetCurrentProcess(), &out, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        out = NULL;
+        errno = EBADF;
+    }
+    px_put(d);
+    return out;
+}

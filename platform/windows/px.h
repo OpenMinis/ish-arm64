@@ -202,6 +202,11 @@ uint64_t px_pthread_cpu_ms(pthread_t thread);
 // A guest-usable fd (px's) for a handle value another process gave us, an
 // input pumped as stdin is or an output written as is. Takes the handle.
 int px_fd_from_handle(void *handle, bool input);
+// [MinisApp FEAT-261210-02] A duplicate of fd's Win32 HANDLE (a file, a pipe
+// end), for a host library that works with handles - ish-cli hands netfs's
+// staging files to librclone (Go) this way. The caller closes it. NULL
+// (errno EBADF) when fd has none.
+void *px_dup_handle(int fd);
 void px_handle_close(void *handle);
 // GetTickCount64() of the last write to such an output
 extern _Atomic uint64_t px_output_tick;
