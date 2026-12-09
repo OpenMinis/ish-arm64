@@ -922,7 +922,7 @@ static void gen_interrupt(struct gen_state *state, int interrupt_type) {
 static void gen_sxtw_in_place(struct gen_state *state, uint32_t r) {
     if (r == 31)
         return;  // XZR: the load discarded it
-    gen(state, (unsigned long) gadget_sbfm_fused);  // SXTW Xr, Wr = SBFM Xr, Xr, #0, #31
+    gen(state, (uintptr_t) gadget_sbfm_fused);  // SXTW Xr, Wr = SBFM Xr, Xr, #0, #31
     gen(state, 0 | (31 << 8) | (1ull << 16) | ((uint64_t) r << 20) | ((uint64_t) r << 28));
 }
 
@@ -1512,7 +1512,7 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
         // that does not fit the 48-bit packed form goes through the fused
         // ADRP+ADD gadget with imm12 = 0, which carries all 64 bits.
         if ((target >> 48) != 0 && rd != 31) {
-            gen(state, (unsigned long) gadget_fused_adrp_add);
+            gen(state, (uintptr_t) gadget_fused_adrp_add);
             gen(state, rd);
             gen(state, target);
             return 1;
@@ -2124,9 +2124,9 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
         // Advertised because HotSpot can't run without it: it takes a DZP
         // DCZID_EL0 as "enabled, block size 0" and fails generating stubs.
         if ((insn & 0xffffffe0) == 0xd50b7420 && (insn & 0x1f) != 31) {
-            gen(state, (unsigned long) gadget_calc_addr_imm);
+            gen(state, (uintptr_t) gadget_calc_addr_imm);
             gen(state, insn & 0x1f);
-            gen(state, (unsigned long) gadget_dc_zva);
+            gen(state, (uintptr_t) gadget_dc_zva);
             return 1;
         }
 
@@ -4853,7 +4853,7 @@ static int gen_simd_fp(struct gen_state *state, uint32_t insn) {
             return 0;
         }
         uint32_t index = imm5 >> (elem_size + 1);
-        gen(state, (unsigned long) gadget_smov_vec_to_gpr);
+        gen(state, (uintptr_t) gadget_smov_vec_to_gpr);
         gen(state, rd | (rn << 8) | (elem_size << 16) | (index << 20) | (Q << 24));
         return 1;
     }
