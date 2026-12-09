@@ -124,7 +124,7 @@ void jit_module_path(int mod, char *buf, size_t size);
 bool jit_crash_sync(void *ucontext);   // Apple, Linux: from a signal's ucontext
 // The same from the faulting pc and x0..x30 (Windows: a vectored handler's CONTEXT).
 bool jit_crash_sync_regs(uintptr_t pc, const uint64_t *x);
-#if ISH_MAC_OPT
+#if ISH_SBA
 // fastmem (kernel/sba.h): a host fault of native code in the window's alias.
 // true: handled (the page opened, or pc moved to the access's slow path).
 bool jit_fastmem_fault(void *ucontext);

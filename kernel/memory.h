@@ -54,7 +54,7 @@ struct mem {
     wrlock_t lock;
     lock_t cow_lock;
 
-#if ISH_MAC_OPT
+#if ISH_OPT
     struct sba_region *sba;   // kernel/sba.h, NULL when off
     bool sba_dying;           // mem_destroy(): the shadow goes as a whole
     bool sba_keep;            // pt_map() replacing pages: the shadow holds the new ones
@@ -90,7 +90,7 @@ struct mem {
 // top 8000 mmap pages miss every index of the top 128 stack pages (below
 // 0xffffc; 0xeff75 for a stack below 0xffffe).
 // (iOS keeps the old start, see util/macopt.h.)
-#if ISH_MAC_OPT
+#if ISH_OPT
 #define MMAP_HOLE_START   0xeff74ULL
 #else
 #define MMAP_HOLE_START   0xefffdULL        // mmap search starts here (same as x86)
@@ -190,7 +190,7 @@ struct data {
     // Guest module id + 1 for the ARM64 JIT (asbestos/guest-arm64/jit.c), 0
     // until looked up. Not under ISH_JIT: app code sees this struct too.
     int jit_mod;
-#if ISH_MAC_OPT
+#if ISH_OPT
     // The shadow region data lives in (kernel/sba.h), NULL for host memory.
     struct sba_region *sba;
     // Where the Hypervisor.framework VM sees data (kernel/hvf.c), 0 if not,

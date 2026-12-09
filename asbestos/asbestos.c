@@ -390,7 +390,7 @@ static void fiber_block_free(struct asbestos *asbestos, struct fiber_block *bloc
 static void fiber_free_jetsam(struct asbestos *asbestos);
 static void fiber_resize_hash(struct asbestos *asbestos, size_t new_size);
 
-#if defined(ISH_JIT) && ISH_MAC_OPT
+#if defined(ISH_JIT) && ISH_OPT
 #include <pthread.h>
 #include <unistd.h>
 // ---- flushing the JIT code region (jit_flush_pending())
@@ -457,7 +457,7 @@ static void world_leave(void) {
 struct asbestos *asbestos_new(struct mmu *mmu) {
     struct asbestos *asbestos = calloc(1, sizeof(struct asbestos));
     asbestos->mmu = mmu;
-#if defined(ISH_JIT) && ISH_MAC_OPT
+#if defined(ISH_JIT) && ISH_OPT
     pthread_mutex_lock(&all_asbestos_lock);
     list_add(&all_asbestos, &asbestos->all_link);
     pthread_mutex_unlock(&all_asbestos_lock);
@@ -477,7 +477,7 @@ static void vm_mmu_gone(struct mmu *mmu);   // guest-x86_64/vm.c
 #endif
 
 void asbestos_free(struct asbestos *asbestos) {
-#if defined(ISH_JIT) && ISH_MAC_OPT
+#if defined(ISH_JIT) && ISH_OPT
     pthread_mutex_lock(&all_asbestos_lock);
     list_remove(&asbestos->all_link);
     pthread_mutex_unlock(&all_asbestos_lock);
@@ -909,7 +909,7 @@ static struct fiber_block *fiber_block_compile_protected(struct asbestos *asbest
             return block;
         if (attempt >= 16) {
             atomic_fetch_add_explicit(&st_wx_giveups, 1, memory_order_relaxed);
-#if ISH_MAC_OPT
+#if ISH_OPT
             // keep "a page with blocks is P_CODE" true: unmapping and stores
             // only look for blocks on P_CODE pages
             mmu_mark_code_page(mmu, PAGE(ip));
@@ -1375,7 +1375,7 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         // (debug trace removed)
 
         // Check if page table changed (mmap/munmap by another thread) EVERY BLOCK.
-#if ISH_MAC_OPT
+#if ISH_OPT
         // The block and return caches only hold blocks, which a change that
         // invalidates them takes out through invalidate_gen (checked at the
         // top of the loop); the TLB drops what the changes touched.
@@ -1409,7 +1409,7 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 }
             }
         }
-#if ISH_MAC_OPT || (defined(__linux__) && defined(GUEST_ARM64))
+#if ISH_OPT
         // Leave the loop, and so let go of mem->lock (task_run_current() takes
         // it for reading around this whole loop), while a writer waits for it:
         // mmap, munmap, mprotect, the stack of a new thread. Native code comes
@@ -1683,7 +1683,7 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     // and by context switches / signal delivery.
 #endif
     struct asbestos *asbestos = cpu->mmu->asbestos;
-#if defined(ISH_JIT) && ISH_MAC_OPT
+#if defined(ISH_JIT) && ISH_OPT
     world_enter();
 #endif
     __atomic_add_fetch(&asbestos->active_threads, 1, __ATOMIC_RELAXED);
@@ -1706,7 +1706,7 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
 #endif
     cpu->trapno = interrupt;
     __atomic_sub_fetch(&asbestos->active_threads, 1, __ATOMIC_RELAXED);
-#if defined(ISH_JIT) && ISH_MAC_OPT
+#if defined(ISH_JIT) && ISH_OPT
     world_leave();
 #endif
 

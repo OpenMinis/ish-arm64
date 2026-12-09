@@ -28,7 +28,7 @@
 
 // increment the change count
 static void mem_changed(struct mem *mem);
-#if ISH_MAC_OPT
+#if ISH_OPT
 static void mem_changed_range(struct mem *mem, page_t start, pages_t pages);
 #else
 #define mem_changed_range(mem, start, pages) mem_changed(mem)
@@ -1067,7 +1067,7 @@ int pt_unmap_always(struct mem *mem, page_t start, pages_t pages) {
         if (pt == NULL)
             continue;
 
-#if ISH_MAC_OPT && defined(GUEST_ARM64)
+#if ISH_OPT && defined(GUEST_ARM64)
         // Only pages blocks were compiled from are P_CODE, and every such
         // page is. Looking at the others walked a page-hash bucket holding
         // the blocks of every page congruent to it: node's 128MB munmaps
@@ -2128,7 +2128,7 @@ int pt_copy_on_write(struct mem *src, struct mem *dst, page_t start, page_t page
     return 0;
 }
 
-#if ISH_MAC_OPT
+#if ISH_OPT
 // Every thread's TLB must drop what it caches of [start, start + pages).
 static void mem_changed_range(struct mem *mem, page_t start, pages_t pages) {
     uint64_t gen = __atomic_add_fetch(&mem->mmu.changes, 1, __ATOMIC_SEQ_CST);
@@ -2488,7 +2488,7 @@ have_entry:
         }
         // get rid of any compiled blocks in this page (only P_CODE pages
         // have any, see pt_unmap_always)
-#if ISH_MAC_OPT && defined(GUEST_ARM64)
+#if ISH_OPT && defined(GUEST_ARM64)
         if (entry->flags & P_CODE)
 #endif
         asbestos_invalidate_page(mem->mmu.asbestos, page);

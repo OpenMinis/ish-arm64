@@ -39,7 +39,7 @@ struct tlb {
     // this is basically one of the return values of tlb_handle_miss, tlb_{read,write}, and __tlb_{read,write}_cross_page
     // yes, this sucks
     addr_t segfault_addr;
-#if defined(GUEST_ARM64) && ISH_MAC_OPT
+#if defined(GUEST_ARM64) && ISH_OPT
     // mmu->sba_base / sba_map, for native code (kernel/sba.h)
     char *sba_base;
     uint8_t *sba_map;
@@ -111,7 +111,7 @@ extern void (*tlb_stats_hook)(void);
 extern _Atomic(unsigned) tlb_xsites;
 #endif
 void tlb_flush(struct tlb *tlb);
-#if ISH_MAC_OPT
+#if ISH_OPT
 // Catch up with mmu->changes (read as `target`): drop the entries the
 // changes since the last catch-up made stale, or all of them.
 void tlb_sync(struct tlb *tlb, uint64_t target);

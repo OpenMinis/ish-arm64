@@ -25,7 +25,7 @@ void tlb_refresh(struct tlb *tlb, struct mmu *mmu) {
 #ifdef GUEST_X86_64
     stats_tlb = tlb;
 #endif
-#if ISH_MAC_OPT
+#if ISH_OPT
     if (tlb->mmu == mmu) {
         uint64_t changes = __atomic_load_n(&mmu->changes, __ATOMIC_ACQUIRE);
         if (tlb->mem_changes != (unsigned) changes) {
@@ -115,7 +115,7 @@ void tlb_flush(struct tlb *tlb) {
 #endif
 }
 
-#if ISH_MAC_OPT
+#if ISH_OPT
 // Most changes are an mmap, munmap, mprotect or a page marked as code: a few
 // pages each, while a flush rewrites all TLB_SIZE entries (256KB) and every
 // page used afterwards misses once. Python's startup makes ~800 of them.
@@ -213,7 +213,7 @@ __no_instrument void *tlb_handle_miss(struct tlb *tlb, addr_t addr, int type) {
         __atomic_store_n(&tlb->stale, 0, __ATOMIC_SEQ_CST);
 #endif
         gen = __atomic_load_n(&tlb->mmu->changes, __ATOMIC_SEQ_CST);
-#if ISH_MAC_OPT
+#if ISH_OPT
         tlb_sync(tlb, gen);
 #else
         if (gen != tlb->mem_changes)

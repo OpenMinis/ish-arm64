@@ -79,7 +79,7 @@ static bool loop_off;     // ISH_JIT_LOOP=0: no register promotion in self-loops
 static bool simd_on;      // ISH_JIT_SIMD=0: leave SIMD/FP instructions to the gadgets
 static bool pin_on;       // ISH_JIT_PIN=0: no guest registers pinned in host registers
 static bool pic_on;       // ISH_JIT_PIC=1: position-independent code (see "PIC" below)
-#if ISH_MAC_OPT
+#if ISH_OPT
 static bool sba_jit;      // ISH_SBA=0 turns off: memory accesses try the shadow window first (kernel/sba.h)
 static bool fastmem;      // ISH_FASTMEM=0 turns off: the window's alias faults instead of the byte map checks
 #endif
@@ -326,7 +326,7 @@ static bool region_commit(size_t end) {
 }
 #endif
 
-#if ISH_MAC_OPT
+#if ISH_OPT
 static size_t region_start;           // what the stubs take, kept by a flush
 static _Atomic bool flush_wanted;       // full: start over once no guest code runs
 static _Atomic unsigned region_flushes;
@@ -426,7 +426,7 @@ static inline bool fits(int64_t v, int bits) { return v >= -(1LL << (bits - 1)) 
 #define ENC_B(off) (0x14000000u | ((uint32_t) ((off) >> 2) & 0x3ffffff))
 #define NOP 0xD503201Fu
 
-#if ISH_MAC_OPT
+#if ISH_OPT
 static void jit_segment_installed(struct fiber_block *b, const struct jit_units *U, unsigned first,
                                   unsigned end, const uint8_t *code, unsigned words, const uint8_t *roles);
 #else
@@ -473,7 +473,7 @@ static void pin_init(bool on) {
     // load_pinned(); PIC adds x9 = &code[0] before it and the link entry
     // (x29 = x9 - code) as its last word
     // x9 = &code[0] (2 words), load_pinned(), cross-module entry (1 word)
-#if ISH_MAC_OPT
+#if ISH_OPT
     prologue_words = n_pinned + (n_pinned ? 1 : 0) + (sba_jit ? 1 : 0) + (pic_on ? 3 : 0);
 #else
     prologue_words = n_pinned + (n_pinned ? 1 : 0) + (pic_on ? 3 : 0);
@@ -505,7 +505,7 @@ struct em {
     uint64_t base;         // PIC: guest address the module's constants are relative to
     uint32_t buf[8192];
     unsigned n;
-#if ISH_MAC_OPT
+#if ISH_OPT
     // What each word is for (ISH_JIT_MAP writes it out for profiles): ROLE_*
     uint8_t role[8192];
     uint8_t cur_role;
@@ -518,7 +518,7 @@ struct em {
     // bailout / exit sites: branch at buf[at] must go to the stub for stream position spos
     struct { unsigned at; unsigned spos; uint8_t kind, stub; uintptr_t abs; } fix[1024];
     unsigned nfix;
-#if ISH_MAC_OPT
+#if ISH_OPT
     // Shadow window accesses (tlb_lookup()): the TLB lookup each falls back
     // to, emitted after the body (finish_native()) and branching back.
     // own: the slow path does the access itself (acc, on x9) and goes back
@@ -557,7 +557,7 @@ struct em {
 
 static void put(struct em *e, uint32_t x) {
     if (e->n >= sizeof(e->buf) / 4) { e->fail = true; return; }
-#if ISH_MAC_OPT
+#if ISH_OPT
     e->role[e->n] = e->cur_role;
 #endif
     e->buf[e->n++] = x;
@@ -576,7 +576,7 @@ enum {
     ROLE_SLOW = 'x',      // bail-out stubs back to the gadgets
 };
 static inline uint8_t set_role(struct em *e, uint8_t r) {
-#if ISH_MAC_OPT
+#if ISH_OPT
     uint8_t old = e->cur_role;
     e->cur_role = r;
     return old;
@@ -641,7 +641,7 @@ static void load_pinned(struct em *e) {
         put(e, 0xF9400000u | ((greg_off(pin_guest[i]) / 8) << 10) | (1u << 5) | (uint32_t) pin_host[i]);
     if (n_pinned)
         put(e, 0xB9400000u | ((CPU_cycle / 4) << 10) | (1u << 5) | H_CYC);   // ldr w15, [x1, #cycle]
-#if ISH_MAC_OPT
+#if ISH_OPT
     if (sba_jit) {
         // x30 = the shadow window (kernel/sba.h) for as long as native code runs
         int off = (int) (fastmem ? offsetof(struct tlb, sba_xbase) : offsetof(struct tlb, sba_base)) -
@@ -966,7 +966,7 @@ static uint32_t remap(struct em *e, uint32_t x, int kd, int kn, int km, int ka, 
 
 // Inline TLB lookup for guest address in T_A (bytes = access size); leaves
 // the host address in T_A. Branches to the unit's stub on a miss or crossing.
-#if ISH_MAC_OPT
+#if ISH_OPT
 static void patch_here(struct em *e, unsigned at);
 #define TLB_LOOKUP_INLINE tlb_lookup_inline
 #else
@@ -1001,7 +1001,7 @@ static void TLB_LOOKUP_INLINE(struct em *e, unsigned bytes, bool write, unsigned
     set_role(e, role);
 }
 
-#if ISH_MAC_OPT
+#if ISH_OPT
 // Guest address in T_A -> host address in T_A.
 // With the shadow window (kernel/sba.h): below SBA_SPAN, a page the map
 // allows, accessed without crossing into the next one, is at x30 + address,
@@ -1348,7 +1348,7 @@ static bool emit_ldst_fp(struct em *e, uint32_t x, unsigned spos) {
     return true;
 }
 
-#if ISH_MAC_OPT
+#if ISH_OPT
 // x9 = xn + imm (|imm| < 4096)
 static void add_x9(struct em *e, int hn, int64_t imm) {
     if (imm >= 0) put(e, 0x91000000u | ((uint32_t) imm << 10) | ((uint32_t) hn << 5) | T_A);   // add x9, xn, #imm
@@ -1485,7 +1485,7 @@ static bool emit_ldst_window(struct em *e, uint32_t x, unsigned spos) {
 #endif
 
 static bool emit_ldst(struct em *e, uint32_t x, unsigned spos) {
-#if ISH_MAC_OPT
+#if ISH_OPT
     if (emit_ldst_window(e, x, spos))
         return true;
 #endif
@@ -1736,7 +1736,7 @@ static struct rec_seg *record_segment(const struct em *e) {
 
 // Resolve stub branches and append stubs: x28 = &code[spos + 1]; b code[spos].
 // Returns the installed code, NULL if the segment could not be installed.
-#if ISH_MAC_OPT
+#if ISH_OPT
 // fastmem: for each word of the code region, where the slow path of the access
 // there starts (word index + 1), 0 for anything else; the top bits count the
 // faults that went there (FM_COUNT). jit_fastmem_fault() looks the faulting
@@ -1754,6 +1754,7 @@ static void fm_record(struct em *e, uint8_t *dst) {
         __atomic_store_n(&fm_shadow[base + e->fm[i].acc], (uint32_t) (base + e->fm[i].slow + 1), __ATOMIC_RELEASE);
 }
 
+#if ISH_SBA   // the window's alias, and Darwin's mcontext
 bool jit_fastmem_fault(void *ucontext) {
     ucontext_t *uc = ucontext;
     uintptr_t pc = uc->uc_mcontext->__ss.__pc;
@@ -1780,10 +1781,11 @@ bool jit_fastmem_fault(void *ucontext) {
     uc->uc_mcontext->__ss.__pc = slow;
     return true;
 }
+#endif   // ISH_SBA
 #endif
 
 static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t orig_first, unsigned first_pos) {
-#if ISH_MAC_OPT
+#if ISH_OPT
     set_role(e, ROLE_TLB);
     emit_window_slow_paths(e);
 #endif
@@ -1844,7 +1846,7 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
         e->buf[e->fix[i].at] = enc;
     }
     install_code(dst, e->buf, e->n);
-#if ISH_MAC_OPT
+#if ISH_OPT
     fm_record(e, dst);
 #endif
     if (e->loop) {
@@ -2278,7 +2280,7 @@ static void emit_chain(struct em *e, struct fiber_block *b, uintptr_t *slot, int
 static void emit_ret(struct em *e, struct fiber_block *b, int rn) {
     int h = rn == 31 ? 31 : hreg(e, rn);
     put(e, 0x9240BC00u | ((uint32_t) h << 5) | 10);                              // and x10, xh, #0xffffffffffff
-#if ISH_MAC_OPT
+#if ISH_OPT
     // pc is stored on the ways out to the run loop below, not when the return
     // continues in native code (see emit_indirect())
 #else
@@ -2320,7 +2322,7 @@ static void emit_ret(struct em *e, struct fiber_block *b, int rn) {
     }
     emit_native_dispatch_ex(e, true);
     patch_here(e, unch);
-#if ISH_MAC_OPT
+#if ISH_OPT
     put(e, 0xF9000000u | ((CPU_pc / 8) << 10) | (1u << 5) | 10);                 // str x10, [x1, #pc]
 #endif
     put(e, 0xF9400188u);                                                         // ldr x8, [x12]
@@ -2329,7 +2331,7 @@ static void emit_ret(struct em *e, struct fiber_block *b, int rn) {
     patch_here(e, miss1);
     patch_here(e, miss2);
     if (miss0 != ~0u) patch_here(e, miss0);
-#if ISH_MAC_OPT
+#if ISH_OPT
     put(e, 0xF9000000u | ((CPU_pc / 8) << 10) | (1u << 5) | 10);                 // str x10, [x1, #pc]
 #endif
     set_last_block(e, b);
@@ -2368,7 +2370,7 @@ static void store_ret_cache(struct em *e, int h, uint64_t ret, int base) {
 // jetsam blocks instead of comparing the cache's generation with the
 // address space's, which took three dependent loads.
 static void emit_block_cache_lookup(struct em *e, unsigned *miss1, unsigned *miss2, unsigned *miss3) {
-#if !ISH_MAC_OPT
+#if !ISH_OPT
     // stale cache? tlb->block_cache_gen != mmu->asbestos->invalidate_gen
     int mmu_off = (int) offsetof(struct tlb, mmu) - (int) offsetof(struct tlb, entries);
     put(e, 0xF8400000u | ((uint32_t) (mmu_off & 0x1ff) << 12) | (2u << 5) | 12);  // ldur x12, [x2, #mmu]
@@ -2388,7 +2390,7 @@ static void emit_block_cache_lookup(struct em *e, unsigned *miss1, unsigned *mis
     put(e, 0xF9400000u | ((FIBER_BLOCK_addr / 8) << 10) | (9u << 5) | 12);       // ldr x12, [x9, #addr]
     put(e, 0xEB0A019Fu);                                                         // cmp x12, x10
     *miss3 = e->n; put(e, 0x54000001u);                                  // b.ne miss
-#if ISH_MAC_OPT
+#if ISH_OPT
     put(e, 0x39400000u | ((uint32_t) offsetof(struct fiber_block, is_jetsam) << 10) | (9u << 5) | 12);  // ldrb w12, [x9, #is_jetsam]
     *miss1 = e->n; put(e, 0x3500000Cu);                                  // cbnz w12, miss
 #endif
@@ -2421,7 +2423,7 @@ static void emit_indirect(struct em *e, struct fiber_block *b, const struct jit_
         put(e, 0x91000000u | (LOCAL_ret_cache << 10) | (1u << 5) | 12);          // add x12, x1, #ret_cache
         store_ret_cache(e, h30, ret, 12);
     }
-#if !ISH_MAC_OPT
+#if !ISH_OPT
     put(e, 0xF9000000u | ((CPU_pc / 8) << 10) | (1u << 5) | 10);                 // str x10, [x1, #pc]
 #endif
     unsigned miss1, miss2, miss3;
@@ -2461,7 +2463,7 @@ static void emit_indirect(struct em *e, struct fiber_block *b, const struct jit_
     patch_here(e, miss1); patch_here(e, miss2); patch_here(e, miss3);
     patch_here(e, miss4);
     if (miss5 != miss4) patch_here(e, miss5);
-#if ISH_MAC_OPT
+#if ISH_OPT
     // pc only for the run loop: a successor entered natively needs none
     // (direct links store none either; every exit to the gadgets does)
     put(e, 0xF9000000u | ((CPU_pc / 8) << 10) | (1u << 5) | 10);                 // str x10, [x1, #pc]
@@ -2579,7 +2581,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     e->n = 0;
     e->nfix = 0;
     e->nrel = 0;
-#if ISH_MAC_OPT
+#if ISH_OPT
     e->noop = 0;
 #endif
     e->link_at[0] = e->link_at[1] = -1;
@@ -2612,7 +2614,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     while (ui < U->n) {
         const struct jit_unit *u = &U->u[ui];
         if (u->last) {
-#if ISH_MAC_OPT
+#if ISH_OPT
             unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, noop0 = e->noop;
 #else
             unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
@@ -2631,7 +2633,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
                 ended = true;
             } else {
                 e->link_at[0] = e->link_at[1] = -1;   // only the block end sets them
-#if ISH_MAC_OPT
+#if ISH_OPT
                 e->noop = noop0;
 #endif
                 e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
@@ -2644,7 +2646,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         if (!u->follow && (u->n == 0 || u->start == u->end))
             break;
         // snapshot for rollback
-#if ISH_MAC_OPT
+#if ISH_OPT
         unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, noop0 = e->noop;
 #else
         unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
@@ -2666,7 +2668,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
                 atomic_fetch_add_explicit(&st_unsupported_insns, 1, memory_order_relaxed);
         }
         if (!ok) {
-#if ISH_MAC_OPT
+#if ISH_OPT
             e->noop = noop0;
 #endif
             e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
@@ -2771,7 +2773,7 @@ static void jit_native(struct fiber_block *b, const struct jit_units *U, struct 
             e->last_rec = NULL;
             uint8_t *code = e->fail ? NULL : finish_native(e, b, orig_first, U->u[first].start);
             if (code) {
-#if ISH_MAC_OPT
+#if ISH_OPT
                 jit_segment_installed(b, U, first, ui, code, e->n, e->role);
 #else
                 jit_segment_installed(b, U, first, ui, code, e->n);
@@ -3010,7 +3012,7 @@ static uint64_t *mod_blocks, *mod_hits, *mod_moved;   // per module: blocks tran
                                                      // of which from an image of another version
 static unsigned mod_next_cap;
 
-#if ISH_MAC_OPT
+#if ISH_OPT
 // Every block is gone (asbestos.c, no thread in guest code): forget every
 // translation and start the region over.
 void jit_region_reset(void) {
@@ -3069,7 +3071,7 @@ void ish_aot_register(const struct aot_module *m) {
 
 // Bump whenever the code emitted for some guest instruction, stub or exit
 // changes: images made before would still pass every other check.
-#if ISH_MAC_OPT
+#if ISH_OPT
 #define JIT_CODE_VERSION 14
 #else
 #define JIT_CODE_VERSION 10
@@ -3083,7 +3085,7 @@ void ish_aot_register(const struct aot_module *m) {
 static uint32_t jit_abi(void) {
     const uint64_t v[] = {
         JIT_CODE_VERSION, (uint64_t) prologue_words, entry_off(), (uint64_t) n_pinned, CTX_BLK, CTX_SLOT, CTX_FAR,
-#if ISH_MAC_OPT
+#if ISH_OPT
         (uint64_t) sba_jit, offsetof(struct tlb, sba_base), (uint64_t) fastmem, offsetof(struct tlb, sba_xbase),
 #endif
         FIBER_BLOCK_code, FIBER_BLOCK_addr, offsetof(struct fiber_block, native_entry),
@@ -3815,7 +3817,7 @@ struct cm_module {
     uint8_t id[20], id_len;      // NT_GNU_BUILD_ID, id_len 0 if none
     uint64_t blocks, units, segments, bytes;
 };
-#if ISH_MAC_OPT
+#if ISH_OPT
 struct cm_segment { uint64_t code, off, pc; uint32_t words, units, insn; int mod; char *roles; };
 #else
 struct cm_segment { uint64_t code, off, pc; uint32_t words, units, insn; int mod; };
@@ -4173,7 +4175,7 @@ static void cm_block(struct fiber_block *b) {
     pthread_mutex_unlock(&cm_lock);
 }
 
-#if ISH_MAC_OPT
+#if ISH_OPT
 static void cm_segment(const struct jit_units *U, unsigned first, unsigned end,
                        const uint8_t *code, unsigned words, const uint8_t *roles) {
     char *r = malloc(words + 1);
@@ -4204,7 +4206,7 @@ static void cm_segment(const struct jit_units *U, unsigned first, unsigned end,
         cm_capsegs = cap;
     }
     cm_segs[cm_nsegs++] = (struct cm_segment) {
-#if ISH_MAC_OPT
+#if ISH_OPT
         (uint64_t) (uintptr_t) code, off, U->u[first].pc, words, end - first, U->u[first].w[0], mod, r};
 #else
         (uint64_t) (uintptr_t) code, off, U->u[first].pc, words, end - first, U->u[first].w[0], mod};
@@ -4225,7 +4227,7 @@ static void cm_write(const char *path) {
         fprintf(f, "S %llx %u %d %llx %llx %u %08x\n", (unsigned long long) cm_segs[i].code, cm_segs[i].words,
                 cm_segs[i].mod, (unsigned long long) cm_segs[i].off, (unsigned long long) cm_segs[i].pc,
                 cm_segs[i].units, cm_segs[i].insn);
-#if ISH_MAC_OPT
+#if ISH_OPT
     for (size_t i = 0; i < cm_nsegs; i++)
         if (cm_segs[i].roles)
             fprintf(f, "R %llx %s\n", (unsigned long long) cm_segs[i].code, cm_segs[i].roles);
@@ -4262,7 +4264,7 @@ size_t jit_describe(char *buf, size_t size) {
     OUT("executable memory: %s\n", emit_note);
 #endif
     if (jit_on && !aot_only)
-#if ISH_MAC_OPT
+#if ISH_OPT
         OUT("code region: %.1f of %u MB used%s, started over %u times\n",
             (region_full ? REGION_SIZE : (size_t) region_used) / 1048576.0, REGION_SIZE >> 20,
             region_full ? " (full: blocks compiled since run as gadgets)" : "", region_flushes);
@@ -4338,7 +4340,7 @@ void jit_report(void) {
             fprintf(stderr, "❌ JIT: the %u MB code region filled up: %s misses what ran after that\n",
                     REGION_SIZE >> 20, rec_file);
     }
-#if ISH_MAC_OPT
+#if ISH_SBA
     if (sba_jit && getenv("ISH_SBA_STATS"))
         sba_stats();
 #endif
@@ -4391,9 +4393,13 @@ static void jit_init(void) {
         hot_after = atoi(hot) < 65535 ? (unsigned) atoi(hot) : 65535;   // jit_heat is 16 bits
     simd_on = !env_off("ISH_JIT_SIMD");
     pin_on = !env_off("ISH_JIT_PIN");
-#if ISH_MAC_OPT
+#if ISH_OPT
+#if ISH_SBA
     sba_jit = sba_on() && pin_on;   // the window base lives in x30, loaded with the pinned registers
     fastmem = sba_jit && have_region && !env_off("ISH_FASTMEM") && sba_fastmem();
+#else
+    sba_jit = fastmem = false;   // no shadow window on this host (yet)
+#endif
     if (fastmem) {
         void *sh = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
         if (sh == MAP_FAILED)
@@ -4432,7 +4438,7 @@ static void jit_init(void) {
         if (pic_on && n_pinned && !env_off("ISH_JIT_STUBS"))
             make_stubs();
         jit_exec_ready();
-#if ISH_MAC_OPT
+#if ISH_OPT
         region_start = region_used;
         const char *mb = getenv("ISH_JIT_REGION_MB");
         if (mb && atoi(mb) > 0 && ((size_t) atoi(mb) << 20) < REGION_SIZE)
@@ -4574,7 +4580,7 @@ static void jit_block_now(struct fiber_block *b, struct jit_units *U) {
 // A native segment covering units [first, end) of block b is installed at
 // code (words instructions, stubs included). This is where a recording mode
 // hooks in to capture translations.
-#if ISH_MAC_OPT
+#if ISH_OPT
 static void jit_segment_installed(struct fiber_block *b, const struct jit_units *U, unsigned first,
                                   unsigned end, const uint8_t *code, unsigned words, const uint8_t *roles) {
 #else
@@ -4585,7 +4591,7 @@ static void jit_segment_installed(struct fiber_block *b, const struct jit_units 
     atomic_fetch_add_explicit(&st_segments, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&st_units, end - first, memory_order_relaxed);
     if (cm_on)
-#if ISH_MAC_OPT
+#if ISH_OPT
         cm_segment(U, first, end, code, words, roles);
 #else
         cm_segment(U, first, end, code, words);

@@ -168,7 +168,7 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
         generic_mknodat(AT_PWD, "/dev/console", S_IFCHR|0666, dev_make(TTY_ALTERNATE_MAJOR, DEV_CONSOLE_MINOR));
         generic_mknodat(AT_PWD, "/dev/ptmx", S_IFCHR|0666, dev_make(TTY_ALTERNATE_MAJOR, DEV_PTMX_MINOR));
     }
-#if ISH_MAC_OPT
+#if ISH_OPT
     // POSIX shared memory (shm_open, sem_open) lives in /dev/shm: without it
     // Python's multiprocessing has no locks, so no process pools (black runs
     // its files one process at a time: 32 s instead of 10). A plain directory

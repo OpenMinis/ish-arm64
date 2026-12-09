@@ -57,7 +57,7 @@ struct mmu {
     // (tlb_attach()); a change to the mappings marks them stale.
     lock_t tlbs_lock;
     struct list tlbs;
-#if ISH_MAC_OPT
+#if ISH_OPT
     // Shadow-backed address space (kernel/sba.h), NULL when off: guest
     // address A at sba_base + A where sba_map[A >> 12] allows it.
     char *sba_base;
@@ -74,7 +74,7 @@ struct mmu {
 #endif
 #endif
 };
-#if defined(GUEST_ARM64) && ISH_MAC_OPT
+#if defined(GUEST_ARM64) && ISH_OPT
 void sba_populate(struct mmu *mmu, addr_t addr);
 #endif
 
