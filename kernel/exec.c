@@ -169,6 +169,11 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     exec_elf_header header;
     if ((err = read_header(fd, &header)) < 0)
         return err;
+    // [FEAT-261209-22] A file that cannot be mapped (a network disk) cannot
+    // be loaded. Say so here, before the old program is torn down - found
+    // later, the caller was left with no memory and died of SIGSEGV.
+    if (fd->ops->mmap == NULL)
+        return _EACCES;
     exec_prg_header *ph;
     if ((err = read_prg_headers(fd, header, &ph)) < 0)
         return err;

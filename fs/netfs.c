@@ -435,11 +435,23 @@ static void fill_stat(struct mount *mount, const char *path, const struct netfs_
     memset(stat, 0, sizeof(*stat));
     stat->dev = mount_data(mount)->dev;
     stat->inode = path_ino(path);
-    // Forced, whatever the server says: nothing here is ever executable.
+    // Forced, whatever the server says: nothing here is executable unless
+    // the host keeps a mode for the file (FEAT-261209-22, chmod).
     if (writable)
         stat->mode = attr->is_dir ? (S_IFDIR | 0755) : (S_IFREG | 0644);
     else
         stat->mode = attr->is_dir ? (S_IFDIR | 0555) : (S_IFREG | 0444);
+    if (!attr->is_dir && path[0] != '\0') {
+        struct netfs_host_ops ops;
+        if (host_get(&ops) && ops.get_mode != NULL) {
+            int kept = ops.get_mode(mount_data(mount)->handle, path, budget_key());
+            if (kept >= 0) {
+                stat->mode = S_IFREG | ((mode_t_) kept & 07777);
+                if (!writable)
+                    stat->mode &= ~0222;
+            }
+        }
+    }
     stat->nlink = attr->is_dir ? 2 : 1;
     stat->size = attr->is_dir ? 0 : attr->size;
     stat->blksize = 4096;
@@ -962,19 +974,39 @@ out:
     return err;
 }
 
+// [FEAT-261209-22] chmod: kept by the host when it can (a regular file
+// only); otherwise accepted and ignored as before.
+static int netfs_set_mode(struct mount *mount, const char *path, mode_t_ mode) {
+    struct netfs_host_ops ops;
+    if (!host_get(&ops) || ops.set_mode == NULL || path[0] == '\0')
+        return 0;
+    struct netfs_host_attr attr;
+    int err = host_stat(mount, path, &attr);
+    if (err < 0)
+        return err;
+    if (attr.is_dir)
+        return 0;
+    return from_host(ops.set_mode(mount_data(mount)->handle, path, budget_key(), (uint32_t) (mode & 07777)));
+}
+
 static int netfs_fs_setattr(struct mount *mount, const char *path, struct attr attr) {
     if (!mount_writable(mount))
         return _EROFS;
     settle_path(mount, path);
     if (attr.type == attr_size)
         return netfs_truncate_path(mount, path, attr.size);
-    // Owner and mode are not the server's to keep: accepted and ignored, so
-    // cp -p and tar do not fail.
+    if (attr.type == attr_mode)
+        return netfs_set_mode(mount, path, attr.mode);
+    // Owners are not the server's to keep: accepted and ignored, so cp -p
+    // and tar do not fail.
     return 0;
 }
 
 static int netfs_fs_fsetattr(struct fd *fd, struct attr attr) {
     struct netfs_file *file = fd->fs_data;
+    // fchmod needs no write access to the file, only a writable mount.
+    if (attr.type == attr_mode)
+        return mount_writable(fd->mount) ? netfs_set_mode(fd->mount, file->path, attr.mode) : _EROFS;
     if (!file->writable || !mount_writable(fd->mount))
         return _EROFS;
     if (attr.type != attr_size)
@@ -1103,6 +1135,16 @@ static int netfs_fsync(struct fd *fd) {
     return stage_flush(fd->mount, file);
 }
 
+// [FEAT-261209-22] read(2) at the descriptor's offset. execve reads the #!
+// line and the ELF header through fd->ops->read; with no read op a file that
+// chmod made executable took the kernel down (NULL call in format_exec).
+static ssize_t netfs_read(struct fd *fd, void *buf, size_t size) {
+    ssize_t n = netfs_pread(fd, buf, size, (off_t) fd->offset);
+    if (n > 0)
+        fd->offset += n;
+    return n;
+}
+
 static off_t_ netfs_lseek(struct fd *fd, off_t_ off, int whence) {
     struct netfs_file *file = fd->fs_data;
     if (file->attr.is_dir) {
@@ -1224,6 +1266,7 @@ static int netfs_close(struct fd *fd) {
 }
 
 const struct fd_ops netfs_fdops = {
+    .read = netfs_read,
     .pread = netfs_pread,
     .write = netfs_write,
     .pwrite = netfs_pwrite,
@@ -1234,7 +1277,8 @@ const struct fd_ops netfs_fdops = {
     .telldir = netfs_telldir,
     .seekdir = netfs_seekdir,
     .close = netfs_close,
-    // No mmap: the kernel answers ENODEV, and exec refuses (no x bit).
+    // No mmap: the kernel answers ENODEV, and exec of an ELF file here fails
+    // with an error (a script runs: its interpreter reads it).
 };
 
 // MARK: - Mounting from the host
