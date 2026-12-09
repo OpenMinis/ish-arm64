@@ -583,7 +583,7 @@ static void halt_system(int status) {
     extern void xjit_dump_stats(void);
     xjit_dump_stats();
 #endif
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
     extern void vm_dump_stats(void);
     vm_dump_stats();
 #endif

@@ -67,7 +67,7 @@ static int fm_mode(void) {
     if (mode < 0) {
         const char *e = getenv("ISH_FASTMEM");
         mode = e != NULL && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : 0;
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
         // the hypervisor VMs run address spaces that have a window from the
         // start
         extern bool vm_wanted(void);   // asbestos/guest-x86_64/vm.c
@@ -154,12 +154,12 @@ static void fm_fill_run(struct mem *mem, page_t page, pages_t most) {
     }
     char *host = (char *) data->data + first->offset;
     size_t len = (size_t) n << PAGE_BITS;
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
     extern void vm_hold(struct mmu *mmu, bool hold);   // asbestos/guest-x86_64/vm.c
     vm_hold(&mem->mmu, true);
 #endif
     if (px_fm_commit(host, len, PROT_READ | PROT_WRITE) < 0) {
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
         vm_hold(&mem->mmu, false);
 #endif
         return;
@@ -176,7 +176,7 @@ static void fm_fill_run(struct mem *mem, page_t page, pages_t most) {
     for (pages_t i = 0; i < n; i++)
         mem_pt(mem, page + i)->flags &= ~P_LAZY;
     fm_protect_pages(mem, host, page, n);
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
     vm_hold(&mem->mmu, false);
 #endif
     FS_END(FS_FILL);
@@ -257,7 +257,7 @@ static bool fm_kept(page_t page) {
 // VM exit: files mapped are read in at once, up to FM_EAGER
 #define FM_EAGER 512
 static bool fm_eager(void) {
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
     extern bool vm_wanted(void);   // asbestos/guest-x86_64/vm.c
     return vm_wanted();
 #else
@@ -942,7 +942,7 @@ int pt_unmap(struct mem *mem, page_t start, pages_t pages) {
 }
 
 int pt_unmap_always(struct mem *mem, page_t start, pages_t pages) {
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
     // a hypervisor VM's page tables above the window (asbestos/guest-x86_64/vm.c)
     extern void vm_pages_changed(struct mmu *mmu, page_t start, pages_t pages);
     if (mem->mmu.vm != NULL)
@@ -1511,7 +1511,7 @@ _Atomic uint64_t st_wx_clears = 0;
 #define P_META_FLAGS (P_ANONYMOUS | P_GROWSDOWN | P_COW | P_SHARED | P_CODE | P_LAZY)
 
 int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
     // a hypervisor VM's page tables above the window (asbestos/guest-x86_64/vm.c)
     extern void vm_pages_changed(struct mmu *mmu, page_t start, pages_t pages);
     if (mem->mmu.vm != NULL)
@@ -1810,7 +1810,7 @@ static pages_t fm_fork_plain(struct mem *src, struct mem *dst, page_t page) {
 #endif
 
 int pt_copy_on_write(struct mem *src, struct mem *dst, page_t start, page_t pages) {
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
     // the source's pages turn copy on write: its VM's entries for them go
     extern void vm_pages_changed(struct mmu *mmu, page_t start, pages_t pages);
     if (src->mmu.vm != NULL)

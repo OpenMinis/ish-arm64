@@ -1860,6 +1860,11 @@ if get_option('kernel') == 'ish'
 
         'platform/' + host_machine.system() + '.c',
     ]
+    # Linux x86_64 hosts: the guest window and its backend for the x86_64
+    # guest (platform/host.h: ISH_HOST_WINDOW, ISH_HOST_VM)
+    if host_machine.system() == 'linux' and host_machine.cpu_family() == 'x86_64' and guest_arch == 'x86_64'
+        src += ['platform/linux/window.c', 'platform/linux/hostproc.c']
+    endif
 
     libish = library('ish', src,
         include_directories: includes)

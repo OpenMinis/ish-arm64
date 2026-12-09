@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <time.h>
 #include "asbestos/asbestos.h"
+#include "platform/host.h"
 #include "asbestos/gen.h"
 #include "asbestos/frame.h"
 #include "kernel/sctimes.h"
@@ -395,12 +396,12 @@ struct asbestos *asbestos_new(struct mmu *mmu) {
     return asbestos;
 }
 
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
 static void vm_mmu_gone(struct mmu *mmu);   // guest-x86_64/vm.c
 #endif
 
 void asbestos_free(struct asbestos *asbestos) {
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
     vm_mmu_gone(asbestos->mmu);
 #endif
     for (size_t i = 0; i < asbestos->hash_size; i++) {
@@ -1540,7 +1541,7 @@ static int x64_trace_steps(struct cpu_state *cpu, struct tlb *tlb, FILE *f) {
 }
 #endif
 
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
 #include "asbestos/guest-x86_64/vm.c"
 #define VM_BACKEND 1
 #endif

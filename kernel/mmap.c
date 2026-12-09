@@ -277,14 +277,14 @@ struct mm *mm_copy(struct mm *mm) {
     mem_init(&new_mm->mem);
     fd_retain(new_mm->exefile);
     write_wrlock(&mm->mem.lock);
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
     // the parent's threads in a hypervisor VM don't hold the lock: they stop
     // too, for the child to get the memory of one moment
     extern void vm_hold(struct mmu *mmu, bool hold);   // asbestos/guest-x86_64/vm.c
     vm_hold(&mm->mem.mmu, true);
 #endif
     pt_copy_on_write(&mm->mem, &new_mm->mem, 0, MEM_PAGES);
-#if defined(_WIN32) && defined(GUEST_X86_64)
+#if ISH_HOST_VM
     vm_hold(&mm->mem.mmu, false);
 #endif
     write_wrunlock(&mm->mem.lock);
