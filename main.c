@@ -108,6 +108,30 @@ static bool guest_code_fault(struct px_fault *f) {
 }
 #endif
 
+#if defined(__linux__) && defined(__aarch64__) && defined(GUEST_ARM64)
+#include <ucontext.h>
+// The fault's ESR, from the records the kernel puts after the registers
+// (struct _aarch64_ctx: magic, size); -1 if it left none.
+static int64_t linux_fault_esr(ucontext_t *uc) {
+    const uint8_t *p = (const uint8_t *) &uc->uc_mcontext.__reserved;
+    const uint8_t *end = p + sizeof(uc->uc_mcontext.__reserved);
+    while (p + 8 <= end) {
+        uint32_t magic, size;
+        memcpy(&magic, p, 4);
+        memcpy(&size, p + 4, 4);
+        if (magic == 0 || size < 8 || p + size > end)
+            break;
+        if (magic == 0x45535201 && size >= 16) {   // ESR_MAGIC
+            uint64_t esr;
+            memcpy(&esr, p + 8, 8);
+            return (int64_t) esr;
+        }
+        p += size;
+    }
+    return -1;
+}
+#endif
+
 // [ish#42] Seconds the non-JIT crash report may take before the process exits
 // anyway: the report must never be what keeps a crashed process alive.
 #define CRASH_REPORT_TIMEOUT_S 3
@@ -181,6 +205,33 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
         sigprocmask(SIG_UNBLOCK, &unblock, NULL);
 
         // Signal handler returns; execution resumes at jit_crash_trampoline
+        return;
+    }
+#elif defined(__aarch64__) && defined(GUEST_ARM64) && defined(__linux__)
+    // The same recovery from Linux's mcontext: the block runs again from its
+    // start, or the guest gets SIGSEGV.
+    if ((sig == SIGSEGV || sig == SIGBUS) && in_jit) {
+        ucontext_t *uc = (ucontext_t *) ctx;
+#ifdef ISH_JIT
+        jit_crash_sync(uc);
+#endif
+        uint64_t cpu_ptr = uc->uc_mcontext.regs[1];   // _cpu
+        uint64_t x7 = uc->uc_mcontext.regs[7];
+        uint64_t x10 = uc->uc_mcontext.regs[10];
+        jit_last_host_fault = (uint64_t) info->si_addr;
+        jit_last_x7 = x7;
+        jit_last_x10 = x10;
+        jit_crash_count++;
+        int64_t esr = linux_fault_esr(uc);
+        *(addr_t *) (cpu_ptr + CRASH_CPU_segfault_addr) = (x7 - x10) & 0xffffffffffffULL;
+        *(bool *) (cpu_ptr + CRASH_CPU_segfault_was_write) = esr >= 0 && (esr & 0x40) != 0;   // WnR
+        *(uint64_t *) (cpu_ptr + CRASH_CPU_pc) = (uint64_t) jit_saved_pc;
+        uc->uc_mcontext.sp = *(uint64_t *) (cpu_ptr + CRASH_LOCAL_jit_exit_sp);
+        uc->uc_mcontext.pc = (uint64_t) jit_crash_trampoline;
+        sigset_t unblock;
+        sigemptyset(&unblock);
+        sigaddset(&unblock, sig);
+        sigprocmask(SIG_UNBLOCK, &unblock, NULL);
         return;
     }
 #endif

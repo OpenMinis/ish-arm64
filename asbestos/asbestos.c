@@ -1409,7 +1409,7 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 }
             }
         }
-#if ISH_MAC_OPT
+#if ISH_MAC_OPT || (defined(__linux__) && defined(GUEST_ARM64))
         // Leave the loop, and so let go of mem->lock (task_run_current() takes
         // it for reading around this whole loop), while a writer waits for it:
         // mmap, munmap, mprotect, the stack of a new thread. Native code comes

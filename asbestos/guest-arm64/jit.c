@@ -1,7 +1,10 @@
 // Native JIT for the ARM64 guest -- see jit.h. Built only with -Djit=true.
 
-#if !defined(__aarch64__) || !(defined(__APPLE__) || defined(_WIN32))
-#error "the ARM64 JIT needs an arm64 host: Apple (MAP_JIT / dual mapping) or Windows (dual mapping)"
+#if !defined(__aarch64__) || !(defined(__APPLE__) || defined(_WIN32) || defined(__linux__))
+#error "the ARM64 JIT needs an arm64 host: Apple (MAP_JIT / dual mapping), Windows or Linux (dual mapping)"
+#endif
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   // memfd_create, dladdr
 #endif
 
 #ifdef __APPLE__
@@ -12,6 +15,15 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <sys/ucontext.h>
+#elif defined(__linux__)
+// Linux: one memfd mapped twice, like iOS; the cache is cleaned by address.
+#include <dlfcn.h>
+#include <fnmatch.h>
+#include <ucontext.h>
+#define TARGET_OS_OSX 0
+static inline void sys_icache_invalidate(void *p, size_t n) {
+    __builtin___clear_cache((char *) p, (char *) p + n);
+}
 #else
 // Windows: one pagefile section mapped twice (px_jit_map_dual), like iOS.
 #define TARGET_OS_OSX 0
@@ -74,7 +86,9 @@ static bool fastmem;      // ISH_FASTMEM=0 turns off: the window's alias faults 
 // ISH_JIT_HOT=<n>: translate a block when it runs the n-th time (1: at once).
 // Windows waits: start-up code that runs a few times costs more to translate
 // there (code faulted in through two views, a system call per icache flush).
-#ifdef _WIN32
+// Linux too: 300 fork+exec of /bin/true take 357 ms instead of 530, with
+// CoreMark unchanged (15.1k against 15.0k).
+#if defined(_WIN32) || defined(__linux__)
 static unsigned hot_after = 16;
 #else
 static unsigned hot_after = 1;
@@ -139,6 +153,28 @@ static bool map_dual(void) {
     rw_delta = (intptr_t) rw - (intptr_t) rx;
     dual_map = true;
     return true;
+#elif defined(__linux__)
+    // Two shared views of one memfd: written through one, run from the other
+    // (no page is ever writable and executable, which some kernels refuse).
+    int fd = memfd_create("ish-jit", MFD_CLOEXEC);
+    if (fd < 0)
+        return false;
+    if (ftruncate(fd, REGION_SIZE) != 0) {
+        close(fd);
+        return false;
+    }
+    void *rw = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
+    void *rx = rw == MAP_FAILED ? MAP_FAILED : mmap(NULL, REGION_SIZE, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_NORESERVE, fd, 0);
+    close(fd);
+    if (rx == MAP_FAILED) {
+        if (rw != MAP_FAILED)
+            munmap(rw, REGION_SIZE);
+        return false;
+    }
+    region = rx;
+    rw_delta = (intptr_t) rw - (intptr_t) rx;
+    dual_map = true;
+    return true;
 #else
     void *rw = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (rw == MAP_FAILED)
@@ -178,7 +214,7 @@ static bool map_dual(void) {
 // unchanged.
 static const char *emit_note = "not tried";
 
-#if !TARGET_OS_OSX
+#if defined(__APPLE__) && !TARGET_OS_OSX
 int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #define JIT_CS_OPS_STATUS 0
 #define JIT_CS_OPS_ENTITLEMENTS_BLOB 7
@@ -226,6 +262,12 @@ static bool has_true_entitlement(unsigned int op, const char *name) {
 static bool jit_exec_permitted(void) {
 #if TARGET_OS_OSX
     emit_note = "macOS";
+    return true;
+#elif defined(_WIN32)
+    emit_note = "Windows";
+    return true;
+#elif defined(__linux__)
+    emit_note = "Linux";
     return true;
 #else
     const char *go = getenv("ISH_JIT_EMIT");
@@ -3746,6 +3788,14 @@ bool jit_crash_sync(void *ucontext) {
     x[30] = uc->uc_mcontext->__ss.__lr;
     return jit_crash_sync_regs(uc->uc_mcontext->__ss.__pc, x);
 }
+#elif defined(__linux__)
+bool jit_crash_sync(void *ucontext) {
+    ucontext_t *uc = ucontext;
+    uint64_t x[31];
+    for (int i = 0; i < 31; i++)
+        x[i] = uc->uc_mcontext.regs[i];
+    return jit_crash_sync_regs(uc->uc_mcontext.pc, x);
+}
 #endif
 
 
@@ -3951,7 +4001,7 @@ static bool module_path_has(int mod, const char *sub) {
 // {"words", "rel"}), which an image carries copies of.
 
 static void rec_sym(FILE *f, uintptr_t p) {
-#ifndef __APPLE__
+#ifdef _WIN32
     // No dladdr: "=<rva>" for an address in ish.exe, named afterwards from its
     // symbol table (tools/jit_aot on Windows), "?<address>" for anything else.
     extern char __ImageBase;
@@ -4319,9 +4369,13 @@ static void jit_init(void) {
         if (!have_region)
             emit_note = "permitted, but mapping the code region failed";
     }
-    // The app's log wants the answer either way; the Mac CLI's stderr is the
+    // The app's log wants the answer either way; a CLI's stderr is the
     // guest's, so it hears only when the region could not be had.
-    if (!TARGET_OS_OSX || !have_region)
+#if defined(__APPLE__) && !TARGET_OS_OSX
+    if (true)
+#else
+    if (!have_region)
+#endif
         fprintf(stderr, "JIT: executable memory %s (%s)\n", have_region ? "on" : "off", emit_note);
 #endif
     bool have_images = aot_nregistered > 0;

@@ -47,8 +47,8 @@ if ish_xjit
     add_project_arguments('-DISH_XJIT=1', language: 'c')
 endif
 if ish_jit
-    if host_machine.system() not in ['darwin', 'windows'] or host_machine.cpu_family() != 'aarch64'
-        error('-Djit=true needs guest_arch=arm64 on an Apple or Windows arm64 host')
+    if host_machine.system() not in ['darwin', 'windows', 'linux'] or host_machine.cpu_family() != 'aarch64'
+        error('-Djit=true needs guest_arch=arm64 on an Apple, Windows or Linux arm64 host')
     endif
     add_project_arguments('-DISH_JIT=1', language: 'c')
     if not get_option('jit_emit')
