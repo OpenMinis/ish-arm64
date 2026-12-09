@@ -47,7 +47,7 @@
 #undef ISH_INTERNAL
 #endif
 
-// [MinisApp FEAT-261209-25] Linux hosts (ish-cli) register in-process
+// [MinisApp FEAT-261210-01] Linux hosts (ish-cli) register in-process
 // handlers like macOS and Windows; only host-binary offload (posix_spawn,
 // HAS_POSIX_SPAWN) stays macOS / Windows. Android keeps the stubs.
 #if !__APPLE__ && !defined(_WIN32) && (!defined(__linux__) || defined(__ANDROID__))
