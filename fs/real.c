@@ -434,16 +434,12 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
                 file = len;
             uint64_t lo = 0, hi = 0;   // [lo, hi): mapped from the file
             uintptr_t at = (uintptr_t) memory;
-            // (Not where the window is a memfd, kernel/sba.c: a file mapped
-            // there would be the window's own, not the alias's too.)
-            if (((at - (uint64_t) offset) & (real_page_size - 1)) == 0 && sba->fd < 0) {
+            if (((at - (uint64_t) offset) & (real_page_size - 1)) == 0) {
                 lo = ((at + real_page_size - 1) & ~(uintptr_t) (real_page_size - 1)) - at;
                 hi = ((at + file) & ~(uintptr_t) (real_page_size - 1)) - at;
-                if (lo >= hi || mmap(memory + lo, hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
-                                     fd->real_fd, offset + (off_t) lo) == MAP_FAILED)
+                if (lo >= hi || !sba_map_file(mem, memory + lo, hi - lo, fd->real_fd, offset + (off_t) lo,
+                                              (prot & P_WRITE) != 0))
                     lo = hi = 0;
-                else
-                    sba_resync_host(mem, memory + lo, hi - lo);
             }
             for (int part = 0; part < 2; part++) {
                 uint64_t from = part == 0 ? 0 : hi, to = part == 0 ? (lo < hi ? lo : file) : file;

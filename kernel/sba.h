@@ -20,6 +20,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include "emu/mmu.h"
 
 #define SBA_BITS 35          // the window: guest addresses below 32GB
@@ -49,6 +50,12 @@ struct sba_region {
     // Linux: the memfd behind the window and the alias, -1 if none (the
     // window is anonymous memory then, and there is no alias)
     int fd;
+    // Linux, with the memfd: a bit a page for the pages that are a private
+    // mapping of a file in both the window and the alias instead
+    // (sba_map_file()). Never writable, so the two stay the same; whatever
+    // makes them writable or puts other memory there first gives them back
+    // to the memfd.
+    uint64_t *filemap;
     _Atomic int refs;
     // Where the Hypervisor.framework VM sees each 2MB of the window
     // (kernel/hvf.c): its block of guest physical addresses, 0 if none.
@@ -93,6 +100,17 @@ void sba_open(struct mem *mem, page_t start, pages_t pages);
 // fastmem: the host pages of [host, host + len) in the window were replaced
 // (a file mapped there): show the alias the new ones.
 void sba_resync_host(struct mem *mem, void *host, size_t len);
+// [host, host + len) in the window (host pages) becomes a private mapping of
+// real_fd from off, for a private file mapping. False if it can't (the
+// window there is as before) or must not be: on Linux a mapping that is
+// writable (it would no longer be the alias's), so the caller reads the
+// file in instead.
+bool sba_map_file(struct mem *mem, void *host, size_t len, int real_fd, off_t off, bool writable);
+// Linux: the pages of [start, start + pages) that are a file
+// (sba_map_file()) go back to the window's own memory. sba_materialize()
+// keeps what they hold, sba_reset() doesn't. mem write-locked.
+void sba_materialize(struct mem *mem, page_t start, pages_t pages);
+void sba_reset(struct mem *mem, page_t start, pages_t pages);
 // A hole of `pages` in the window above 4GB (BAD_PAGE if none): where large
 // reservations and NORESERVE mappings hinted at far addresses go (V8's heap
 // pages), instead of anywhere in the 48-bit space. mem write-locked.

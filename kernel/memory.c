@@ -1678,6 +1678,7 @@ static void sba_adopt(struct mem *mem, page_t start, pages_t pages) {
         unsigned flags = e->flags;
         page_t run = page;
         while (page < end && (e = mem_pt(mem, page)) != NULL && sba_adoptable(e) && e->flags == flags) {
+            sba_reset(mem, page, 1);   // what was there may still be a file's (Linux)
             memcpy(mem->sba->base + ((uint64_t) page << PAGE_BITS), (char *) e->data->data + e->offset, PAGE_SIZE);
             page++;
         }
@@ -1700,6 +1701,8 @@ static void sba_adopt(struct mem *mem, page_t start, pages_t pages) {
 static int pt_set_flags_(struct mem *mem, page_t start, pages_t pages, int flags);
 int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
     sba_invalidate(mem, start, pages);
+    if (flags & P_WRITE)
+        sba_materialize(mem, start, pages);   // file pages (Linux) must not become writable
     int err = pt_set_flags_(mem, start, pages, flags);
     sba_open(mem, start, pages);
     return err;

@@ -21,6 +21,7 @@
 #include "kernel/mm.h"
 #include "kernel/native_offload.h"
 #include "kernel/hvf.h"
+#include "kernel/sba.h"
 #include "tools/ptraceomatic-config.h"
 
 
@@ -323,6 +324,21 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     if (vdso_page == BAD_PAGE)
         goto beyond_hope;
     vdso_page += 1;
+#if ISH_SBA && defined(__linux__)
+    // Linux: a copy in the shadow window (kernel/sba.h), where fastmem gets
+    // at it -- the dynamic linker reads it all at every start, and each of
+    // those reads faulted to the slow path
+    struct sba_region *vdso_sba = NULL;
+    void *vdso_mem = sba_anon(current->mem, vdso_page, vdso_pages, &vdso_sba);
+    if (vdso_mem != NULL) {
+        memcpy(vdso_mem, vdso_data, sizeof(vdso_data));
+        if ((err = pt_map(current->mem, vdso_page, vdso_pages, vdso_mem, 0, P_READ | P_EXEC)) < 0) {
+            sba_region_put(vdso_sba);
+            goto beyond_hope;
+        }
+        mem_pt(current->mem, vdso_page)->data->sba = vdso_sba;
+    } else
+#endif
     if ((err = pt_map(current->mem, vdso_page, vdso_pages, (void *) vdso_data, 0, P_READ | P_EXEC)) < 0)
         goto beyond_hope;
     mem_pt(current->mem, vdso_page)->data->name = "[vdso]";

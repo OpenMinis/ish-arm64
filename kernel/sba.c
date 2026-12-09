@@ -46,9 +46,16 @@ static void alias_protect(char *p, uint64_t len, bool read, bool write) {
 
 // Fresh zero pages for the window's [a, a + len) (shadow offsets, host page
 // aligned).
+#ifdef __linux__
+static bool filemap_any(struct sba_region *r, uint64_t a, uint64_t b);
+static void filemap_give_back(struct sba_region *r, uint64_t a, uint64_t b, bool keep);
+#endif
+
 static void base_fresh(struct sba_region *r, uint64_t a, uint64_t len) {
 #ifdef __linux__
     if (r->fd >= 0) {
+        if (filemap_any(r, a, a + len))
+            filemap_give_back(r, a, a + len, false);
         fallocate(r->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t) a, (off_t) len);
         return;
     }
@@ -62,8 +69,10 @@ static _Atomic uint64_t st_calls, st_ok_rw, st_ok_r, st_unmapped, st_foreign, st
 
 void sba_stats(void) {
     fprintf(stderr, "📊 SBA populate: calls %llu, rw %llu, r %llu | unmapped %llu, not shadow %llu, "
-            "unreadable %llu, raced %llu | fastmem opens %llu\n", st_calls, st_ok_rw, st_ok_r, st_unmapped, st_foreign,
-            st_unreadable, st_raced, st_faults);
+            "unreadable %llu, raced %llu | fastmem opens %llu\n", (unsigned long long) st_calls,
+            (unsigned long long) st_ok_rw, (unsigned long long) st_ok_r, (unsigned long long) st_unmapped,
+            (unsigned long long) st_foreign, (unsigned long long) st_unreadable, (unsigned long long) st_raced,
+            (unsigned long long) st_faults);
 }
 
 // On by default; ISH_SBA=0 turns it off.
@@ -131,6 +140,131 @@ void sba_resync_host(struct mem *mem, void *host, size_t len) {
     resync(mem->sba, a, a + len);
 }
 
+#ifdef __linux__
+// The file pages (sba.h: filemap): shadow offsets [a, b), host pages.
+static bool filemap_bit(struct sba_region *r, uint64_t a) {
+    uint64_t i = a >> PAGE_BITS;
+    return (r->filemap[i / 64] >> (i % 64)) & 1;
+}
+static void filemap_set(struct sba_region *r, uint64_t a, uint64_t b, bool on) {
+    for (uint64_t i = a >> PAGE_BITS; i < b >> PAGE_BITS; i++) {
+        if (on)
+            r->filemap[i / 64] |= 1ull << (i % 64);
+        else if (r->filemap[i / 64])
+            r->filemap[i / 64] &= ~(1ull << (i % 64));
+    }
+}
+static bool filemap_any(struct sba_region *r, uint64_t a, uint64_t b) {
+    if (r->filemap == NULL)
+        return false;
+    for (uint64_t i = a >> PAGE_BITS; i < b >> PAGE_BITS;) {
+        if (i % 64 == 0 && i + 64 <= b >> PAGE_BITS) {
+            if (r->filemap[i / 64])
+                return true;
+            i += 64;
+            continue;
+        }
+        if ((r->filemap[i / 64] >> (i % 64)) & 1)
+            return true;
+        i++;
+    }
+    return false;
+}
+
+// The memfd again at shadow offsets [a, a + len), in the window and
+// (closed) in the alias.
+static bool memfd_back(struct sba_region *r, uint64_t a, uint64_t len) {
+    return mmap(r->base + a, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED | MAP_NORESERVE, r->fd,
+                (off_t) a) != MAP_FAILED &&
+           mmap(r->alias + a, len, PROT_NONE, MAP_SHARED | MAP_FIXED | MAP_NORESERVE, r->fd, (off_t) a) != MAP_FAILED;
+}
+
+// The file pages of [a, b) go back to the memfd, with what they hold (keep)
+// or not.
+static void filemap_give_back(struct sba_region *r, uint64_t a, uint64_t b, bool keep) {
+    uint64_t p = a;
+    while (p < b) {
+        if (!filemap_bit(r, p)) {
+            p += PAGE_SIZE;
+            continue;
+        }
+        uint64_t run = p;
+        while (p < b && filemap_bit(r, p))
+            p += PAGE_SIZE;
+        size_t len = p - run;
+        void *save = keep ? malloc(len) : NULL;
+        if (save)
+            memcpy(save, r->base + run, len);
+        if (!memfd_back(r, run, len))
+            abort();   // the window would be neither
+        if (save) {
+            memcpy(r->base + run, save, len);
+            free(save);
+        } else {
+            fallocate(r->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t) run, (off_t) len);
+        }
+        filemap_set(r, run, p, false);
+    }
+}
+#endif
+
+static bool page_range(struct mem *mem, page_t start, pages_t pages, uint64_t *a, uint64_t *b) {
+    if (mem->sba == NULL)
+        return false;
+    *a = (uint64_t) start << PAGE_BITS;
+    *b = ((uint64_t) start + pages) << PAGE_BITS;
+    if (*a >= SBA_SPAN)
+        return false;
+    if (*b > SBA_SPAN || *b < *a)
+        *b = SBA_SPAN;
+    return true;
+}
+
+void sba_materialize(struct mem *mem, page_t start, pages_t pages) {
+#ifdef __linux__
+    uint64_t a, b;
+    if (page_range(mem, start, pages, &a, &b) && filemap_any(mem->sba, a, b))
+        filemap_give_back(mem->sba, a, b, true);
+#else
+    (void) mem; (void) start; (void) pages;
+#endif
+}
+
+void sba_reset(struct mem *mem, page_t start, pages_t pages) {
+#ifdef __linux__
+    uint64_t a, b;
+    if (page_range(mem, start, pages, &a, &b) && filemap_any(mem->sba, a, b))
+        filemap_give_back(mem->sba, a, b, false);
+#else
+    (void) mem; (void) start; (void) pages;
+#endif
+}
+
+bool sba_map_file(struct mem *mem, void *host, size_t len, int real_fd, off_t off, bool writable) {
+    struct sba_region *r = mem->sba;
+    uint64_t a = (uint64_t) ((char *) host - r->base);
+#ifdef __linux__
+    if (r->fd >= 0) {
+        if (writable || r->filemap == NULL)
+            return false;
+        if (mmap(host, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, real_fd, off) == MAP_FAILED)
+            return false;
+        if (mmap(r->alias + a, len, PROT_NONE, MAP_PRIVATE | MAP_FIXED, real_fd, off) == MAP_FAILED) {
+            if (!memfd_back(r, a, len))
+                abort();
+            return false;
+        }
+        filemap_set(r, a, a + len, true);
+        return true;
+    }
+#endif
+    (void) writable;
+    if (mmap(host, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, real_fd, off) == MAP_FAILED)
+        return false;
+    resync(r, a, a + len);
+    return true;
+}
+
 // fastmem without an alias (no window, or the remap failed): one that only
 // faults, so native code takes the TLB path for everything.
 static char *dead_alias(void) {
@@ -190,6 +324,7 @@ void sba_init(struct mem *mem) {
     r->refs = 1;
     r->hvf_blk = NULL;
     r->fd = -1;
+    r->filemap = NULL;
 #ifdef __linux__
     // fastmem: the window and the alias, both the memfd
     if (fd >= 0) {
@@ -199,6 +334,9 @@ void sba_init(struct mem *mem) {
                 mmap(a, SBA_SPAN + SBA_CHUNK, PROT_NONE, MAP_SHARED | MAP_FIXED | MAP_NORESERVE, fd, 0) != MAP_FAILED) {
             r->alias = a;
             r->fd = fd;
+            void *bits = mmap(NULL, SBA_SPAN >> (PAGE_BITS + 3), PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+            r->filemap = bits == MAP_FAILED ? NULL : bits;
         } else {
             // the window anonymous again, no alias
             mmap(r->base, SBA_SPAN + SBA_CHUNK, PROT_READ | PROT_WRITE,
@@ -233,6 +371,8 @@ static void region_free(struct sba_region *r) {
 #ifdef __linux__
     if (r->fd >= 0)
         close(r->fd);
+    if (r->filemap)
+        munmap(r->filemap, SBA_SPAN >> (PAGE_BITS + 3));
 #endif
     free(r);
 }
@@ -378,6 +518,13 @@ struct sba_fork {
     struct data **from, **to;
     // chunk runs to copy, merged as pages arrive in order
     uint64_t run_lo, run_hi;
+#ifdef __linux__
+    // a run of the parent's file pages (filemap), mapped from the file again
+    // in the child: [file_lo, file_hi) from file_off of file_fd
+    uint64_t file_lo, file_hi;
+    off_t file_off;
+    int file_fd;
+#endif
 };
 
 struct sba_fork *sba_fork_begin(struct mem *src, struct mem *dst) {
@@ -421,6 +568,17 @@ static void fork_copy(struct sba_fork *f) {
     resync(f->dst->sba, f->run_lo, f->run_hi);
     f->run_lo = f->run_hi = 0;
 }
+
+#ifdef __linux__
+static void fork_file(struct sba_fork *f) {
+    if (f->file_lo >= f->file_hi)
+        return;
+    struct sba_region *d = f->dst->sba;
+    if (!sba_map_file(f->dst, d->base + f->file_lo, f->file_hi - f->file_lo, f->file_fd, f->file_off, false))
+        memcpy(d->base + f->file_lo, f->src->sba->base + f->file_lo, f->file_hi - f->file_lo);
+    f->file_lo = f->file_hi = 0;
+}
+#endif
 
 static bool fork_grow(struct sba_fork *f) {
     unsigned cap = f->cap * 2;
@@ -475,6 +633,24 @@ struct data *sba_fork_page(struct sba_fork *f, struct data *sd, page_t page) {
     }
     // the page's host page, merged with the run before it
     uint64_t lo = ((uint64_t) page << PAGE_BITS) & ~(SBA_CHUNK - 1), hi = lo + SBA_CHUNK;
+#ifdef __linux__
+    // A file page: the child maps the file there too (it holds what the
+    // file does, never having been writable).
+    if (f->src->sba->filemap && f->dst->sba->filemap && sd->fd != NULL && filemap_bit(f->src->sba, lo)) {
+        off_t off = (off_t) sd->file_offset + (off_t) ((f->src->sba->base + lo) - (char *) sd->data);
+        if (f->file_lo < f->file_hi && f->file_hi == lo && f->file_fd == sd->fd->real_fd &&
+                f->file_off + (off_t) (lo - f->file_lo) == off) {
+            f->file_hi = hi;
+        } else {
+            fork_file(f);
+            f->file_lo = lo;
+            f->file_hi = hi;
+            f->file_fd = sd->fd->real_fd;
+            f->file_off = off;
+        }
+        return dd;
+    }
+#endif
     if (lo <= f->run_hi && hi >= f->run_lo && f->run_lo < f->run_hi) {
         if (hi > f->run_hi)
             f->run_hi = hi;
@@ -490,6 +666,9 @@ void sba_fork_finish(struct sba_fork *f) {
     if (f == NULL)
         return;
     fork_copy(f);
+#ifdef __linux__
+    fork_file(f);
+#endif
     free(f->from);
     free(f->to);
     free(f);
