@@ -33,6 +33,7 @@ struct window {
     size_t len, guard;
     int fd;              // the memfd behind it
     uint64_t *committed; // a bit a page
+    void *ctl;           // what a helper process shares besides (hostproc.c), or NULL
 };
 #define WINDOWS_MAX 256
 static struct window *windows[WINDOWS_MAX];
@@ -83,8 +84,14 @@ void *px_fm_reserve(size_t len, size_t guard) {
         return NULL;
     w->committed = calloc(len / PG / 64 + 1, 8);
     w->fd = memfd("ish-window");
-    if (w->committed == NULL || w->fd < 0 || ftruncate(w->fd, (off_t) len) < 0)
+    // (after the window in the file: what hostproc.c shares with its helper)
+    if (w->committed == NULL || w->fd < 0 || ftruncate(w->fd, (off_t) (len + PX_HP_CTL_SIZE)) < 0)
         goto fail;
+    if (px_vm_supported()) {
+        w->ctl = mmap(NULL, PX_HP_CTL_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, w->fd, (off_t) len);
+        if (w->ctl == MAP_FAILED)
+            w->ctl = NULL;
+    }
     char *all = mmap(NULL, len + 2 * guard, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (all == MAP_FAILED)
         goto fail;
@@ -109,6 +116,8 @@ void *px_fm_reserve(size_t len, size_t guard) {
     }
     return w->base;
 fail:
+    if (w->ctl != NULL)
+        munmap(w->ctl, PX_HP_CTL_SIZE);
     if (w->fd >= 0)
         close(w->fd);
     free(w->committed);
@@ -130,10 +139,19 @@ void px_fm_release(void *base, size_t len, size_t guard) {
     if (w == NULL)
         return;
     px_vm_forget(base);
+    if (w->ctl != NULL)
+        munmap(w->ctl, PX_HP_CTL_SIZE);
     munmap((char *) base - guard, len + 2 * guard);
     close(w->fd);
     free(w->committed);
     free(w);
+}
+
+// the protection of pages changed: a helper process running the address
+// space maps them the same (hostproc.c)
+static void helper_sees(struct window *w, void *addr, size_t len, int prot) {
+    if (w->ctl != NULL)
+        px_hp_changed(w->ctl, (size_t) ((char *) addr - w->base) / PG, len / PG, prot);
 }
 
 // zeros: the file's pages there go
@@ -152,6 +170,7 @@ int px_fm_commit_unfilled(void *addr, size_t len, int prot) {
     if (mprotect(addr, len, prot) < 0)
         return -1;
     bits_set(w->committed, (size_t) ((char *) addr - w->base) / PG, len / PG, prot != 0);
+    helper_sees(w, addr, len, prot);
     return 0;
 }
 
@@ -170,6 +189,7 @@ void px_fm_decommit(void *addr, size_t len) {
     punch(w, addr, len);
     mprotect(addr, len, PROT_NONE);
     bits_set(w->committed, (size_t) ((char *) addr - w->base) / PG, len / PG, false);
+    helper_sees(w, addr, len, PROT_NONE);
 }
 
 // Committed pages get prot; pages not committed are committed (they are
@@ -178,6 +198,8 @@ int px_fm_protect(void *addr, size_t len, int prot) {
     if (mprotect(addr, len, prot) < 0)
         return -1;
     struct window *w = window_of(addr);
+    if (w != NULL)
+        helper_sees(w, addr, len, prot);
     if (w != NULL && prot != 0) {
         bits_set(w->committed, (size_t) ((char *) addr - w->base) / PG, len / PG, true);
         px_vm_populate(addr, len, prot & PROT_WRITE);
@@ -249,6 +271,14 @@ int px_fm_fd(const void *addr, uint64_t *offset) {
         return -1;
     *offset = (uint64_t) ((const char *) addr - w->base);
     return w->fd;
+}
+
+void *px_fm_ctl(const void *base, int *fd) {
+    struct window *w = window_of(base);
+    if (w == NULL || w->ctl == NULL)
+        return NULL;
+    *fd = w->fd;
+    return w->ctl;
 }
 
 // ---- faults in translated code: SIGSEGV / SIGBUS, before whoever had them

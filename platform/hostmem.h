@@ -36,6 +36,13 @@ void px_fm_unwritten(void *addr, size_t len);
 // Linux: the memfd behind the window addr is in, and addr's offset in it;
 // -1 outside a window (platform/linux/window.c, for hostproc.c).
 int px_fm_fd(const void *addr, uint64_t *offset);
+// Linux, hostproc.c: what ish shares with the helper process running a
+// window's address space, PX_HP_CTL_SIZE bytes after the window in its memfd
+// (NULL without ISH_HOSTPROC), and that memfd; px_hp_changed tells it the
+// protection n pages from page of the window have now.
+#define PX_HP_CTL_SIZE 0x150000
+void *px_fm_ctl(const void *base, int *fd);
+void px_hp_changed(void *ctl, size_t page, size_t n, int prot);
 // An access violation at a pc for which fn returns nonzero resumes there; fn
 // gets the faulting code's r11 too.
 void px_fault_redirect(uintptr_t (*fn)(uintptr_t pc, uintptr_t r11));
