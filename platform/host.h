@@ -16,10 +16,28 @@
 #define ISH_HOST_WINDOW 0
 #endif
 
+// The window is a file (Linux' memfd): a file's pages go in it with
+// px_fm_fill, without a page fault for each as a read into its memory takes.
+#if ISH_HOST_WINDOW && defined(__linux__)
+#define ISH_HOST_WINDOW_FILL 1
+#else
+#define ISH_HOST_WINDOW_FILL 0
+#endif
+
 // Address spaces run as is by a host backend, on the window
 // (asbestos/guest-x86_64/vm.c): Windows Hypervisor Platform (whp.c); Linux,
 // a host process per address space whose system calls come back to ish
 // (platform/linux/hostproc.c). Needs the window.
 #define ISH_HOST_VM ISH_HOST_WINDOW
+
+// A page such a backend misses costs so much (a VM exit) that kernel/memory.c
+// reads mapped files in ahead and keeps unmapped pages to use again. Not
+// where a miss is a signal in a helper process: reading in what is never
+// used costs more there.
+#if ISH_HOST_VM && defined(_WIN32)
+#define ISH_HOST_VM_EAGER 1
+#else
+#define ISH_HOST_VM_EAGER 0
+#endif
 
 #endif

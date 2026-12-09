@@ -64,6 +64,9 @@ struct sigaction_ {
 #define SI_TIMER_ -2
 #define SI_TKILL_ -6
 #define SI_KERNEL_ 128
+// SIGFPE's codes
+#define FPE_INTDIV_ 1
+#define FPE_FLTINV_ 7
 // si_code values for SIGCHLD (see waitid(2))
 #define CLD_EXITED_ 1
 #define CLD_KILLED_ 2
