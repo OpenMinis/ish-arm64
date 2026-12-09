@@ -1428,9 +1428,13 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         // tick. (Not for gadgets: their chained exits come back that way every
         // 1024 blocks, and a tick there costs ~12% of an import httpx.) The
         // count moves on either way, so the next pass does not tick again.
+        // Windows only: the Mac line gets threads out of native loops with the
+        // mm-writer check above instead, and the extra ticks cost it ~5% of
+        // CoreMark (every native return at a multiple of 1024 went through
+        // handle_interrupt).
         bool tick_due = false;
         if (interrupt == INT_NONE) {
-#ifdef ISH_JIT
+#if defined(ISH_JIT) && defined(_WIN32)
             static int jit_ticks = -1;
             if (jit_ticks < 0)
                 jit_ticks = jit_enabled();
