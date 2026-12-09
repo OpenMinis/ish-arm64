@@ -36,10 +36,20 @@ void px_fm_unwritten(void *addr, size_t len);
 // Linux: the memfd behind the window addr is in, and addr's offset in it;
 // -1 outside a window (platform/linux/window.c, for hostproc.c).
 int px_fm_fd(const void *addr, uint64_t *offset);
+// ISH_HOST_WINDOW_FILL: the window is a file, and pages go in it as a file's,
+// not through its mapping (no page fault for each, no zeroing first, and
+// whatever the mapping's protection). px_fm_fill: up to len bytes of fd from
+// off become the window's at addr, zeros after the file's end; how many, -1
+// if it can't (nothing changed). px_fm_copy: what from, in a window, has in
+// its pages goes to to (holes stay holes). Both leave the pages committed,
+// with the protection they had: px_fm_protect gives them theirs.
+int64_t px_fm_fill(void *addr, size_t len, int fd, int64_t off);
+int64_t px_fm_copy(void *to, const void *from, size_t len);
 // Linux, hostproc.c: what ish shares with the helper process running a
 // window's address space, PX_HP_CTL_SIZE bytes after the window in its memfd
 // (NULL without ISH_HOSTPROC), and that memfd; px_hp_changed tells it the
-// protection n pages from page of the window have now.
+// protection n pages from page of the window have now (prot < 0: none of
+// its pages has any, the window was emptied).
 #define PX_HP_CTL_SIZE 0x150000
 void *px_fm_ctl(const void *base, int *fd);
 void px_hp_changed(void *ctl, size_t page, size_t n, int prot);

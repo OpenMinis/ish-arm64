@@ -81,9 +81,7 @@ struct hp_ctl {
     uint64_t tab_used[4];           // table pages that ever had a nonzero byte
     char name[16];
 };
-struct hp_range {
-    uint32_t page, n;
-};
+// a range in the ring: page | n << 32, read and written whole
 enum { HP_RUNNING, HP_STOPPED };
 enum { HP_NONE, HP_ANSWER, HP_GO };
 struct hp_mb {
@@ -221,9 +219,16 @@ HP_STUB void px_hp_drain(struct hp_ctl *c) {
             if ((c->tab_used[t / 64] >> (t % 64)) & 1)
                 px_hp_apply(c, t << 12, 1 << 12, 1);
     } else {
-        const struct hp_range *ring = (const struct hp_range *) ((const char *) c + HP_RING_OFF);
-        for (uint32_t i = c->tail; i != head; i++)
-            px_hp_apply(c, ring[i % HP_RING_N].page, ring[i % HP_RING_N].n, 0);
+        // taken before the table is read: ish doesn't queue a range again
+        // that is the last one queued and not taken yet (px_hp_changed)
+        const uint64_t *ring = (const uint64_t *) ((const char *) c + HP_RING_OFF);
+        uint32_t tail = c->tail;
+        __atomic_store_n(&c->tail, head, __ATOMIC_SEQ_CST);
+        for (uint32_t i = tail; i != head; i++) {
+            // (one load: ish may be widening the entry, see px_hp_changed)
+            uint64_t r = __atomic_load_n(&ring[i % HP_RING_N], __ATOMIC_SEQ_CST);
+            px_hp_apply(c, (uint32_t) r, (uint32_t) (r >> 32), 0);
+        }
     }
     __atomic_store_n(&c->tail, head, __ATOMIC_SEQ_CST);
     __atomic_store_n(&c->hlock, 0, __ATOMIC_SEQ_CST);
@@ -370,6 +375,14 @@ HP_STUB void px_hp_main(long *sp) {
     if (hp_sys(SYS_mmap, c->min_addr, HP_WIN_LEN - c->min_addr, PROT_NONE, MAP_SHARED | MAP_FIXED | MAP_NORESERVE,
                winfd, c->min_addr) != (long) c->min_addr)
         px_hp_fail(c, 4);
+    // ish's files, all but the pipe: a guest's pipe would never end with its
+    // other end still open here
+    if (hp_sys(SYS_close_range, 0, cmdfd - 1, 0, 0, 0, 0) != 0 && cmdfd > 0)
+        for (long fd = 0; fd < cmdfd; fd++)
+            hp_sys(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (hp_sys(SYS_close_range, cmdfd + 1, ~0u, 0, 0, 0, 0) != 0)
+        for (long fd = cmdfd + 1; fd < 65536; fd++)
+            hp_sys(SYS_close, fd, 0, 0, 0, 0, 0);
     hp_sys(SYS_prctl, 15 /* PR_SET_NAME */, c->name, 0, 0, 0, 0);
     uint64_t none = 0;
     hp_sys(SYS_rt_sigprocmask, SIG_SETMASK, &none, 0, 8, 0, 0);
@@ -465,6 +478,18 @@ void px_vm_cpuid(uint32_t leaf, uint32_t eax, uint32_t ebx, uint32_t ecx, uint32
 // ---- the window's protections, for the helper (window.c, with each change)
 void px_hp_changed(void *ctl, size_t page, size_t n, int prot) {
     struct hp_ctl *c = ctl;
+    if (prot < 0) {
+        // the window is empty again (kept for another address space)
+        while (__atomic_exchange_n(&c->ilock, 1, __ATOMIC_ACQUIRE) != 0)
+            sched_yield();
+        for (size_t t = 0; t < HP_TAB_SIZE >> 12; t++)
+            if ((c->tab_used[t / 64] >> (t % 64)) & 1)
+                memset((uint8_t *) c + HP_TAB_OFF + (t << 12), 0, 1 << 12);
+        memset(c->tab_used, 0, sizeof(c->tab_used));
+        __atomic_store_n(&c->resync, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&c->ilock, 0, __ATOMIC_RELEASE);
+        return;
+    }
     if (n == 0 || page + n > HP_WIN_LEN >> 12)
         return;
     while (__atomic_exchange_n(&c->ilock, 1, __ATOMIC_ACQUIRE) != 0)
@@ -473,16 +498,35 @@ void px_hp_changed(void *ctl, size_t page, size_t n, int prot) {
     if (prot & 3)
         for (size_t t = page >> 12; t <= (page + n - 1) >> 12; t++)
             c->tab_used[t / 64] |= 1ull << (t % 64);
-    struct hp_range *ring = (struct hp_range *) ((char *) c + HP_RING_OFF);
+    uint64_t *ring = (uint64_t *) ((char *) c + HP_RING_OFF);
     uint32_t head = c->head, tail = __atomic_load_n(&c->tail, __ATOMIC_SEQ_CST);
     if (!c->resync) {
         if (head - tail >= HP_RING_N) {
             __atomic_store_n(&c->resync, 1, __ATOMIC_SEQ_CST);
-        } else {
-            ring[head % HP_RING_N] = (struct hp_range) {(uint32_t) page, (uint32_t) n};
-            __atomic_store_n(&c->head, head + 1, __ATOMIC_SEQ_CST);
+            goto out;
         }
+        if (head != tail) {
+            // The last range queued, if the helper hasn't taken it yet and
+            // this one touches it, is widened to both: the helper reads the
+            // table for what it applies, so one range does for a mapping's
+            // pages committed, filled and protected in turn. The helper takes
+            // (tail) then loads the entry, this stores it then loads tail:
+            // one of the two sees the other, and if the helper may have the
+            // old entry, this one is queued as well.
+            uint64_t last = ring[(head - 1) % HP_RING_N];
+            uint64_t lo = (uint32_t) last, hi = lo + (uint32_t) (last >> 32);
+            if (page <= hi && page + n >= lo) {
+                uint64_t nlo = page < lo ? page : lo, nhi = page + n > hi ? page + n : hi;
+                if (nlo != lo || nhi != hi)
+                    __atomic_store_n(&ring[(head - 1) % HP_RING_N], nlo | ((nhi - nlo) << 32), __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&c->tail, __ATOMIC_SEQ_CST) == tail)
+                    goto out;
+            }
+        }
+        __atomic_store_n(&ring[head % HP_RING_N], (uint64_t) page | ((uint64_t) n << 32), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&c->head, head + 1, __ATOMIC_SEQ_CST);
     }
+out:
     __atomic_store_n(&c->ilock, 0, __ATOMIC_RELEASE);
 }
 
@@ -660,6 +704,10 @@ struct px_vm *px_vm_new(void) {
         return NULL;
     pthread_mutex_init(&vm->lock, NULL);
     pthread_mutex_lock(&hp_lock);
+    if (hp_vms == NULL && getenv("ISH_XJIT_STATS") != NULL) {
+        extern void vm_dump_stats(void);   // asbestos/guest-x86_64/vm.c
+        atexit(vm_dump_stats);
+    }
     vm->next = hp_vms;
     hp_vms = vm;
     pthread_mutex_unlock(&hp_lock);

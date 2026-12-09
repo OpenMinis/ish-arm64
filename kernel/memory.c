@@ -136,7 +136,11 @@ static void fm_protect_pages(struct mem *mem, char *host, page_t page, pages_t n
 // held: vm_hold). A hypervisor VM leaves the VM
 // for each page it misses, which costs more than reading a lot more.
 #define FM_CHUNK 16
+#if ISH_HOST_VM_EAGER
 #define FM_CHUNK_VM 256
+#else
+#define FM_CHUNK_VM 32   // (a helper process: a miss is a signal, not a VM exit)
+#endif
 static void fm_fill_run(struct mem *mem, page_t page, pages_t most) {
     struct pt_entry *first = mem_pt(mem, page);
     if (first == NULL || !(first->flags & P_LAZY))
@@ -166,18 +170,27 @@ static void fm_fill_run(struct mem *mem, page_t page, pages_t most) {
     extern void vm_hold(struct mmu *mmu, bool hold);   // asbestos/guest-x86_64/vm.c
     vm_hold(&mem->mmu, true);
 #endif
-    if (px_fm_commit(host, len, PROT_READ | PROT_WRITE) < 0) {
-#if ISH_HOST_VM
-        vm_hold(&mem->mmu, false);
-#endif
-        return;
-    }
     int64_t off = data->lazy_off + (int64_t) first->offset;
-    for (size_t done = 0; done < len;) {
-        ssize_t got = pread(data->lazy_fd->real_fd, host + done, len - done, off + (int64_t) done);
-        if (got <= 0)
-            break;   // past the end: zeros
-        done += (size_t) got;
+    bool filled = false;
+#if ISH_HOST_WINDOW_FILL
+    // the file's pages into the window's file: committed, filled and
+    // protected (fm_protect_pages) is one change of the mapping, not three
+    filled = px_fm_fill(host, len, data->lazy_fd->real_fd, off) >= 0;
+#endif
+    if (!filled) {
+        if (px_fm_commit(host, len, PROT_READ | PROT_WRITE) < 0) {
+#if ISH_HOST_VM
+            vm_hold(&mem->mmu, false);
+#endif
+            return;
+        }
+        size_t done = 0;
+        while (done < len) {
+            ssize_t got = pread(data->lazy_fd->real_fd, host + done, len - done, off + (int64_t) done);
+            if (got <= 0)
+                break;   // past the end: zeros
+            done += (size_t) got;
+        }
     }
     // what a fork copies is what the guest wrote, not this
     px_fm_unwritten(host, len);
@@ -265,7 +278,7 @@ static bool fm_kept(page_t page) {
 // VM exit: files mapped are read in at once, up to FM_EAGER
 #define FM_EAGER 512
 static bool fm_eager(void) {
-#if ISH_HOST_VM
+#if ISH_HOST_VM_EAGER
     extern bool vm_wanted(void);   // asbestos/guest-x86_64/vm.c
     return vm_wanted();
 #else
@@ -1901,6 +1914,23 @@ static pages_t fm_fork_copy_(struct mem *src, struct mem *dst, page_t page) {
             flags |= P_LAZY;   // the file has it
         mem_pt(dst, page + i)->flags = flags;
     }
+#if ISH_HOST_WINDOW_FILL
+    // What the parent wrote, a run at a time through the windows' files (the
+    // parent's protections don't matter there, nor does a page get zeroed
+    // then written); the rest are zeros, holes still. fm_protect_pages
+    // commits them all with their protection: one change of the child's
+    // mapping where committing, copying and protecting were three.
+    (void) copy_read;
+    for (pages_t i = 0; i < n;) {
+        bool w = ((written[i / 64] >> (i % 64)) & 1) && !(mem_pt(dst, page + i)->flags & P_LAZY);
+        pages_t j = i + 1;
+        while (j < n && (((written[j / 64] >> (j % 64)) & 1) && !(mem_pt(dst, page + j)->flags & P_LAZY)) == w)
+            j++;
+        if (w)
+            px_fm_copy(to + ((size_t) i << PAGE_BITS), from + ((size_t) i << PAGE_BITS), (size_t) (j - i) << PAGE_BITS);
+        i = j;
+    }
+#else
     for (pages_t i = 0; i < n;) {
         if (mem_pt(dst, page + i)->flags & P_LAZY) {
             i++;
@@ -1932,6 +1962,7 @@ static pages_t fm_fork_copy_(struct mem *src, struct mem *dst, page_t page) {
         if (prot == 0)
             px_fm_protect(f, PAGE_SIZE, 0);
     }
+#endif
     fm_protect_pages(dst, to, page, n);
     free(written);
     return n;
