@@ -29,6 +29,27 @@
 #define ISH_INTERNAL
 #include "fs/fake.h"
 
+// Linux names the stat times st_atim/st_mtim/st_ctim and has no F_GETPATH.
+#if defined(__linux__)
+#define st_atimespec st_atim
+#define st_mtimespec st_mtim
+#define st_ctimespec st_ctim
+#endif
+#include "util/strl.h"
+static int fd_host_path(int fd, char *buf) {
+#if defined(__linux__)
+    char proc_fd[32];
+    snprintf(proc_fd, sizeof proc_fd, "/proc/self/fd/%d", fd);
+    ssize_t size = readlink(proc_fd, buf, PATH_MAX - 1);
+    if (size < 0)
+        return -1;
+    buf[size] = '\0';
+    return 0;
+#else
+    return fcntl(fd, F_GETPATH, buf);
+#endif
+}
+
 // TODO document database
 
 /* ===== Bind Mount Support =====
@@ -121,8 +142,8 @@ struct mount *g_fakefs_mount = NULL;
  * NULL unless host registers via fakefs_set_path_*_hook(). Defined here
  * (before resolve_path() / bind_mount_translate_path() so both directions
  * can consult them). */
-static _Atomic(fakefs_path_translate_hook_t) g_path_translate_hook = NULL;
-static _Atomic(fakefs_path_reverse_hook_t) g_path_reverse_hook = NULL;
+static _Atomic(fakefs_path_translate_hook_t) g_path_translate_hook;   // NULL (static zero; glibc's NULL is no constant for an _Atomic initializer)
+static _Atomic(fakefs_path_reverse_hook_t) g_path_reverse_hook;   // NULL (static zero; glibc's NULL is no constant for an _Atomic initializer)
 
 void fakefs_set_path_translate_hook(fakefs_path_translate_hook_t hook) {
     atomic_store_explicit(&g_path_translate_hook, hook, memory_order_release);
@@ -1366,7 +1387,7 @@ static int create_relative_symlink(int root_fd, const char *host_link,
     /* Get the absolute path of root_fd (F_GETPATH resolves symlinks,
      * e.g. /var -> /private/var on iOS) */
     char root_abs[PATH_MAX];
-    if (fcntl(root_fd, F_GETPATH, root_abs) != 0) {
+    if (fd_host_path(root_fd, root_abs) != 0) {
         fprintf(stderr, "create_relative_symlink: F_GETPATH failed\n");
         /* Fall back to absolute symlink */
         return symlinkat(host_path, root_fd, host_link);
@@ -1450,7 +1471,7 @@ int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_o
     /* Log root_fd info for context */
     {
         char fd_path[PATH_MAX];
-        if (fcntl(g_fakefs_mount->root_fd, F_GETPATH, fd_path) == 0) {
+        if (fd_host_path(g_fakefs_mount->root_fd, fd_path) == 0) {
             fprintf(stderr, "fakefs_bind_mount: root_fd=%d path=\"%s\"\n",
                     g_fakefs_mount->root_fd, fd_path);
         } else {

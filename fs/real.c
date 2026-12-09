@@ -29,6 +29,7 @@
 #include "fs/fake.h"
 #include "fs/tty.h"
 #include "util/fchdir.h"
+#include "util/strl.h"
 
 static int getpath(int fd, char *buf) {
 #if defined(__linux__)

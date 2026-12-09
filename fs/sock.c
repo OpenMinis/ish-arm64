@@ -7,7 +7,12 @@
 #include <sys/un.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#if defined(__APPLE__)
 #include <net/if_dl.h>
+#else
+#include <netpacket/packet.h>
+#include <sys/ioctl.h>
+#endif
 #include "kernel/calls.h"
 #include "fs/fd.h"
 #include "fs/inode.h"
@@ -2575,6 +2580,7 @@ static int sock_ifreq(int cmd, struct ifreq_ *req) {
         if (cmd == SIOCGIFFLAGS_) {   // on every entry; not every interface has an AF_LINK one
             req->flags = ifflags_from_host(ifa->ifa_flags);
             err = 0;
+#if defined(__APPLE__)
         } else if (family == AF_LINK) {
             struct sockaddr_dl *dl = (struct sockaddr_dl *) ifa->ifa_addr;
             struct if_data *data = ifa->ifa_data;
@@ -2591,6 +2597,30 @@ static int sock_ifreq(int cmd, struct ifreq_ *req) {
                     memcpy(req->addr.data, LLADDR(dl), 6);
                 err = 0;
             }
+#else
+        } else if (family == AF_PACKET) {   // Linux: the link entry
+            const struct sockaddr_ll *ll = (const struct sockaddr_ll *) (void *) ifa->ifa_addr;
+            if (cmd == SIOCGIFMTU_) {
+                struct ifreq ifr = {0};
+                snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", name);
+                int probe = socket(AF_INET, SOCK_DGRAM, 0);
+                if (probe >= 0 && ioctl(probe, SIOCGIFMTU, &ifr) == 0) {
+                    req->ivalue = ifr.ifr_mtu;
+                    err = 0;
+                }
+                if (probe >= 0)
+                    close(probe);
+            } else if (cmd == SIOCGIFTXQLEN_) {
+                req->ivalue = 1000;
+                err = 0;
+            } else if (cmd == SIOCGIFHWADDR_) {
+                memset(&req->addr, 0, sizeof(req->addr));
+                req->addr.family = (ifa->ifa_flags & IFF_LOOPBACK) ? 772 : 1;   // ARPHRD_LOOPBACK, ARPHRD_ETHER
+                if (ll->sll_halen == 6)
+                    memcpy(req->addr.data, ll->sll_addr, 6);
+                err = 0;
+            }
+#endif
         } else if (family == AF_INET) {
             const struct sockaddr *sa = NULL;
             if (cmd == SIOCGIFADDR_)
