@@ -86,11 +86,7 @@ static bool fastmem_on(void) {
         const char *v = getenv("ISH_FASTMEM");
         // Not for guest code run in a VM (kernel/hvf.h): there the alias
         // would only be kept up to date for nothing.
-#ifdef __linux__
-        fastmem_state = v && v[0] == '1';   // off unless asked for, for now
-#else
         fastmem_state = !(v && v[0] == '0') && !hvf_on();
-#endif
     }
     return fastmem_state;
 }
