@@ -4319,7 +4319,10 @@ static void jit_init(void) {
         if (!have_region)
             emit_note = "permitted, but mapping the code region failed";
     }
-    fprintf(stderr, "JIT: executable memory %s (%s)\n", have_region ? "on" : "off", emit_note);
+    // The app's log wants the answer either way; the Mac CLI's stderr is the
+    // guest's, so it hears only when the region could not be had.
+    if (!TARGET_OS_OSX || !have_region)
+        fprintf(stderr, "JIT: executable memory %s (%s)\n", have_region ? "on" : "off", emit_note);
 #endif
     bool have_images = aot_nregistered > 0;
     if (!have_region && !have_images) {
