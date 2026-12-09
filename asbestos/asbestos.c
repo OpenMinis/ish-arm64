@@ -9,6 +9,10 @@
 #include "kernel/diag.h"
 #include "asbestos/gen.h"
 #include "asbestos/frame.h"
+#include "kernel/sctimes.h"
+#ifdef ISH_XJIT
+#include "asbestos/guest-x86/xjit.h"
+#endif
 #ifdef ISH_JIT
 #include "asbestos/guest-arm64/jit.h"
 #endif
@@ -254,6 +258,9 @@ __thread int ish_thread_marker;
 #if defined(GUEST_ARM64)
 #define CPU_IP(cpu) ((cpu)->pc)
 #define CPU_HAS_SINGLE_STEP 0
+#elif defined(GUEST_X86_64)
+#define CPU_IP(cpu) ((cpu)->rip)
+#define CPU_HAS_SINGLE_STEP ((cpu)->tf)
 #else
 #define CPU_IP(cpu) ((cpu)->eip)
 #define CPU_HAS_SINGLE_STEP ((cpu)->tf)
@@ -318,7 +325,7 @@ volatile int g_watch_field_hit_count;
 // Snapshot the LAST store to the watched field (not just the first): the store
 // that leaves the value wrong is what we want, and it's usually the last one.
 uint64_t g_watch_field_last_regs[32];
-void jit_watch_write_hit(struct cpu_state *cpu, addr_t store_addr, unsigned long *code_ptr) {
+void jit_watch_write_hit(struct cpu_state *cpu, addr_t store_addr, uintptr_t *code_ptr) {
     (void)code_ptr;
     if (cpu && g_watch_field && store_addr == g_watch_field) {
         if (g_watch_field_hit_count++ == 0)
@@ -464,11 +471,18 @@ struct asbestos *asbestos_new(struct mmu *mmu) {
     return asbestos;
 }
 
+#if defined(_WIN32) && defined(GUEST_X86_64)
+static void vm_mmu_gone(struct mmu *mmu);   // guest-x86_64/vm.c
+#endif
+
 void asbestos_free(struct asbestos *asbestos) {
 #if defined(ISH_JIT) && ISH_MAC_OPT
     pthread_mutex_lock(&all_asbestos_lock);
     list_remove(&asbestos->all_link);
     pthread_mutex_unlock(&all_asbestos_lock);
+#endif
+#if defined(_WIN32) && defined(GUEST_X86_64)
+    vm_mmu_gone(asbestos->mmu);
 #endif
     for (size_t i = 0; i < asbestos->hash_size; i++) {
         struct fiber_block *block, *tmp;
@@ -644,7 +658,68 @@ static struct fiber_block *fiber_lookup(struct asbestos *asbestos, addr_t addr) 
     return NULL;
 }
 
+#if defined(ISH_XJIT) && defined(GUEST_X86_64)
+// INT_XJIT_PROMOTE: compile block's code once more, the way
+// fiber_block_compile() did, for the instruction log; then translate.
+static void fiber_block_promote(struct fiber_block *block, struct tlb *tlb) {
+    struct gen_state state;
+    if (!gen_start(block->addr, &state))
+        return;
+    while (true) {
+        xjit_insn_begin(&state);
+        bool more = gen_step(&state, tlb);
+        xjit_insn_end(&state, tlb);
+        if (!more || state.oom)
+            break;
+        if (state.ip - block->addr >= PAGE_SIZE - 15) {
+            gen_exit(&state);
+            break;
+        }
+    }
+    if (!state.oom) {
+        xjit_insns_done(&state);
+        unsigned skip[3];
+        int nskip = 0;
+        for (int i = 0; i <= 1; i++)
+            if (state.jump_ip[i] != 0)
+                skip[nskip++] = state.jump_ip[i];
+        if (state.block_patch_ip != 0)
+            skip[nskip++] = state.block_patch_ip;
+        struct sct_mark sct_x;
+        bool sct_on = sctimes_enabled();
+        if (sct_on) sctimes_begin_wall(&sct_x);
+        xjit_promote(block, state.block, skip, nskip);
+        if (sct_on) sctimes_end(&sct_x, SCT_JIT_XLAT);
+        // blocks chained to it while it had no translation: link them to it now
+        if (block->xjit_entry != 0) {
+            for (int i = 0; i <= 1; i++) {
+                struct fiber_block *prev;
+                list_for_each_entry(&block->jumps_from[i], prev, jumps_from_links[i]) {
+                    if (prev->jump_ip[i] != NULL && *prev->jump_ip[i] == (uintptr_t) block->code)
+                        xjit_link(prev, i, block);
+                }
+            }
+        }
+    }
+    free(state.block);
+}
+#endif
+
+static struct fiber_block *fiber_block_compile_locked(addr_t ip, struct tlb *tlb);
+// Compiling reads the guest's code under the compiler's lock: no reading in
+// of window pages there (mmu_fill_lazy() did the block's own beforehand).
 static struct fiber_block *fiber_block_compile(addr_t ip, struct tlb *tlb) {
+#ifdef FASTMEM
+    mem_no_fill++;
+#endif
+    struct fiber_block *block = fiber_block_compile_locked(ip, tlb);
+#ifdef FASTMEM
+    mem_no_fill--;
+#endif
+    return block;
+}
+
+static struct fiber_block *fiber_block_compile_locked(addr_t ip, struct tlb *tlb) {
     ISH_SIGNPOST_SCOPE_BEGIN(jit, "block_compile", _bc_spid);
     struct gen_state state;
     TRACE("%d %08x --- compiling:\n", current_pid(), ip);
@@ -682,6 +757,14 @@ static struct fiber_block *fiber_block_compile(addr_t ip, struct tlb *tlb) {
         jit_step_end(jit_units, &jit_step, &state, more, tlb);
         if (!more)
             break;
+#elif defined(ISH_XJIT) && defined(GUEST_X86_64)
+        // xjit translates instruction by instruction: tell it where each
+        // one's gadgets start and end
+        xjit_insn_begin(&state);
+        bool more = gen_step(&state, tlb);
+        xjit_insn_end(&state, tlb);
+        if (!more)
+            break;
 #else
         if (!gen_step(&state, tlb))
             break;
@@ -711,11 +794,17 @@ static struct fiber_block *fiber_block_compile(addr_t ip, struct tlb *tlb) {
         ISH_SIGNPOST_SCOPE_END(jit, "block_compile", _bc_spid);
         return NULL;
     }
+#if defined(ISH_XJIT) && defined(GUEST_X86_64)
+    xjit_insns_done(&state);
+#endif
     gen_end(&state);
     assert(state.ip - ip <= PAGE_SIZE);
     state.block->used = state.capacity;
 #ifdef ISH_JIT
     jit_block(state.block, jit_units);
+#endif
+#ifdef ISH_XJIT
+    xjit_block(state.block);
 #endif
     ISH_SIGNPOST_SCOPE_END(jit, "block_compile", _bc_spid);
     return state.block;
@@ -732,7 +821,7 @@ static struct fiber_block *fiber_block_compile(addr_t ip, struct tlb *tlb) {
 // guest bytes, same gadget stream) to find the unit it points into. Only runs
 // on a fault, so the stream needs no per-instruction pc table.
 static void fiber_fix_fault_pc(struct asbestos *asbestos, struct fiber_frame *frame, struct tlb *tlb) {
-    unsigned long *stream = (unsigned long *) frame->fault_stream;
+    uintptr_t *stream = (uintptr_t *) frame->fault_stream;
     addr_t block_addr = frame->cpu.pc;
     size_t pos;
     lock(&asbestos->lock);
@@ -769,6 +858,7 @@ static void fiber_fix_fault_pc(struct asbestos *asbestos, struct fiber_frame *fr
     frame->cpu.segfault_block_pc = block_addr;
     frame->cpu.segfault_precise_pc = fault_pc;
 }
+#endif
 
 // W^X compile wrapper. Guest JITs (bun/JSC) patch their code pages in place
 // (inline caches, repatched branches). Without protection, a block compiled
@@ -831,7 +921,6 @@ static struct fiber_block *fiber_block_compile_protected(struct asbestos *asbest
         fiber_block_free(NULL, block);
     }
 }
-#endif
 
 // Remove all pointers to the block. It can't be freed yet because another
 // thread may be executing it.
@@ -852,6 +941,9 @@ static void fiber_block_disconnect(struct asbestos *asbestos, struct fiber_block
 #ifdef ISH_JIT
             jit_unlink(prev_block, i);
 #endif
+#ifdef ISH_XJIT
+            xjit_unlink(prev_block, i);
+#endif
             list_remove(&prev_block->jumps_from_links[i]);
         }
     }
@@ -861,6 +953,9 @@ static void fiber_block_free(struct asbestos *asbestos, struct fiber_block *bloc
     fiber_block_disconnect(asbestos, block);
 #ifdef ISH_JIT
     jit_block_free(block);
+#endif
+#ifdef ISH_XJIT
+    xjit_block_free(block);
 #endif
     free(block);
 }
@@ -873,12 +968,19 @@ static void fiber_free_jetsam(struct asbestos *asbestos) {
 #ifdef ISH_JIT
         jit_block_free(block);
 #endif
+#ifdef ISH_XJIT
+        xjit_block_free(block);
+#endif
         free(block);
         freed++;
     }
     ish_diag_add(DIAG_JETSAM_FREED, freed);   // [FEAT-261027-15]
 }
 
+#if defined(_WIN32) && defined(__x86_64__)
+// the gadgets keep System V conventions (gadgets-x86_64/entry.S)
+__attribute__((sysv_abi))
+#endif
 int fiber_enter(struct fiber_block *block, struct fiber_frame *frame, struct tlb *tlb);
 static int cpu_single_step(struct cpu_state *cpu, struct tlb *tlb);
 
@@ -1057,6 +1159,9 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
             block = cache[cache_index];
             if (no_block_cache >= 2 ||
                     (no_jit_reuse && ip >= 0xc0000000ULL && ip < 0xe0000000ULL)) {
+#ifdef FASTMEM
+                mmu_fill_lazy(asbestos->mmu, ip);
+#endif
                 lock(&asbestos->lock);
                 block = fiber_block_compile(ip, tlb);
                 if (block == NULL) {
@@ -1074,14 +1179,17 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 extern _Atomic uint64_t st_block_cache_miss, st_block_compile;
                 if (stage_trace_on())
                     atomic_fetch_add_explicit(&st_block_cache_miss, 1, memory_order_relaxed);
+#ifdef FASTMEM
+                mmu_fill_lazy(asbestos->mmu, ip);
+#endif
                 lock(&asbestos->lock);
                 block = fiber_lookup(asbestos, ip);
                 if (block == NULL) {
-#ifdef GUEST_ARM64
+                    struct sct_mark sct_c;
+                    bool sct_on = sctimes_enabled();
+                    if (sct_on) sctimes_begin_wall(&sct_c);
                     block = fiber_block_compile_protected(asbestos, ip, tlb);
-#else
-                    block = fiber_block_compile(ip, tlb);
-#endif
+                    if (sct_on) sctimes_end(&sct_c, SCT_JIT_COMPILE);
                     if (block == NULL) {
                         unlock(&asbestos->lock);
                         interrupt = INT_GPF;
@@ -1116,9 +1224,23 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         }
         if (no_retcache)
             memset(frame->ret_cache, 0, sizeof(frame->ret_cache));
+#ifdef ISH_JIT
+        // Not translated yet: count this entry (jit_block_heat). A block keeps
+        // coming back here until it is translated: neither it nor a block
+        // leading into it is chained meanwhile.
+        if (block != NULL && block->jit_pending != NULL && jit_block_heat_due(block)) {
+            lock(&asbestos->lock);
+            if (block->jit_pending != NULL && !block->is_jetsam)
+                jit_block_heat(block, tlb);
+            unlock(&asbestos->lock);
+        }
+#endif
         struct fiber_block *last_block = no_chain ? NULL : frame->last_block;
         if (block != NULL && last_block != NULL &&
                 !last_block->is_jetsam && !block->is_jetsam &&
+#ifdef ISH_JIT
+                last_block->jit_pending == NULL && block->jit_pending == NULL &&
+#endif
                 (last_block->jump_ip[0] != NULL ||
                  last_block->jump_ip[1] != NULL)) {
             {
@@ -1132,9 +1254,16 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 // and is thus assumed to have no pointers left
                 if (!last_block->is_jetsam && !block->is_jetsam) {
                     for (int i = 0; i <= 1; i++) {
+#ifdef GUEST_X86_64
+                        // fake_ip: the address with bit 63 set
+                        if (last_block->jump_ip[i] == NULL ||
+                                (*last_block->jump_ip[i] & ~(1ull << 63)) != block->addr)
+                            continue;
+#else
                         if (last_block->jump_ip[i] == NULL ||
                                 (*last_block->jump_ip[i] & 0xffffffff) != block->addr)
                             continue;
+#endif
 #ifdef ISH_JIT
                         if (!jit_chain_ok(last_block, i, block)) {
                             // still unchained, but its native code may enter block
@@ -1147,10 +1276,13 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                         }
                         list_remove_safe(&last_block->jumps_from_links[i]);
 #endif
-                        *last_block->jump_ip[i] = (unsigned long) block->code;
+                        *last_block->jump_ip[i] = (uintptr_t) block->code;
                         list_add(&block->jumps_from[i], &last_block->jumps_from_links[i]);
 #ifdef ISH_JIT
                         jit_link(last_block, i, block);
+#endif
+#ifdef ISH_XJIT
+                        xjit_link(last_block, i, block);
 #endif
                     }
                 }
@@ -1192,6 +1324,22 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         interrupt = fiber_enter(block, frame, tlb);
         in_jit = 0;
         jit_frame = NULL;
+#if defined(ISH_XJIT) && defined(GUEST_X86_64)
+        if (interrupt == INT_XJIT_PROMOTE) {
+            struct fiber_block *hot = frame->xjit_promote;
+            frame->xjit_promote = NULL;
+            lock(&asbestos->lock);
+            if (hot != NULL && !hot->is_jetsam) {
+                struct sct_mark sct_p;
+                bool sct_on = sctimes_enabled();
+                if (sct_on) sctimes_begin_wall(&sct_p);
+                fiber_block_promote(hot, tlb);
+                if (sct_on) sctimes_end(&sct_p, SCT_JIT_PROMOTE);
+            }
+            unlock(&asbestos->lock);
+            interrupt = INT_NONE;
+        }
+#endif
 #ifdef GUEST_ARM64
         frame->cpu.segfault_precise_pc = 0;
         if (interrupt == INT_GPF)
@@ -1247,6 +1395,9 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
 
         if (interrupt == INT_NONE && __atomic_exchange_n(frame->cpu.poked_ptr, false, __ATOMIC_ACQUIRE)) {
             interrupt = INT_TIMER;
+#if defined(ISH_XJIT) && defined(GUEST_X86_64)
+            xjit_poked(asbestos);
+#endif
             {
                 extern int stage_trace_on(void);
                 extern _Atomic uint64_t st_int_poke, st_int_poke_foreign;
@@ -1269,8 +1420,28 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 atomic_load_explicit(&container_of(tlb->mmu, struct mem, mmu)->lock.writers, memory_order_relaxed))
             interrupt = INT_TIMER;
 #endif
-        if (interrupt == INT_NONE && (++frame->cpu.cycle & ((1 << 10) - 1)) == 0) {
+        // A tick every 1024 cycles counted here. JIT code chains blocks
+        // natively and counts its back edges in the same field, coming back
+        // here rarely and with the count at a multiple of 1024: that is a
+        // tick too, or the count here alone would take ~1M of its exits per
+        // tick. (Not for gadgets: their chained exits come back that way every
+        // 1024 blocks, and a tick there costs ~12% of an import httpx.) The
+        // count moves on either way, so the next pass does not tick again.
+        bool tick_due = false;
+        if (interrupt == INT_NONE) {
+#ifdef ISH_JIT
+            static int jit_ticks = -1;
+            if (jit_ticks < 0)
+                jit_ticks = jit_enabled();
+            tick_due = jit_ticks && (frame->cpu.cycle & ((1 << 10) - 1)) == 0;
+#endif
+            tick_due |= (++frame->cpu.cycle & ((1 << 10) - 1)) == 0;
+        }
+        if (tick_due) {
             interrupt = INT_TIMER;
+#if defined(ISH_XJIT) && defined(GUEST_X86_64)
+            xjit_tick(asbestos);
+#endif
             {
                 extern int stage_trace_on(void);
                 extern _Atomic uint64_t st_int_cycle;
@@ -1383,6 +1554,116 @@ uint64_t prebuilt_call(struct cpu_state *cpu, struct tlb *tlb, addr_t target_pc)
 }
 #endif
 
+#ifdef GUEST_X86_64
+// ISH_X64_TRACE=<file>: run one instruction per block and log rip, the
+// registers and the flags before each, for bring-up of the x86_64 guest.
+// ISH_X64_TRACE_RANGE=<lo>-<hi> (hex) logs only rip in [lo, hi). Slow.
+static addr_t x64_trace_lo, x64_trace_hi = ~(addr_t) 0;
+static volatile sig_atomic_t x64_trace_armed = 1;
+static void x64_trace_arm(int sig) {
+    (void) sig;
+    x64_trace_armed = 1;
+}
+static FILE *x64_trace_file(void) {
+    static FILE *f;
+    static int init;
+    if (!init) {
+        init = 1;
+        const char *path = getenv("ISH_X64_TRACE");
+        if (path != NULL)
+            f = fopen(path, "w");
+        const char *on_usr2 = getenv("ISH_X64_TRACE_ON_USR2");
+        if (f != NULL && on_usr2 != NULL && on_usr2[0] == '1') {
+            x64_trace_armed = 0;
+            signal(SIGUSR2, x64_trace_arm);
+        }
+        const char *range = getenv("ISH_X64_TRACE_RANGE");
+        unsigned long long lo, hi;
+        if (range != NULL && sscanf(range, "%llx-%llx", &lo, &hi) == 2) {
+            x64_trace_lo = lo;
+            x64_trace_hi = hi;
+        }
+    }
+    return f;
+}
+
+// ISH_X64_TRACE_RING=<n>: keep only the last n steps (of all threads) in
+// memory and write them to the trace file when ish gets SIGTERM (a hang
+// killed by timeout). With ISH_X64_TRACE_ON_USR2=1 the guest runs at full
+// speed until ish gets SIGUSR2 (ish uses SIGUSR1 itself), and only then starts single-stepping.
+struct x64_trace_rec {
+    int tid;
+    uint64_t rip, regs[16];
+};
+static struct x64_trace_rec *x64_ring;
+static unsigned x64_ring_size;
+static _Atomic unsigned x64_ring_next;
+static FILE *x64_ring_file;
+static void x64_ring_dump(int sig) {
+    unsigned end = x64_ring_next, n = end < x64_ring_size ? end : x64_ring_size;
+    for (unsigned i = end - n; i != end; i++) {
+        struct x64_trace_rec *r = &x64_ring[i % x64_ring_size];
+        fprintf(x64_ring_file, "%d %llx", r->tid, (unsigned long long) r->rip);
+        for (int j = 0; j < 16; j++)
+            fprintf(x64_ring_file, " %llx", (unsigned long long) r->regs[j]);
+        fprintf(x64_ring_file, "\n");
+    }
+    fclose(x64_ring_file);
+    _exit(128 + sig);
+}
+
+static int x64_trace_steps(struct cpu_state *cpu, struct tlb *tlb, FILE *f) {
+    int interrupt;
+    static int ring_init;
+    if (!ring_init) {
+        ring_init = 1;
+        const char *n = getenv("ISH_X64_TRACE_RING");
+        if (n != NULL && atoi(n) > 0) {
+            x64_ring_size = atoi(n);
+            x64_ring = calloc(x64_ring_size, sizeof(*x64_ring));
+            x64_ring_file = f;
+            signal(SIGTERM, x64_ring_dump);
+        }
+    }
+    if (x64_ring != NULL) {
+        do {
+            struct x64_trace_rec *r = &x64_ring[x64_ring_next++ % x64_ring_size];
+            r->tid = current_pid();
+            r->rip = cpu->rip;
+            memcpy(r->regs, cpu->regs, sizeof(r->regs));
+            interrupt = cpu_single_step(cpu, tlb);
+        } while (interrupt == INT_DEBUG && !cpu->tf);
+        return interrupt;
+    }
+    do {
+        if (cpu->rip < x64_trace_lo || cpu->rip >= x64_trace_hi)
+            goto step;
+        struct cpu_state flags = *cpu;
+        collapse_flags(&flags);
+        fprintf(f, "%llx fl=%x a=%llx c=%llx d=%llx b=%llx sp=%llx bp=%llx si=%llx di=%llx"
+                " 8=%llx 9=%llx 10=%llx 11=%llx 12=%llx 13=%llx 14=%llx 15=%llx\n",
+                (unsigned long long) cpu->rip, flags.eflags & 0x8d5,
+                (unsigned long long) cpu->rax, (unsigned long long) cpu->rcx,
+                (unsigned long long) cpu->rdx, (unsigned long long) cpu->rbx,
+                (unsigned long long) cpu->rsp, (unsigned long long) cpu->rbp,
+                (unsigned long long) cpu->rsi, (unsigned long long) cpu->rdi,
+                (unsigned long long) cpu->r8, (unsigned long long) cpu->r9,
+                (unsigned long long) cpu->r10, (unsigned long long) cpu->r11,
+                (unsigned long long) cpu->r12, (unsigned long long) cpu->r13,
+                (unsigned long long) cpu->r14, (unsigned long long) cpu->r15);
+    step:
+        interrupt = cpu_single_step(cpu, tlb);
+    } while (interrupt == INT_DEBUG && !cpu->tf);
+    fflush(f);
+    return interrupt;
+}
+#endif
+
+#if defined(_WIN32) && defined(GUEST_X86_64)
+#include "asbestos/guest-x86_64/vm.c"
+#define VM_BACKEND 1
+#endif
+
 int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     ish_thread_marker = 1;
     if (cpu->poked_ptr == NULL)
@@ -1401,8 +1682,23 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     world_enter();
 #endif
     __atomic_add_fetch(&asbestos->active_threads, 1, __ATOMIC_RELAXED);
+#ifdef GUEST_X86_64
+    FILE *trace = x64_trace_file();
+    int interrupt;
+#ifdef VM_BACKEND
+    if (vm_ready(cpu)) {
+        interrupt = vm_run(cpu);   // no TLB in a VM
+    } else
+#endif
+    {
+        tlb_refresh(tlb, cpu->mmu);
+        interrupt = trace != NULL && x64_trace_armed ? x64_trace_steps(cpu, tlb, trace) :
+            (CPU_HAS_SINGLE_STEP ? cpu_single_step : cpu_step_to_interrupt)(cpu, tlb);
+    }
+#else
     tlb_refresh(tlb, cpu->mmu);
     int interrupt = (CPU_HAS_SINGLE_STEP ? cpu_single_step : cpu_step_to_interrupt)(cpu, tlb);
+#endif
     cpu->trapno = interrupt;
     __atomic_sub_fetch(&asbestos->active_threads, 1, __ATOMIC_RELAXED);
 #if defined(ISH_JIT) && ISH_MAC_OPT
@@ -1440,4 +1736,7 @@ void cpu_poke(struct cpu_state *cpu) {
             atomic_fetch_add_explicit(&st_poke_calls, 1, memory_order_relaxed);
     }
     __atomic_store_n(cpu->poked_ptr, true, __ATOMIC_SEQ_CST);
+#ifdef VM_BACKEND
+    vm_poke(cpu);
+#endif
 }

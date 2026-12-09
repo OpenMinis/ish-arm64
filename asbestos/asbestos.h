@@ -66,9 +66,9 @@ struct fiber_block {
     size_t used;
 
     // pointers to the ip values in the last gadget
-    unsigned long *jump_ip[2];
+    uintptr_t *jump_ip[2];
     // original values of *jump_ip[]
-    unsigned long old_jump_ip[2];
+    uintptr_t old_jump_ip[2];
     // blocks that jump to this block
     struct list jumps_from[2];
 
@@ -81,6 +81,11 @@ struct fiber_block {
     // links for free list
     struct list jetsam;
     bool is_jetsam;
+#ifdef ISH_JIT
+    // times the run loop entered it while jit_pending (in is_jetsam's padding:
+    // the gadgets reach addr from code with a 9-bit offset, so code stays <= 256)
+    uint16_t jit_heat;
+#endif
 
 #ifdef ISH_JIT
     // Native code (guest-arm64/jit.c). native_link[i]: the patchable
@@ -92,9 +97,21 @@ struct fiber_block {
     uintptr_t native_entry;     // hot entry of the native code at code[0], 0 if none
     void *jit_ctx;              // PIC: module context the native code runs with (x29)
     unsigned jit_idx;           // PIC: its translation's slot in that context
+    void *jit_pending;          // units kept until the block has run ISH_JIT_HOT times (jit_heat), or NULL
+#endif
+#ifdef ISH_XJIT
+    void *xjit_code;            // native runs of this block (guest-x86/xjit.c)
+    void *xjit_data;            // what they write (guest-x86_64/xlat.c), or NULL
+    uintptr_t xjit_entry;       // translation of code[0], or 0
+    uint8_t *xjit_link[2];      // rel32 of the native exit through jump_ip[i], or NULL
+    uintptr_t xjit_link_orig[2]; // where it points while unchained
+    void *xjit_stub;            // counting entry while it runs as gadgets, or NULL
+    uint8_t *xjit_counter;      // its count (data region)
+    void *xjit_faults;          // where its accesses' faults go (xlat.c FASTMEM), or NULL
+    uintptr_t xjit_gadget0;     // the gadget code[0] held before the stub
 #endif
 
-    unsigned long code[];
+    uintptr_t code[];
 };
 
 // High-bit tracing: detect emulation bugs that leave bits 32+ dirty in guest regs

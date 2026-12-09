@@ -20,6 +20,7 @@
 #include "misc.h"
 #include "kernel/errno.h"
 #include "kernel/calls.h"
+#include "kernel/sctimes.h"
 #include "kernel/fs.h"
 #include "fs/dev.h"
 #include "fs/devices.h"
@@ -38,7 +39,7 @@ static int getpath(int fd, char *buf) {
     if (size >= 0)
         buf[size] = '\0';
     return size;
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || defined(_WIN32)
     return fcntl(fd, F_GETPATH, buf);
 #endif
 }
@@ -102,7 +103,13 @@ static dev_t_ realfs_devnum_for_path(const char *path) {
 
 struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mode) {
     int real_flags = open_flags_real_from_fake(flags);
+    struct sct_mark sct_m;
+    bool sct = sctimes_enabled();
+    if (sct)
+        sctimes_begin(&sct_m);
     int fd_no = openat(mount->root_fd, fix_path(path), real_flags, mode);
+    if (sct)
+        sctimes_end(&sct_m, SCT_HOST_OPEN);
     if (fd_no < 0)
         return ERR_PTR(errno_map());
     struct fd *fd = fd_create(&realfs_fdops);
@@ -147,7 +154,7 @@ static void copy_stat(struct statbuf *fake_stat, struct stat *real_stat) {
     fake_stat->ctime = real_stat->st_ctime;
 #if __APPLE__
 #define TIMESPEC(x) st_##x##timespec
-#elif __linux__
+#elif __linux__ || defined(_WIN32)
 #define TIMESPEC(x) st_##x##tim
 #endif
     fake_stat->atime_nsec = real_stat->TIMESPEC(a).tv_nsec;
@@ -336,6 +343,18 @@ int realfs_poll(struct fd *fd) {
     if (poll(&p, 1, 0) <= 0)
         return 0;
 
+    // An empty pipe whose writers are gone is POLLIN|POLLHUP on Darwin and
+    // Windows but only POLLHUP on Linux. CoreCLR's PAL worker waits for
+    // exactly that bare POLLHUP at shutdown; given POLLIN it spun in ppoll
+    // until the 2 s shutdown timeout, on every .NET process exit.
+    if ((p.revents & (POLLIN | POLLHUP)) == (POLLIN | POLLHUP)) {
+        struct stat st;
+        int avail;
+        if (fstat(fd->real_fd, &st) == 0 && S_ISFIFO(st.st_mode) &&
+                ioctl(fd->real_fd, FIONREAD, &avail) == 0 && avail == 0)
+            p.revents &= ~POLLIN;
+    }
+
 #if defined(__APPLE__)
     // this is the "WTF is apple smoking" section
 
@@ -358,7 +377,7 @@ int realfs_poll(struct fd *fd) {
         p.revents &= ~POLLPRI;
 
     if (p.revents & POLLNVAL) {
-        printk("pollnval %d flags %d events %d revents %d\n", fd->real_fd, flags, p.events, p.revents);
+        printk_first(16, "pollnval %d flags %d events %d revents %d\n", fd->real_fd, flags, p.events, p.revents);
         // Seriously, fuck Darwin. I just want to poll on POLLIN|POLLOUT|POLLPRI.
         // But if there's almost any kind of error, you just get POLLNVAL back,
         // and no information about the bits that are in fact set. So ask for each
@@ -381,6 +400,15 @@ int realfs_poll(struct fd *fd) {
 }
 
 int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off_t offset, int prot, int flags) {
+#ifdef FASTMEM
+    // A private mapping is a copy in the guest window, where translated code
+    // reaches it without a check, read in as it is used.
+    if (!(flags & MMAP_SHARED)) {
+        int err = pt_map_window(mem, start, pages, prot, fd, offset);
+        if (err <= 0)
+            return err;
+    }
+#endif
     int mmap_flags = 0;
     if (flags & MMAP_PRIVATE) mmap_flags |= MAP_PRIVATE;
     if (flags & MMAP_SHARED) mmap_flags |= MAP_SHARED;
@@ -459,6 +487,19 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
             // mmap failed — fall through to anonymous path
         }
 
+#ifdef _WIN32
+        // Ending in the file's last page (any file whose size is not a page
+        // multiple) is no reason for a copy: the host maps that page whole,
+        // zeros past the end. On Windows a copy is committed memory, all of
+        // it: lib/modules made every JVM pay 124MB.
+        if (!((mmap_flags & MAP_SHARED) && (mmap_prot & PROT_WRITE)) &&
+                real_offset + (off_t) map_size <=
+                (st.st_size + real_page_size - 1) / real_page_size * real_page_size) {
+            char *memory = mmap(NULL, map_size, mmap_prot, mmap_flags, fd->real_fd, real_offset);
+            if (memory != MAP_FAILED)
+                return pt_map(mem, start, pages, memory, correction, prot);
+        }
+#endif
         // Create anonymous backing for the full range (zeros for BSS)
         char *memory = mmap(NULL, map_size,
                 PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -725,6 +766,12 @@ static int flock_proxy_dir_use(const char *base) {
 }
 
 static void flock_proxy_dir_init(void) {
+#if defined(_WIN32)
+    // Windows line: TMPDIR, when there is one, is usually an MSYS path the
+    // host can't use, so TEMP and TMP are the candidates here (each verified).
+    if (flock_proxy_dir_use(getenv("TEMP")) || flock_proxy_dir_use(getenv("TMP")))
+        return;
+#else
     // Every candidate is verified: TMPDIR may be unset (a process started from a
     // background context gets no environment at all) or may name a directory the
     // sandbox does not let us write, and blindly falling back to /tmp puts
@@ -733,6 +780,7 @@ static void flock_proxy_dir_init(void) {
     // "Unable to lock database: No such file or directory".
     if (flock_proxy_dir_use(getenv("TMPDIR")))
         return;
+#endif
 #if defined(__APPLE__)
     char buf[PATH_MAX];
     if (confstr(_CS_DARWIN_USER_TEMP_DIR, buf, sizeof(buf)) > 0

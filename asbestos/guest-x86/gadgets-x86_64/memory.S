@@ -42,6 +42,7 @@
 .each_reg x
 .purgem x
 
+#ifndef ISH_GADGET_TEMPLATES
 .pushsection_rodata
 .global.name si_gadgets
 .irp reg, REG_LIST
@@ -50,11 +51,13 @@
     .endr
 .endr
 .popsection
+#endif
 
 .gadget seg_gs
     addl CPU_tls_ptr(%_cpu), %_addr
     gret
 
+#ifndef ISH_GADGET_TEMPLATES
 .irp type, read,write
 
 .global handle_\type\()_miss
@@ -69,7 +72,7 @@ handle_\type\()_miss:
     .else
         movq $1, %rdx
     .endif
-    call NAME(tlb_handle_miss)
+    ccall NAME(tlb_handle_miss)
     movq %rax, %r15
     restore_c
     testq %r15, %r15
@@ -103,7 +106,7 @@ crosspage_load:
     movl %_addr, %esi
     leaq LOCAL_value(%_cpu), %rdx
     movq %r14, %rcx
-    call NAME(__tlb_read_cross_page)
+    ccall NAME(__tlb_read_cross_page)
     movq %rax, %r14
     restore_c odd
     testq %r14, %r14
@@ -119,9 +122,12 @@ crosspage_store:
     movl LOCAL_value_addr(%_cpu), %esi
     leaq LOCAL_value(%_cpu), %rdx
     movq %r14, %rcx
-    call NAME(__tlb_write_cross_page)
+    ccall NAME(__tlb_write_cross_page)
     movq %rax, %r14
     restore_c odd
     testq %r14, %r14
     jz segfault_write
     ret
+#endif
+
+.tpl_close

@@ -25,7 +25,7 @@
 
 
 // Use architecture-appropriate ELF structures
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
 typedef struct elf_header64 exec_elf_header;
 typedef struct prg_header64 exec_prg_header;
 #else
@@ -252,7 +252,7 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
 
         if (!load_addr_set && header.type == ELF_DYNAMIC) {
             // see giant comment in linux/fs/binfmt_elf.c, around line 950
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
             // ARM64: Always use dynamic placement to avoid conflicts with
             // V8's CodeRange hint at 0x574c0000 (the x86 bias 0x56555000
             // places large binaries like node right on top of it)
@@ -295,7 +295,7 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
 #endif
     addr_t entry = bias + header.entry_point;
     addr_t interp_base = 0;
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
     current->mm->exe_bias = bias;
     current->mm->exe_entry = entry;
 #endif
@@ -323,11 +323,11 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     if (vdso_page == BAD_PAGE)
         goto beyond_hope;
     vdso_page += 1;
-    if ((err = pt_map(current->mem, vdso_page, vdso_pages, (void *) vdso_data, 0, 0)) < 0)
+    if ((err = pt_map(current->mem, vdso_page, vdso_pages, (void *) vdso_data, 0, P_READ | P_EXEC)) < 0)
         goto beyond_hope;
     mem_pt(current->mem, vdso_page)->data->name = "[vdso]";
     current->mm->vdso = vdso_page << PAGE_BITS;
-#if !defined(GUEST_ARM64)
+#if !defined(GUEST_64BIT)
     addr_t vdso_entry = current->mm->vdso + ((exec_elf_header *) vdso_data)->entry_point;
 #endif
 
@@ -335,13 +335,13 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     page_t vvar_page = pt_find_hole(current->mem, VVAR_PAGES);
     if (vvar_page == BAD_PAGE)
         goto beyond_hope;
-    if ((err = pt_map_nothing(current->mem, vvar_page, VVAR_PAGES, 0)) < 0)
+    if ((err = pt_map_nothing(current->mem, vvar_page, VVAR_PAGES, P_READ)) < 0)
         goto beyond_hope;
     mem_pt(current->mem, vvar_page)->data->name = "[vvar]";
 
     // STACK TIME!
 
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
     // ARM64: stack near top of 48-bit address space
 #if ISH_MAC_OPT
     if ((err = pt_map_nothing(current->mem, STACK_INIT_PAGE + 1 - STACK_INIT_PAGES, STACK_INIT_PAGES,
@@ -389,6 +389,8 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
 
 #if defined(GUEST_ARM64)
     addr_t platform_addr = sp = copy_string(sp, "aarch64");
+#elif defined(GUEST_X86_64)
+    addr_t platform_addr = sp = copy_string(sp, "x86_64");
 #else
     addr_t platform_addr = sp = copy_string(sp, "i686");
 #endif
@@ -407,12 +409,14 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
 
     // declare elf aux now so we can know how big it is
     struct aux_ent aux[] = {
-#if !defined(GUEST_ARM64)
+#if !defined(GUEST_64BIT)
         {AX_SYSINFO, vdso_entry},
 #endif
         {AX_SYSINFO_EHDR, current->mm->vdso},
 #if defined(GUEST_ARM64)
         {AX_HWCAP, 0x11f}, // FP|ASIMD|EVTSTRM|AES|PMULL|ATOMICS — AES+PMULL enables ring's gcm_ghash_clmul (64-bit CLMUL) path
+#elif defined(GUEST_X86_64)
+        {AX_HWCAP, 0x07808111}, // CPUID.1:EDX, see emu/arch/x86/cpuid.h
 #else
         {AX_HWCAP, 0x00000000}, // suck that
 #endif
@@ -443,7 +447,7 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     addr_t p = sp;
 
     // argc
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
     {uint64_t argc64 = argv.count; if (user_put(p, argc64)) return _EFAULT;}
 #else
     if (user_put(p, argv.count))
@@ -454,7 +458,7 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     // argv
     size_t argc = argv.count;
     while (argc-- > 0) {
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
         {uint64_t ptr64 = argv_addr; if (user_put(p, ptr64)) return _EFAULT;}
 #else
         if (user_put(p, argv_addr))
@@ -468,7 +472,7 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     // envp
     size_t envc = envp.count;
     while (envc-- > 0) {
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
         {uint64_t ptr64 = envp_addr; if (user_put(p, ptr64)) return _EFAULT;}
 #else
         if (user_put(p, envp_addr))
@@ -520,10 +524,21 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
             (void)map_err; // guard pages are best-effort
         }
     }
+#elif defined(GUEST_X86_64)
+    memset(current->cpu.regs, 0, sizeof(current->cpu.regs));
+    current->cpu.rsp = sp;
+    current->cpu.rip = entry;
+    current->cpu.tls_ptr = 0;
+    current->cpu.gs_base = 0;
+    current->cpu.fcw = 0x37f;
+    current->cpu.mxcsr = 0x1f80;
+    collapse_flags(&current->cpu);
+    current->cpu.eflags = 0;
 #else
     current->cpu.esp = sp;
     current->cpu.eip = entry;
     current->cpu.fcw = 0x37f;
+    current->cpu.mxcsr = 0x1f80;
 
     // This code was written when I discovered that the glibc entry point
     // interprets edx as the address of a function to call on exit, as
@@ -761,7 +776,8 @@ int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) 
         if (action->handler != SIG_IGN_)
             action->handler = SIG_DFL_;
     }
-    current->sighand->altstack = 0;
+    current->altstack = 0;
+    current->altstack_size = 0;
     unlock(&current->sighand->lock);
 
     current->did_exec = true;
@@ -796,7 +812,7 @@ static ssize_t user_read_string_array(addr_t addr, char *buf, size_t max) {
     size_t i = 0;
     size_t p = 0;
     for (;;) {
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
         uint64_t str_addr64;
         if (user_get(addr + i * ELF_PTR_SIZE, str_addr64))
             return _EFAULT;
@@ -1175,8 +1191,21 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
     // (/usr/local/bin/ffmpeg) is routinely absent, and offloading it is how a
     // bare `ffmpeg` reaches the native build at all.
     if (native_path && offload_is_generic && guest_file_is_shebang_script(filename)) {
-        printk("native_offload: %s is a #! script, running it as one\n", filename);
+        // a guest target is usually that script itself (/usr/local/bin/ffmpeg)
+        if (strncmp(native_path, NATIVE_OFFLOAD_GUEST_PREFIX, strlen(NATIVE_OFFLOAD_GUEST_PREFIX)) != 0)
+            printk("native_offload: %s is a #! script, running it as one\n", filename);
         native_path = NULL;
+    }
+    if (native_path && strncmp(native_path, NATIVE_OFFLOAD_GUEST_PREFIX,
+                               strlen(NATIVE_OFFLOAD_GUEST_PREFIX)) == 0) {
+        const char *target = native_path + strlen(NATIVE_OFFLOAD_GUEST_PREFIX);
+        native_path = NULL;
+        if (strcmp(target, filename) != 0) {
+            err = do_execve(target, argc, argv, envp);
+            if (err != _ENOENT)
+                goto err_free_envp;
+            printk("native_offload: %s: no %s, running the guest's own file\n", filename, target);
+        }
     }
     if (native_path) {
         // native_offload_exec calls do_exit() on success, which unwinds via

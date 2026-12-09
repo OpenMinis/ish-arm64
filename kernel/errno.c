@@ -94,7 +94,12 @@ int err_map(int err) {
         ERRCASE(EDQUOT)
     }
 #undef ERRCASE
-    printk("unknown error %d\n", err);
+#if EWOULDBLOCK != EAGAIN
+    // Windows: Winsock's WSAEWOULDBLOCK becomes EWOULDBLOCK (140), not EAGAIN
+    if (err == EWOULDBLOCK)
+        return _EAGAIN;
+#endif
+    printk_first(16, "unknown error %d\n", err);
     return -(err | 0x1000);
 }
 

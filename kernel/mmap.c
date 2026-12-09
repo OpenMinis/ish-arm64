@@ -43,9 +43,15 @@ static _Atomic uint64_t ish_mem_stamp_ms;
 #define ISH_MEM_STALE_MS 2000
 
 static uint64_t ish_monotonic_ms(void) {
+#ifdef _WIN32
+    // asked on every anonymous mmap: the tick count is enough for seconds,
+    // and QueryPerformanceCounter costs ~4us in a nested VM
+    return px_uptime_ms();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+#endif
 }
 
 bool ish_footprint_mode(void) {
@@ -80,6 +86,8 @@ void ish_set_memory_status(uint64_t limit_bytes, uint64_t avail_bytes, bool pres
                pressure_critical ? " [OS pressure critical]" : "");
 }
 
+void (*ish_mem_braked_hook)(void) = NULL;
+
 bool ish_mem_commit_ok(uint64_t bytes) {
     uint64_t stamp = atomic_load(&ish_mem_stamp_ms);
     if (stamp == 0)
@@ -92,7 +100,11 @@ bool ish_mem_commit_ok(uint64_t bytes) {
         return false;
     if (ish_monotonic_ms() - stamp > ISH_MEM_STALE_MS)
         return false;  // dead sampler fails closed
-    return atomic_load(&ish_mem_state_v) == ISH_MEM_OK;
+    if (atomic_load(&ish_mem_state_v) == ISH_MEM_OK)
+        return true;
+    if (ish_mem_braked_hook != NULL)
+        ish_mem_braked_hook();
+    return false;
 }
 
 // Check-and-add under the runtime limit. CAS loop rather than fetch_add so a
@@ -201,7 +213,7 @@ static void anon_limit_report(const char *where, long requested_pages) {
         uint64_t limit = atomic_load(&ish_mem_limit_v);
         uint64_t avail = atomic_load(&ish_mem_avail_v);
         bool stale = now - atomic_load(&ish_mem_stamp_ms) > ISH_MEM_STALE_MS;
-        printk("mmap: memory brake refused %s — requested %ld pages, app footprint "
+        ish_printk_notice("mmap: memory brake refused %s — requested %ld pages, app footprint "
                "%lu MB / limit %lu MB (avail %lu MB)%s. Failing the guest allocation "
                "to keep the app below the jetsam line.\n",
                where, requested_pages,
@@ -224,7 +236,7 @@ static void anon_limit_report(const char *where, long requested_pages) {
     // the real footprint by 4x on a 16KB-page device and made the previous log
     // line agree with a cap that was itself wrong.
     long kb_per_page = (long)getpagesize() / 1024;
-    printk("mmap: anonymous page cap reached in %s — in use %ld pages (%ld MB host), "
+    ish_printk_notice("mmap: anonymous page cap reached in %s — in use %ld pages (%ld MB host), "
            "requested %ld pages (%ld MB host), cap %ld pages (%ld MB host, "
            "ceiling %ld MB host). Failing the guest allocation instead of "
            "letting the host app be killed by jetsam.\n",
@@ -267,7 +279,16 @@ struct mm *mm_copy(struct mm *mm) {
     mem_init(&new_mm->mem);
     fd_retain(new_mm->exefile);
     write_wrlock(&mm->mem.lock);
+#if defined(_WIN32) && defined(GUEST_X86_64)
+    // the parent's threads in a hypervisor VM don't hold the lock: they stop
+    // too, for the child to get the memory of one moment
+    extern void vm_hold(struct mmu *mmu, bool hold);   // asbestos/guest-x86_64/vm.c
+    vm_hold(&mm->mem.mmu, true);
+#endif
     pt_copy_on_write(&mm->mem, &new_mm->mem, 0, MEM_PAGES);
+#if defined(_WIN32) && defined(GUEST_X86_64)
+    vm_hold(&mm->mem.mmu, false);
+#endif
     write_wrunlock(&mm->mem.lock);
     return new_mm;
 }
@@ -334,7 +355,7 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
         if (PGOFFSET(addr) != 0)
             return _EINVAL;
         page = PAGE(addr);
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
         // Reject hints that would overlap the stack region in low 4GB
         // or exceed the 48-bit user address limit.
         // Hints within low 4GB (up to the stack) are unchanged — V8
@@ -375,7 +396,7 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
 #endif
     }
     if (addr == 0) {
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
         // V8 reserves its heap cage with:
         //     mmap(NULL, chunk_size, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
         //     (typical chunk_size: 128MB, reserved before mprotect'ing
@@ -420,7 +441,7 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
         // PROT_NONE mappings (guard regions) don't consume real memory,
         // so don't count them against the anonymous page limit.
         bool is_prot_none = !(prot & P_READ) && !(prot & P_WRITE) && !(prot & P_EXEC);
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
         if ((flags & MMAP_NORESERVE) && pages > 0x10000) {
             pages_t align_pages = pages;
             if (align_pages > 0x40000) align_pages = 0x40000;
@@ -513,7 +534,7 @@ addr_t sys_mmap2(addr_t addr, dword_t len, dword_t prot, dword_t flags, fd_t fd_
     return mmap_common(addr, len, prot, flags, fd_no, offset << PAGE_BITS);
 }
 
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
 // ARM64 mmap syscall: offset is passed directly (not shifted like mmap2)
 // and takes 6 direct arguments (not a pointer to a struct like x86 mmap)
 addr_t sys_mmap64(addr_t addr, addr_t len, dword_t prot, dword_t flags, fd_t fd_no, qword_t offset) {
@@ -546,9 +567,17 @@ addr_t sys_mmap(addr_t args_addr) {
 // Diagnostic (ISH_VMA_TRACE=1): log munmap/madvise/mprotect that touch a
 // file-backed mapping. Used to track how guest runtimes reclaim file-backed
 // regions (e.g. bun MADV_DONTNEED'ing its embedded bytecode cache).
+// the tracing switches, looked up once: getenv is slow on Windows, and these
+// are asked on every munmap, mprotect and madvise
+static bool trace_env(const char *name, int *cached) {
+    if (*cached < 0)
+        *cached = getenv(name) != NULL;
+    return *cached;
+}
+static int vma_trace_on = -1, prot_trace_on = -1;
+
 static int vma_trace_hits_file(addr_t addr, addr_t len) {
-    extern char *getenv(const char *);
-    if (!getenv("ISH_VMA_TRACE")) return 0;
+    if (!trace_env("ISH_VMA_TRACE", &vma_trace_on)) return 0;
     addr_t end = addr + len;
     int found = 0;
     read_wrlock(&current->mem->lock);
@@ -567,7 +596,7 @@ int_t sys_munmap(addr_t addr, addr_t len) {
     if (vma_trace_hits_file(addr, len))
         fprintf(stderr, "[vma] munmap(0x%llx, 0x%llx) [file-backed] pid=%d\n",
                 (unsigned long long)addr, (unsigned long long)len, current->pid);
-    if (getenv("ISH_PROT_TRACE")) {
+    if (trace_env("ISH_PROT_TRACE", &prot_trace_on)) {
         addr_t end = addr + len;
         if (end > 0xed000000ULL && addr < 0xf0000000ULL) {
             fprintf(stderr, "[PROT_TRACE] munmap(0x%llx, 0x%llx)\n",
@@ -636,7 +665,7 @@ addr_t sys_mremap(addr_t addr, dword_t old_len, dword_t new_len, dword_t flags) 
 
 int_t sys_mprotect(addr_t addr, addr_t len, int_t prot) {
     STRACE("mprotect(0x%llx, 0x%llx, 0x%x)", (unsigned long long)addr, (unsigned long long)len, prot);
-    if (getenv("ISH_PROT_TRACE")) {
+    if (trace_env("ISH_PROT_TRACE", &prot_trace_on)) {
         // Trace mprotect that touches the node binary range (V8 codespace candidate).
         addr_t end = addr + len;
         if (end > 0xed000000ULL && addr < 0xf0000000ULL) {

@@ -6,7 +6,7 @@ option('engine', type: 'combo', choices: ['asbestos', 'unicorn'], value: 'asbest
 option('kernel', type: 'combo', choices: ['ish', 'linux'], value: 'ish')
 option('kconfig', type: 'array', value: [])
 
-option('guest_arch', type: 'combo', choices: ['x86', 'arm64'], value: 'x86',
+option('guest_arch', type: 'combo', choices: ['x86', 'arm64', 'x86_64'], value: 'x86',
        description: 'Guest architecture to emulate')
 
 option('vdso_c_args', type: 'string', value: '')
@@ -23,8 +23,14 @@ option('offload_test_prebuilt', type: 'boolean', value: false,
 # Native JIT for the ARM64 guest on Apple arm64 hosts (MAP_JIT on macOS, a
 # dual mapping on iOS). Off by default; ISH_JIT=0 disables it at run time.
 option('jit', type: 'boolean', value: false,
-       description: 'Build the ARM64 guest with the native JIT.')
+       description: 'Build with the native JIT (ARM64 guest on Apple arm64; x86 guest on x86_64).')
 option('jit_emit', type: 'boolean', value: true,
        description: 'With jit: translate at run time (needs executable memory). false runs only AOT images linked into the target.')
 option('cli_aot', type: 'array', value: [],
        description: 'AOT images (aot_<name>.S from tools/jit_aot/gen.py) to link into the ish CLI executable only; needs jit.')
+option('agent_harness', type: 'boolean', value: false,
+       description: 'Build ish-agent-harness (tests/agent): the CLI plus env-driven host hooks for agent-runtime tests.')
+option('cli', type: 'feature', value: 'auto',
+       description: 'Build the ish CLI executable. auto: only for native (non-cross) builds; enable for cross builds that run on a desktop host (tools/cross/macos-x86_64.ini).')
+option('commit', type: 'string', value: '',
+       description: 'Windows: the commit ish.exe --serve reports in ready (default: git rev-parse HEAD, if a checkout).')

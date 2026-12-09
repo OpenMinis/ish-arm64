@@ -4,10 +4,12 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <stdatomic.h>
+#include "util/timer.h"
 #include "debug.h"
 #include "kernel/calls.h"
 #include "emu/interrupt.h"
 #include "util/signpost.h"
+#include "kernel/sctimes.h"
 #include "kernel/memory.h"
 #include "kernel/mm.h"
 #include "kernel/signal.h"
@@ -38,6 +40,9 @@ dword_t syscall_success_stub(void) {
 
 // Syscall table is defined in arch-specific files (kernel/arch/*/calls.c)
 extern syscall_t syscall_table[];
+#ifdef _WIN32
+uint64_t state_dump_now_ms(void);
+#endif
 extern size_t syscall_table_size;
 
 void dump_stack(int lines);
@@ -58,8 +63,86 @@ __thread volatile int jit_crash_count = 0;
 
 static _Atomic(ish_timer_tick_hook_t) g_timer_tick_hook = NULL;
 
+bool ish_timer_tick_hook_set(void) {
+    return atomic_load_explicit(&g_timer_tick_hook, memory_order_acquire) != NULL;
+}
+
 void ish_set_timer_tick_hook(ish_timer_tick_hook_t hook) {
     atomic_store_explicit(&g_timer_tick_hook, hook, memory_order_release);
+}
+
+// A program that catches SIGILL or SIGSEGV and returns to the instruction that
+// raised it traps again at once: .NET capturing a thread's context did that
+// tens of thousands of times a second, ten log lines each (13 GB in eleven
+// minutes). A thread's first trap at a place is logged in full, then a line a
+// second at most says how many more there were. TRAP_LOOP traps at one place
+// within TRAP_LOOP_MS is a loop the program won't leave: its process is killed.
+#define TRAP_LOOP 10000
+#define TRAP_LOOP_MS 10000
+enum trap_verdict { TRAP_LOG, TRAP_QUIET, TRAP_KILL };
+struct trap_run {
+    pid_t_ pid;
+    int sig;
+    addr_t ip, addr;
+    unsigned count; // since start_ms
+    unsigned long quiet; // not logged yet
+    uint64_t start_ms, said_ms;
+};
+static __thread struct trap_run trap_run;
+
+static uint64_t trap_now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void trap_run_said(struct trap_run *t, uint64_t now) {
+    if (t->quiet > 0)
+        printk("%d(%s) %lu more of signal %d at 0x%llx (address 0x%llx) not logged\n", t->pid, current->comm,
+               t->quiet, t->sig, (unsigned long long) t->ip, (unsigned long long) t->addr);
+    t->quiet = 0;
+    t->said_ms = now;
+}
+
+static enum trap_verdict trap_seen(int sig, addr_t ip, addr_t addr) {
+    struct trap_run *t = &trap_run;
+    uint64_t now = trap_now_ms();
+    if (t->pid != current->pid || t->sig != sig || t->ip != ip || t->addr != addr) {
+        if (t->pid == current->pid)
+            trap_run_said(t, now);
+        *t = (struct trap_run) {.pid = current->pid, .sig = sig, .ip = ip, .addr = addr,
+                .count = 1, .start_ms = now, .said_ms = now};
+        return TRAP_LOG;
+    }
+    if (now - t->start_ms >= TRAP_LOOP_MS) {
+        t->start_ms = now;
+        t->count = 0;
+    }
+    if (++t->count >= TRAP_LOOP) {
+        trap_run_said(t, now);
+        printk("%d(%s) trapped %u times in %llums at 0x%llx (signal %d): a loop it won't leave, killing it\n",
+               current->pid, current->comm, t->count, (unsigned long long) (now - t->start_ms),
+               (unsigned long long) ip, sig);
+        t->count = 0;
+        t->start_ms = now;
+        return TRAP_KILL;
+    }
+    t->quiet++;
+    if (now - t->said_ms >= 1000)
+        trap_run_said(t, now);
+    return TRAP_QUIET;
+}
+
+// A program that keeps calling a syscall we lack logged a line on every call:
+// log each number once.
+static void syscall_unhandled(unsigned num, const char *what) {
+    static _Atomic uint32_t seen[1024 / 32];
+    if (num < 1024) {
+        uint32_t bit = 1u << (num % 32);
+        if (atomic_fetch_or(&seen[num / 32], bit) & bit)
+            return;
+    }
+    printk("%d(%s) %s syscall %d\n", current->pid, current->comm, what, num);
 }
 
 #ifdef GUEST_ARM64
@@ -88,20 +171,163 @@ void handle_interrupt(int interrupt) {
     struct cpu_state *cpu = &current->cpu;
     if (interrupt == INT_SYSCALL) {
         ISH_SIGNPOST_SCOPE_BEGIN(syscall, "syscall", _sc_spid);
-#if defined(GUEST_X86) || !defined(GUEST_ARM64)
+#if defined(GUEST_X86_64)
+        // x86_64: number in rax, args in rdi, rsi, rdx, r10, r8, r9, result
+        // in rax. `syscall` already advanced rip past itself (2 bytes, the
+        // same rewind as int $0x80).
+        unsigned syscall_num = cpu->rax;
+        current->syscall_restart_num = syscall_num;
+        current->syscall_restart_arg0 = cpu->rdi;
+        current->syscall_restart_pc = cpu->rip;
+        current->syscall_restartable = false;
+        if (syscall_num >= syscall_table_size || syscall_table[syscall_num] == NULL) {
+            syscall_unhandled(syscall_num, "missing");
+            cpu->rax = (uint64_t) (int64_t) _ENOSYS;
+        } else {
+            if (syscall_table[syscall_num] == (syscall_t) syscall_stub) {
+                syscall_unhandled(syscall_num, "stub");
+            }
+            STRACE("%d call %-3d ", current->pid, syscall_num);
+            static int systrace = -1;
+            if (systrace == -1) { const char *e = getenv("ISH_SYSTRACE"); systrace = (e && e[0]=='1') ? 1 : 0; }
+            uint64_t _a0=cpu->rdi,_a1=cpu->rsi,_a2=cpu->rdx,_a3=cpu->r10,_a4=cpu->r8,_a5=cpu->r9;
+#ifdef _WIN32
+            // For the guest snapshot (state_dump.c): what this task is in.
+            current->sc_nr = syscall_num;
+            current->sc_args[0] = _a0; current->sc_args[1] = _a1; current->sc_args[2] = _a2;
+            current->sc_args[3] = _a3; current->sc_args[4] = _a4; current->sc_args[5] = _a5;
+            current->sc_since_ms = state_dump_now_ms();
+            current->sc_active = true;
+#endif
+            struct timespec _t0; if (systrace) clock_gettime(CLOCK_MONOTONIC, &_t0);
+            struct sct_mark _sct;
+            bool sct = sctimes_enabled();
+            if (sct)
+                sctimes_begin(&_sct);
+            int64_t result = syscall_table[syscall_num](_a0, _a1, _a2, _a3, _a4, _a5);
+#ifdef _WIN32
+            current->sc_active = false;
+#endif
+            if (sct)
+                sctimes_end(&_sct, syscall_num);
+            STRACE(" = 0x%llx\n", (unsigned long long) result);
+            if (systrace)
+                fprintf(stderr, "[sc] %ld.%06ld pid=%d n=%d(%llx,%llx,%llx,%llx,%llx,%llx) = 0x%llx\n",
+                        (long)_t0.tv_sec, _t0.tv_nsec/1000, current->pid, syscall_num,
+                        (unsigned long long)_a0,(unsigned long long)_a1,(unsigned long long)_a2,
+                        (unsigned long long)_a3,(unsigned long long)_a4,(unsigned long long)_a5,
+                        (unsigned long long)result);
+            // Restartable when Linux returns -ERESTARTSYS from it: receive_signals()
+            // re-executes it after a SA_RESTART handler or no handler at all. The
+            // rest are -ERESTARTNOHAND or timed and surface EINTR to any handler:
+            // poll/select/epoll_wait, nanosleep, sigsuspend, a timed futex wait.
+            if ((int32_t) (uint32_t) result == _EINTR) {
+                switch (syscall_num) {
+                    case 202: // futex: only an untimed wait
+                        current->syscall_restartable = _a3 == 0;
+                        break;
+                    case 0:   // read
+                    case 1:   // write
+                    case 19:  // readv
+                    case 20:  // writev
+                    case 61:  // wait4
+                    case 247: // waitid
+                    case 43:  // accept
+                    case 288: // accept4
+                    case 44:  // sendto
+                    case 45:  // recvfrom
+                    case 46:  // sendmsg
+                    case 47:  // recvmsg
+                        current->syscall_restartable = true;
+                        break;
+                }
+            }
+            // rt_sigreturn restored rax with the rest of the registers
+            if (syscall_num != 15) {
+                // As on arm64: most syscalls return a 32-bit value, so a
+                // 32-bit errno with a zero top half gets sign-extended.
+                uint32_t low32 = (uint32_t) result;
+                if ((result >> 32) == 0 && (int32_t) low32 >= -4095 && (int32_t) low32 < 0)
+                    cpu->rax = (uint64_t) (int64_t) (int32_t) low32;
+                else
+                    cpu->rax = (uint64_t) result;
+            }
+        }
+        if (current->exiting || current->group == NULL)
+            pthread_exit(NULL);
+        atomic_fetch_add(&current->group->syscall_count, 1);
+        // Blocking calls that return and retry don't count as progress.
+        switch (syscall_num) {
+            case 202: case 232: case 281: case 61: case 35: case 230:
+            case 7: case 271: case 23: case 270: case 34: case 130:
+                break;
+            default: {
+                uint64_t now = coarse_now_ns();
+                current->last_unblocked_ns = now;
+                atomic_store_explicit(&current->group->last_progress_ns, now,
+                                      memory_order_relaxed);
+            }
+        }
+        if (current->group->doing_group_exit)
+            do_exit(current->group->group_exit_code);
+#elif defined(GUEST_X86) || !defined(GUEST_ARM64)
         // x86: syscall number in eax, args in ebx, ecx, edx, esi, edi, ebp
         unsigned syscall_num = cpu->eax;
+        // Snapshot for SA_RESTART: the return value overwrites eax (the
+        // number); the args survive. `int $0x80` already advanced eip past
+        // itself, so the rewind is eip -= 2 (see receive_signals).
+        current->syscall_restart_num = syscall_num;
+        current->syscall_restart_arg0 = cpu->ebx;
+        current->syscall_restart_pc = cpu->eip;
+        current->syscall_restartable = false;
         if (syscall_num >= syscall_table_size || syscall_table[syscall_num] == NULL) {
-            printk("%d(%s) missing syscall %d\n", current->pid, current->comm, syscall_num);
+            syscall_unhandled(syscall_num, "missing");
             cpu->eax = _ENOSYS;
         } else {
             if (syscall_table[syscall_num] == (syscall_t) syscall_stub) {
-                printk("%d(%s) stub syscall %d\n", current->pid, current->comm, syscall_num);
+                syscall_unhandled(syscall_num, "stub");
             }
             STRACE("%d call %-3d ", current->pid, syscall_num);
+            static int systrace = -1;
+            if (systrace == -1) { const char *e = getenv("ISH_SYSTRACE"); systrace = (e && e[0]=='1') ? 1 : 0; }
+            dword_t _a0=cpu->ebx,_a1=cpu->ecx,_a2=cpu->edx,_a3=cpu->esi,_a4=cpu->edi,_a5=cpu->ebp;
+            struct timespec _t0; if (systrace) clock_gettime(CLOCK_MONOTONIC, &_t0);
             int result = syscall_table[syscall_num](cpu->ebx, cpu->ecx, cpu->edx, cpu->esi, cpu->edi, cpu->ebp);
             STRACE(" = 0x%x\n", result);
+            if (systrace)
+                fprintf(stderr, "[sc] %ld.%06ld pid=%d n=%d(%x,%x,%x,%x,%x,%x) = 0x%x\n",
+                        (long)_t0.tv_sec, _t0.tv_nsec/1000, current->pid, syscall_num,
+                        _a0, _a1, _a2, _a3, _a4, _a5, result);
+            // Same restartable set as arm64: calls that re-run correctly with
+            // the same args. Timed sleeps keep returning EINTR.
+            if (result == _EINTR) {
+                switch (syscall_num) {
+                    case 240: // futex
+                    case 256: // epoll_wait
+                    case 319: // epoll_pwait
+                    case 3:   // read
+                    case 4:   // write
+                        current->syscall_restartable = true;
+                        break;
+                }
+            }
             cpu->eax = result;
+        }
+        // See the arm64 branch: the syscall may have left this thread orphaned.
+        if (current->exiting || current->group == NULL)
+            pthread_exit(NULL);
+        atomic_fetch_add(&current->group->syscall_count, 1);
+        // Blocking calls that return and retry don't count as progress.
+        switch (syscall_num) {
+            case 240: case 256: case 319: case 168: case 309: case 142:
+            case 308: case 284: case 114: case 7: case 162: case 267:
+                break;
+            default: {
+                uint64_t now = coarse_now_ns();
+                current->last_unblocked_ns = now;
+                atomic_store_explicit(&current->group->last_progress_ns, now,
+                                      memory_order_relaxed);
+            }
         }
         if (current->group->doing_group_exit)
             do_exit(current->group->group_exit_code);
@@ -156,11 +382,11 @@ void handle_interrupt(int interrupt) {
         } else {
             // === SLOW PATH: Full syscall ===
             if (syscall_num >= syscall_table_size || syscall_table[syscall_num] == NULL) {
-                printk("%d(%s) missing syscall %d\n", current->pid, current->comm, syscall_num);
+                syscall_unhandled(syscall_num, "missing");
                 cpu->regs[0] = (uint64_t)(int64_t)(int32_t)_ENOSYS;
             } else {
                 if (syscall_table[syscall_num] == (syscall_t) syscall_stub) {
-                    printk("%d(%s) stub syscall %d\n", current->pid, current->comm, syscall_num);
+                    syscall_unhandled(syscall_num, "stub");
                 }
                 STRACE("%d call %-3d ", current->pid, syscall_num);
                 // env-gated full syscall trace for golden-diff vs native strace.
@@ -281,9 +507,7 @@ void handle_interrupt(int interrupt) {
         // don't represent real forward progress.
         if (syscall_num != 22 && syscall_num != 73 && syscall_num != 95 &&
             syscall_num != 98 && syscall_num != 101) {
-            struct timespec _ts;
-            clock_gettime(CLOCK_MONOTONIC, &_ts);
-            uint64_t now = (uint64_t)_ts.tv_sec * 1000000000ULL + _ts.tv_nsec;
+            uint64_t now = coarse_now_ns();
             current->last_unblocked_ns = now;
             atomic_store_explicit(&current->group->last_progress_ns, now,
                                   memory_order_relaxed);
@@ -1128,6 +1352,14 @@ void handle_interrupt(int interrupt) {
                 dump_stack(8);
                 dump_maps();
             }
+            int segv = SIGSEGV_;
+#if defined(GUEST_X86_64)
+            if (trap_seen(SIGSEGV_, cpu->rip, cpu->segfault_addr) == TRAP_KILL)
+                segv = SIGKILL_;
+#elif !defined(GUEST_ARM64)
+            if (trap_seen(SIGSEGV_, cpu->eip, cpu->segfault_addr) == TRAP_KILL)
+                segv = SIGKILL_;
+#endif
 #ifdef GUEST_ARM64
             gpf_use_precise_pc(cpu);
             // [T-ish-stuck-pc-guest-handler] This fault is going to a SIGSEGV
@@ -1151,44 +1383,52 @@ void handle_interrupt(int interrupt) {
                     stuck_pc_count = 0;
             }
 #endif
-            deliver_signal(current, SIGSEGV_, info);
+            deliver_signal(current, segv, info);
         }
 #ifdef GUEST_ARM64
         gpf_handled:;
         gpf_use_precise_pc(cpu);
 #endif
     } else if (interrupt == INT_UNDEFINED) {
-#if defined(GUEST_X86) || !defined(GUEST_ARM64)
-        printk("%d illegal instruction at 0x%x: ", current->pid, cpu->eip);
-        for (int i = 0; i < 8; i++) {
-            uint8_t b;
-            if (user_get(cpu->eip + i, b))
-                break;
-            printk("%02x ", b);
-        }
+#if defined(GUEST_X86_64)
+        addr_t ill_ip = cpu->rip;
+#elif defined(GUEST_X86) || !defined(GUEST_ARM64)
+        addr_t ill_ip = cpu->eip;
 #elif defined(GUEST_ARM64)
-        {
-            uint32_t ill_insn = 0;
-            for (int i = 0; i < 4; i++) {
-                uint8_t b;
-                if (user_get(cpu->pc + i, b))
-                    break;
-                ill_insn |= (uint32_t)b << (i * 8);
-            }
-            printk("%d illegal instruction at 0x%llx: insn=0x%08x\n", current->pid, (unsigned long long)cpu->pc, ill_insn);
-        }
+        addr_t ill_ip = cpu->pc;
 #endif
-        printk("\n");
-        dump_stack(8);
+        enum trap_verdict verdict = trap_seen(SIGILL_, ill_ip, ill_ip);
+        if (verdict == TRAP_LOG) {
+#if defined(GUEST_X86) || !defined(GUEST_ARM64)
+            printk("%d(%s) illegal instruction at 0x%llx: ", current->pid, current->comm,
+                   (unsigned long long) ill_ip);
+            for (int i = 0; i < 8; i++) {
+                uint8_t b;
+                if (user_get(ill_ip + i, b))
+                    break;
+                printk("%02x ", b);
+            }
+#elif defined(GUEST_ARM64)
+            {
+                uint32_t ill_insn = 0;
+                for (int i = 0; i < 4; i++) {
+                    uint8_t b;
+                    if (user_get(cpu->pc + i, b))
+                        break;
+                    ill_insn |= (uint32_t)b << (i * 8);
+                }
+                printk("%d(%s) illegal instruction at 0x%llx: insn=0x%08x\n", current->pid, current->comm,
+                       (unsigned long long)cpu->pc, ill_insn);
+            }
+#endif
+            printk("\n");
+            dump_stack(8);
+        }
         struct siginfo_ info = {
             .code = SI_KERNEL_,
-#if defined(GUEST_X86) || !defined(GUEST_ARM64)
-            .fault.addr = cpu->eip,
-#elif defined(GUEST_ARM64)
-            .fault.addr = cpu->pc,
-#endif
+            .fault.addr = ill_ip,
         };
-        deliver_signal(current, SIGILL_, info);
+        deliver_signal(current, verdict == TRAP_KILL ? SIGKILL_ : SIGILL_, info);
     } else if (interrupt == INT_BREAKPOINT) {
 #ifdef GUEST_ARM64
         {
@@ -1305,27 +1545,41 @@ void dump_maps(void) {
     free(orig_data);
 }
 
+// eight words a line, leaving out lines that are all zeros
 void dump_mem(addr_t start, uint_t len) {
-    const int width = 8;
-    for (addr_t addr = start; addr < start + len; addr += sizeof(dword_t)) {
-        unsigned from_left = (addr - start) / sizeof(dword_t) % width;
-        if (from_left == 0)
-#ifdef GUEST_ARM64
-            printk("%012llx: ", (unsigned long long)addr);
-#else
-            printk("%08x: ", addr);
-#endif
-        dword_t word;
-        if (user_get(addr, word))
+    enum { width = 8 };
+    for (addr_t line = start; line < start + len; line += width * sizeof(dword_t)) {
+        dword_t words[width];
+        int n = 0;
+        bool zeros = true;
+        for (; n < width && line + n * sizeof(dword_t) < start + len; n++) {
+            if (user_get(line + n * sizeof(dword_t), words[n]))
+                break;
+            zeros = zeros && words[n] == 0;
+        }
+        if (n == 0)
             break;
-        printk("%08x ", word);
-        if (from_left == width - 1)
-            printk("\n");
+        if (zeros)
+            continue;
+#if defined(GUEST_ARM64) || defined(GUEST_X86_64)
+        printk("%012llx: ", (unsigned long long)line);
+#else
+        printk("%08x: ", line);
+#endif
+        for (int i = 0; i < n; i++)
+            printk("%08x ", words[i]);
+        printk("\n");
+        if (n < width)
+            break;
     }
 }
 
 void dump_stack(int lines) {
-#if defined(GUEST_X86) || !defined(GUEST_ARM64)
+#if defined(GUEST_X86_64)
+    printk("stack at %llx, base at %llx, ip at %llx\n", (unsigned long long) current->cpu.rsp,
+           (unsigned long long) current->cpu.rbp, (unsigned long long) current->cpu.rip);
+    dump_mem(current->cpu.rsp, lines * sizeof(dword_t) * 8);
+#elif defined(GUEST_X86) || !defined(GUEST_ARM64)
     printk("stack at %x, base at %x, ip at %x\n", current->cpu.esp, current->cpu.ebp, current->cpu.eip);
     dump_mem(current->cpu.esp, lines * sizeof(dword_t) * 8);
 #elif defined(GUEST_ARM64)

@@ -28,6 +28,8 @@ void do_uname(struct uname *uts) {
     snprintf(uts->version, sizeof(uts->version), "%s %s %s", uname_version, __DATE__, __TIME__);
 #if defined(GUEST_ARM64)
     strcpy(uts->arch, "aarch64");
+#elif defined(GUEST_X86_64)
+    strcpy(uts->arch, "x86_64");
 #else
     strcpy(uts->arch, "i686");
 #endif
@@ -46,16 +48,22 @@ dword_t sys_sethostname(addr_t UNUSED(hostname_addr), dword_t UNUSED(hostname_le
     return _EPERM;
 }
 
-#if __APPLE__
+#if __APPLE__ || defined(_WIN32)
 static uint64_t get_total_ram() {
+#if __APPLE__
     uint64_t total_ram = 0;
     size_t len = sizeof(total_ram);
     sysctlbyname("hw.memsize", &total_ram, &len, NULL, 0);
     return total_ram;
+#else
+    uint64_t total_ram, avail;
+    px_mem_info(&total_ram, &avail);
+    return total_ram;
+#endif
 }
 static void sysinfo_specific(struct sys_info *info) {
     uint64_t total_ram = get_total_ram();
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
     // Cap reported RAM to avoid musl/V8 allocating enormous arenas.
     // Must be consistent with MEMINFO_MAX_RAM in fs/proc/root.c.
     // Go runtime needs ~1.1GB for page summaries; 4GB gives headroom.

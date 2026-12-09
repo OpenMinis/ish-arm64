@@ -43,6 +43,11 @@ struct task {
 
     // locked by sighand->lock
     struct sighand *sighand;
+    // sigaltstack() is per thread on Linux, not per sighand: Go gives every
+    // thread its own signal stack, and sharing one (the last thread's) made
+    // concurrent handlers run on each other's stacks.
+    addr_t altstack;
+    dword_t altstack_size;
     sigset_t_ blocked;
     sigset_t_ pending;
     sigset_t_ waiting; // if nonzero, an ongoing call to sigtimedwait is waiting on these
@@ -58,6 +63,19 @@ struct task {
     // Per-thread pipe for futex_wait wakeup (reused across calls to avoid
     // pipe creation overhead in Go runtime spin loops)
     int futex_pipe[2]; // [0]=read, [1]=write; -1 if not yet created
+    void *sctimes;     // ISH_SYSCALL_TIMES (kernel/sctimes.c)
+#ifdef _WIN32
+    // Windows: an event instead (a pipe there is two loopback sockets, and
+    // every wait a WSAPoll); NULL if not yet created
+    void *futex_wake;
+    // The guest snapshot (kernel/state_dump.c): the syscall this task is in
+    // (x86_64 guest), its arguments, and since when (GetTickCount64 ms).
+    // Written by the task itself at entry and exit, read by the snapshot.
+    bool sc_active;
+    unsigned sc_nr;
+    uint64_t sc_args[6];
+    uint64_t sc_since_ms;
+#endif
     // Timestamp (CLOCK_MONOTONIC ns) of last time blocking became false.
     // Used by deadlock detector to check how long ALL threads have been stuck.
     uint64_t last_unblocked_ns;
@@ -215,6 +233,12 @@ struct tgroup {
     pid_t_ sid, pgid;
     struct list session;
     struct list pgroup;
+#ifdef _WIN32
+    // ish.exe --serve: the command this process descends from, 0 for none.
+    // Set on a command's first process and copied by fork; setsid and being
+    // reparented to init leave it alone, unlike sid and ppid.
+    uint64_t serve_tree;
+#endif
 
     bool stopped;
     cond_t stopped_cond;
@@ -321,12 +345,17 @@ void ish_fork_rate_stats(uint64_t *throttled, uint64_t *bypassed, uint64_t *slee
 // the host is out of thread resources) -- callers must not assume success.
 __attribute__((warn_unused_result))
 int task_start(struct task *task);
+int task_start_first(struct task *task, void (*first)(void *), void *arg);
 void task_run_current(void);
 
 extern void (*exit_hook)(struct task *task, int code);
+// called when init's end has stopped every process and unmounted, just
+// before the host process exits
+extern void (*halt_hook)(void);
 
 typedef int (*ish_timer_tick_hook_t)(void);
 void ish_set_timer_tick_hook(ish_timer_tick_hook_t hook);
+bool ish_timer_tick_hook_set(void);
 
 // [fork-guard] Called in sys_clone before a new task is created.
 // Return 0 to allow the fork, or a negative errno (e.g. _EAGAIN) to deny it;

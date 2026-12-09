@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include "kernel/calls.h"
 #include "util/sync.h"
+#include "util/timer.h"
 #include "fs/path.h"
 #include "util/macopt.h"
 
@@ -86,11 +87,9 @@ static inline uint32_t path_hash(const char *str) {
     return hash;
 }
 
-// Get current time in nanoseconds
+// Get current time in nanoseconds (a cache age: the coarse clock will do)
 static inline uint64_t get_time_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+    return coarse_now_ns();
 }
 
 // Try to get cached normalized path
@@ -132,65 +131,87 @@ static void path_cache_set(const char *full_path, int flags, const char *normali
     unlock(&path_cache_lock);
 }
 
-#if ISH_MAC_OPT
 // === Component cache ===
 //
-// A walk resolves every component of a path: a readlink to see whether it
-// is a symlink and, for one with more path after it, a stat to see that it
-// is a directory the process may search -- two host calls per component. A
-// directory walk (find, node's fs.readdir + stat) stats thousands of
-// different paths under the same few directories, so the whole-path cache
-// above misses while the components repeat. This cache remembers, per
-// normalized prefix, "not a symlink" and "a directory, searchable by this
-// euid/egid", under the same generation and TTL rules as the path cache.
-
-#define COMP_CACHE_SIZE 2048
-#define COMP_PATH_MAX 192   // longer prefixes are not cached
-#define COMP_NOT_LINK 1     // readlink said: not a symlink
-#define COMP_DIR_OK 2       // ... and a directory with search permission
-
-struct comp_cache_entry {
-    char path[COMP_PATH_MAX];
-    uint64_t timestamp, gen;
-    uid_t_ euid, egid;
-    int kind;
+// The cache above is keyed by whole paths, so a walk over many different files
+// (find, grep -r, an import searching sys.path) never hits it, and then every
+// component of every path costs a fakefs readlink (a meta.db transaction) and
+// every directory on the way a stat on top (another one, and a host stat):
+// some 16 transactions for one lstat deep in /usr/lib. This caches what the
+// walk learns about each normalized prefix on fakefs: a symlink and its
+// target, a directory and the mode and owner its search check needs, or
+// something that is neither. Same rules as above: the namespace generation
+// (bumped by every mutation that can change these, and chmod/chown) and the
+// TTL for what happens behind the kernel's back (bind mounts). Failures are
+// never cached.
+#define DC_SIZE 4096
+#define DC_KEY 240
+#define DC_TARGET 200
+enum { DC_EMPTY, DC_SYMLINK, DC_DIR, DC_FILE, DC_NOTLINK };   // NOTLINK: exists, type not looked at
+struct dentry_cache_entry {
+    uint64_t gen, stamp;
+    uint32_t hash;
+    uint16_t kind, target_len;
+    dword_t mode, uid, gid;
+    char key[DC_KEY];
+    char target[DC_TARGET];
 };
-static struct comp_cache_entry comp_cache[COMP_CACHE_SIZE];
-static lock_t comp_cache_lock = LOCK_INITIALIZER;
+static struct dentry_cache_entry dentry_cache[DC_SIZE];
+static lock_t dentry_cache_lock = LOCK_INITIALIZER;
+static _Atomic uint64_t dc_hits, dc_misses;
 
-static int comp_cache_get(const char *path, uint64_t gen) {
-    if (strlen(path) >= COMP_PATH_MAX)
-        return 0;
-    struct comp_cache_entry *e = &comp_cache[path_hash(path) % COMP_CACHE_SIZE];
+void dentry_cache_stats(uint64_t out[2]) {
+    out[0] = atomic_load(&dc_hits);
+    out[1] = atomic_load(&dc_misses);
+}
+
+static bool dentry_cache_get(const char *key, uint64_t gen, struct dentry_cache_entry *out) {
+    size_t len = strlen(key);
+    if (len >= DC_KEY)
+        return false;
+    uint32_t h = path_hash(key);
+    struct dentry_cache_entry *e = &dentry_cache[h % DC_SIZE];
     uint64_t now = get_time_ns();
-    int kind = 0;
-    lock(&comp_cache_lock);
-    if (e->kind && e->gen == gen && now - e->timestamp <= PATH_CACHE_TTL_NS &&
-            e->euid == current->euid && e->egid == current->egid && strcmp(e->path, path) == 0)
-        kind = e->kind;
-    unlock(&comp_cache_lock);
-    return kind;
+    lock(&dentry_cache_lock);
+    bool hit = e->kind != DC_EMPTY && e->hash == h && e->gen == gen && now - e->stamp <= PATH_CACHE_TTL_NS &&
+               strcmp(e->key, key) == 0;
+    if (hit) {
+        out->kind = e->kind;
+        out->mode = e->mode;
+        out->uid = e->uid;
+        out->gid = e->gid;
+        out->target_len = e->target_len;
+        memcpy(out->target, e->target, e->target_len);
+    }
+    unlock(&dentry_cache_lock);
+    atomic_fetch_add_explicit(hit ? &dc_hits : &dc_misses, 1, memory_order_relaxed);
+    return hit;
 }
 
-static void comp_cache_set(const char *path, int kind, uint64_t gen) {
-    if (strlen(path) >= COMP_PATH_MAX)
+static void dentry_cache_set(const char *key, uint64_t gen, int kind, const struct statbuf *stat,
+                             const char *target, size_t target_len) {
+    size_t len = strlen(key);
+    if (len >= DC_KEY || target_len > DC_TARGET)
         return;
-    struct comp_cache_entry *e = &comp_cache[path_hash(path) % COMP_CACHE_SIZE];
-    lock(&comp_cache_lock);
-    strcpy(e->path, path);
-    e->timestamp = get_time_ns();
-    e->gen = gen;
-    e->euid = current->euid;
-    e->egid = current->egid;
+    uint32_t h = path_hash(key);
+    struct dentry_cache_entry *e = &dentry_cache[h % DC_SIZE];
+    uint64_t now = get_time_ns();
+    lock(&dentry_cache_lock);
     e->kind = kind;
-    unlock(&comp_cache_lock);
+    e->hash = h;
+    e->gen = gen;
+    e->stamp = now;
+    memcpy(e->key, key, len + 1);
+    e->mode = stat ? stat->mode : 0;
+    e->uid = stat ? stat->uid : 0;
+    e->gid = stat ? stat->gid : 0;
+    e->target_len = (uint16_t) target_len;
+    if (target_len)
+        memcpy(e->target, target, target_len);
+    unlock(&dentry_cache_lock);
 }
-#endif
 
 static int __path_normalize(const char *at_path, const char *path, char *out, int flags, int levels) {
-#if ISH_MAC_OPT
-    uint64_t gen = path_cache_snapshot();
-#endif
     // you must choose one
     if (flags & N_SYMLINK_FOLLOW)
         assert(!(flags & N_SYMLINK_NOFOLLOW));
@@ -273,25 +294,46 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
             return _ENAMETOOLONG;
 
         if ((flags & N_SYMLINK_FOLLOW) || *p != '\0') {
-#if ISH_MAC_OPT
-            *o = '\0';
-            int known = comp_cache_get(out, gen);
-            if (known == COMP_DIR_OK || (known == COMP_NOT_LINK && *(p - 1) != '/'))
-                continue;
-#endif
             // this buffer is used to store the path that we're readlinking, then
             // if it turns out to point to a symlink it's reused as the buffer
             // passed to the next path_normalize call
             char possible_symlink[MAX_PATH];
             *o = '\0';
             strcpy(possible_symlink, out);
-            struct mount *mount = find_mount_and_trim_path(possible_symlink);
-            assert(path_is_normalized(possible_symlink));
+            // a slash after this component: it must be a directory we may search
+            bool need_dir = *(p - 1) == '/';
+            uint64_t gen = path_cache_snapshot();
+            struct dentry_cache_entry known;
+            bool cached = dentry_cache_get(out, gen, &known) && (known.kind != DC_NOTLINK || !need_dir);
+            // the key, before readlink writes the target over the component
+            char key[DC_KEY];
+            if ((size_t) (o - out) < sizeof(key))
+                memcpy(key, out, o - out + 1);
+            else
+                gen = 0;
+            struct mount *mount = NULL;
             int res = _EINVAL;
-            if (mount->fs->readlink)
-                res = mount->fs->readlink(mount, possible_symlink, c, MAX_PATH - (c - out));
+            if (cached) {
+                if (known.kind == DC_SYMLINK) {
+                    if ((size_t) known.target_len > (size_t) (MAX_PATH - (c - out)))
+                        return _ENAMETOOLONG;
+                    memcpy(c, known.target, known.target_len);
+                    res = known.target_len;
+                }
+            } else {
+                mount = find_mount_and_trim_path(possible_symlink);
+                assert(path_is_normalized(possible_symlink));
+                if (mount->fs->readlink)
+                    res = mount->fs->readlink(mount, possible_symlink, c, MAX_PATH - (c - out));
+                if (mount->fs != &fakefs)
+                    gen = 0;   // procfs (/proc/self) and the like: not for keeping
+            }
             if (res >= 0) {
-                mount_release(mount);
+                if (mount != NULL) {
+                    mount_release(mount);
+                    if (gen != 0)
+                        dentry_cache_set(key, gen, DC_SYMLINK, NULL, c, res);
+                }
                 if (levels >= 5)
                     return _ELOOP;
                 // readlink does not null terminate
@@ -308,29 +350,34 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
                 return __path_normalize(NULL, expanded_path, out, flags, levels + 1);
             }
 
-            // if there's a slash after this component, ensure that if it
-            // exists, it's a directory and that we have execute perms on it
-            if (*(p - 1) == '/') {
+            if (cached) {
+                if (need_dir) {
+                    if (known.kind != DC_DIR)
+                        return _ENOTDIR;
+                    struct statbuf stat = {.mode = known.mode, .uid = known.uid, .gid = known.gid};
+                    int err = access_check(&stat, AC_X);
+                    if (err < 0)
+                        return err;
+                }
+            } else if (need_dir) {
+                // if there's a slash after this component, ensure that if it
+                // exists, it's a directory and that we have execute perms on it
                 struct statbuf stat;
                 int err = mount->fs->stat(mount, possible_symlink, &stat);
                 mount_release(mount);
                 if (err >= 0) {
+                    if (res == _EINVAL && gen != 0)
+                        dentry_cache_set(key, gen, S_ISDIR(stat.mode) ? DC_DIR : DC_FILE, &stat, NULL, 0);
                     if (!S_ISDIR(stat.mode))
                         return _ENOTDIR;
                     err = access_check(&stat, AC_X);
                     if (err < 0)
                         return err;
-#if ISH_MAC_OPT
-                    if (res == _EINVAL)
-                        comp_cache_set(out, COMP_DIR_OK, gen);
-#endif
                 }
             } else {
                 mount_release(mount);
-#if ISH_MAC_OPT
-                if (res == _EINVAL)
-                    comp_cache_set(out, COMP_NOT_LINK, gen);
-#endif
+                if (res == _EINVAL && gen != 0)
+                    dentry_cache_set(key, gen, DC_NOTLINK, NULL, NULL, 0);
             }
         }
     }

@@ -55,7 +55,7 @@ struct msghdr_ {
     int_t msg_flags;
 };
 
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
 // ARM64 Linux uses 64-bit pointers and size_t in msghdr
 struct msghdr64_ {
     uint64_t msg_name;       // void *
@@ -225,6 +225,7 @@ static inline int sock_flags_from_real(int real) {
 #define IP_MULTICAST_LOOP_ 34
 #define IP_ADD_MEMBERSHIP_ 35
 #define IP_DROP_MEMBERSHIP_ 36
+#define IP_MULTICAST_ALL_ 49
 #define TCP_NODELAY_ 1
 #define TCP_MAXSEG_ 2
 #define TCP_KEEPIDLE_ 4

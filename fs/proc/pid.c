@@ -85,9 +85,9 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     uint32_t caught = 0;
     for (int i = 0; i < 32; i++) {
         if (task->sighand->action[i].handler == SIG_IGN_)
-            ignored |= 1l << i;
+            ignored |= 1ull << i;
         else if (task->sighand->action[i].handler != SIG_DFL_)
-            caught |= 1l << i;
+            caught |= 1ull << i;
     }
     proc_printf(buf, "%lu ", (unsigned long) ignored);
     proc_printf(buf, "%lu ", (unsigned long) caught);
@@ -248,7 +248,7 @@ void proc_maps_dump(struct task *task, struct proc_data *buf) {
         } else if (data->fd != NULL) {
             generic_getpath(start_pt->data->fd, path);
         }
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
         proc_printf(buf, "%012llx-%012llx %c%c%c%c %08lx 00:00 %-10d %s\n",
                 (unsigned long long)(start << PAGE_BITS),
                 (unsigned long long)(end << PAGE_BITS),

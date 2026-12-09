@@ -7,9 +7,13 @@
 #if __APPLE__
 #include <malloc/malloc.h>
 #endif
+#include "fs/path.h"
+#include "util/timer.h"
 #include "kernel/calls.h"
 #include "kernel/diag.h"
 #include "kernel/pmu.h"
+#include "kernel/sctimes.h"
+#include "emu/tlb.h"
 #include "kernel/mm.h"
 #include "kernel/futex.h"
 #include "kernel/ptrace.h"
@@ -20,7 +24,7 @@
 #include "asbestos/guest-arm64/jit.h"
 #endif
 
-static void halt_system(void);
+static void halt_system(int status);
 
 // Weak default: overridden by main.c in CLI builds.
 // In iOS/Xcode builds where main.c is not linked into libish.a,
@@ -62,6 +66,7 @@ static bool exit_tgroup(struct task *task) {
 }
 
 void (*exit_hook)(struct task *task, int code) = NULL;
+void (*halt_hook)(void) = NULL;
 
 static struct task *find_new_parent(struct task *task) {
     struct task *new_parent;
@@ -73,6 +78,11 @@ static struct task *find_new_parent(struct task *task) {
 }
 
 noreturn void do_exit(int status) {
+    if (current && sctimes_enabled())
+        sctimes_task_exit(current);
+#ifdef GUEST_X86_64
+    tlb_stats_exit();
+#endif
     /* pid 1 dumps to stderr (the original behaviour). With ISH_PC_HIST_DIR set,
      * EVERY exiting process also dumps its own per-pid histogram file, so a
      * fork'd chain (pip wheel-build subprocesses) is captured whole. */
@@ -86,6 +96,13 @@ noreturn void do_exit(int status) {
     { extern void dump_wx_stats(void);
       static int wx_dumped = 0;
       if (!wx_dumped && current && current->pid == 1) { wx_dumped = 1; dump_wx_stats(); } }
+#if defined(ISH_XJIT) && defined(GUEST_X86_64)
+    // a guest process ending: more are coming, the translation cache pays off
+    if (current && current->pid != 1) {
+        extern void xjit_process_exited(void);
+        xjit_process_exited();
+    }
+#endif
     // If this thread was already marked as leaked by the safety valve,
     // the group leader has finished exiting and the group struct may be
     // freed. Don't touch any shared state — just kill the host thread.
@@ -165,6 +182,12 @@ noreturn void do_exit(int status) {
         close(current->futex_pipe[1]);
         current->futex_pipe[1] = -1;
     }
+#ifdef _WIN32
+    if (current->futex_wake != NULL) {
+        px_wake_free(current->futex_wake);
+        current->futex_wake = NULL;
+    }
+#endif
 
     // sighand must be released below so it can be protected by pids_lock
     // since it can be accessed by other threads
@@ -229,13 +252,15 @@ noreturn void do_exit(int status) {
             // Non-init process with no parent - try to find one
             // This can happen during reparenting or if parent exited first
             parent = pid_get_task(1); // Reparent to init
+            if (parent == leader)
+                parent = NULL;
             if (parent != NULL)
                 leader->parent = parent;
         }
 
         if (parent == NULL) {
             // init died
-            halt_system();
+            halt_system(status);
         } else {
             leader->zombie = true;
             notify(&parent->group->child_exit);
@@ -263,6 +288,13 @@ noreturn void do_exit(int status) {
         struct task *self = current;
         current = NULL;  // Clear before destroy to prevent dangling access
         task_destroy(self);
+    } else if (!current->mm_release_deferred) {
+        // A zombie now: once pids_lock goes, its parent can reap and free it
+        // before this thread's exit has run task_run_tlb_cleanup(), which
+        // reads current for a deferred mm release - there is none here. (It
+        // read freed memory: ish.exe crashed in about 1 of 4 runs of
+        // regress_signal_eintr 3e once that cleanup ran on Windows.)
+        current = NULL;
     }
     unlock(&pids_lock);
 
@@ -347,7 +379,13 @@ noreturn void do_exit_group(int status) {
         // slot (a leaked task is never removed from the pid table) and racing
         // the valve's fdtable_release (sys_epoll_ctl faults on freed members).
         if (max_wait_ms < 1500) max_wait_ms = 1500;
-        int wait_interval_ms = 10;  // Check every 10ms
+        // Windows line: the adaptive look-again interval below stays.
+        // They are usually gone within a millisecond: look again soon at
+        // first, then less and less often, up to every 10ms. (Each look 10ms
+        // apart, 15.6 on Windows, made every program with threads take some
+        // 60-80ms more to exit.)
+        long wait_interval_us = 50;
+        long waited_us = 0;
         int waited_ms = 0;
         int last_remaining = -1;
 
@@ -392,9 +430,12 @@ noreturn void do_exit_group(int status) {
             }
 
             // Sleep a bit to let threads exit
-            struct timespec ts = {0, wait_interval_ms * 1000000L};
+            struct timespec ts = {0, wait_interval_us * 1000L};
             nanosleep(&ts, NULL);
-            waited_ms += wait_interval_ms;
+            waited_us += wait_interval_us;
+            waited_ms = (int) (waited_us / 1000);
+            if (wait_interval_us < 10000)
+                wait_interval_us *= 2;
         }
 
         // Some thread is still in the group after the wait: either stuck
@@ -501,8 +542,14 @@ noreturn void do_exit_group(int status) {
             // 2. TLS destructors run
             // 3. Host malloc/arena cleanup happens
             // 4. Stack unwinding completes (glibc on ARM64)
+#ifndef _WIN32
+            // (Not on Windows: what the threads have left once out of the
+            // group, the key destructors of task.c and vm.c, touches nothing
+            // of the group's, and every program with threads took 50ms more
+            // to exit.)
             struct timespec extra_delay = {0, 50 * 1000000L};  // 50ms for pthread cleanup
             nanosleep(&extra_delay, NULL);
+#endif
 
 #if __APPLE__
             // Force malloc zone cleanup to release thread-specific caches
@@ -533,13 +580,20 @@ static int halt_count_tasks(void) {
 }
 
 // always called from init process, by do_exit with pids_lock held
-static void halt_system(void) {
+static void halt_system(int status) {
+#ifdef _WIN32
+    px_boot_mark("halt");
+#endif
     for (int state = 0; state < 3; state++) {
         int tasks_found = 0;
         for (int i = 2; i < MAX_PID; i++) {
             struct task *task = pid_get_task(i);
-            // The caller can be any thread of init's group, not only pid 1.
-            if (task != NULL && task != current) {
+            // the caller can be another thread of init (see do_exit): not a
+            // task to be killed, and pthread_kill(SIGTERM) on itself would
+            // take the whole host process down with status 143
+            if (task == current)
+                continue;
+            if (task != NULL) {
                 tasks_found++;
                 switch (state) {
                 case 0:
@@ -579,6 +633,9 @@ static void halt_system(void) {
         mount_remove(mount);
     }
     unlock(&mounts_lock);
+#ifdef _WIN32
+    px_boot_mark("unmounted");
+#endif
 
     // Restore host terminal settings before exiting.
     // _exit() does not call atexit handlers, so we must do this explicitly.
@@ -588,12 +645,51 @@ static void halt_system(void) {
     dump_pc_hist();
     extern void dump_wx_stats(void);
     dump_wx_stats();
+#ifdef ISH_XJIT
+    extern void xjit_dump_stats(void);
+    xjit_dump_stats();
+#endif
+#if defined(_WIN32) && defined(GUEST_X86_64)
+    extern void vm_dump_stats(void);
+    vm_dump_stats();
+#endif
+    if (getenv("ISH_XJIT_STATS") != NULL) {
+        uint64_t dc[2], pc[6];
+        dentry_cache_stats(dc);
+        path_cache_stats(pc);
+        fprintf(stderr, "[path] components: %llu hits, %llu misses; whole paths: %llu hits, %llu misses\n",
+                (unsigned long long) dc[0], (unsigned long long) dc[1], (unsigned long long) pc[0],
+                (unsigned long long) (pc[1] + pc[2] + pc[3] + pc[4]));
+        extern void meta_cache_stats(uint64_t out[4]);
+        uint64_t mc[4];
+        meta_cache_stats(mc);
+        fprintf(stderr, "[meta] %llu hits, %llu misses; %llu writes, made stale %llu times by others\n",
+                (unsigned long long) mc[0], (unsigned long long) mc[1], (unsigned long long) mc[2],
+                (unsigned long long) mc[3]);
+#ifdef _WIN32
+        extern void px_fc_stats(uint64_t out[4]);
+        uint64_t fc[4];
+        px_fc_stats(fc);
+        fprintf(stderr, "[fcache] %llu opens from it, %llu stale; %llu files kept, %llu KB\n",
+                (unsigned long long) fc[0], (unsigned long long) fc[1], (unsigned long long) fc[2],
+                (unsigned long long) fc[3] >> 10);
+#endif
+    }
+
+    if (halt_hook != NULL)
+        halt_hook();
 
     // Force exit the entire host process. Orphaned guest threads
     // (stuck in JIT loops after do_exit_group force cleanup) keep
     // the host process alive indefinitely. _exit is safe here since
-    // init dying means we're shutting down completely.
-    _exit(0);
+    // init dying means we're shutting down completely. Report init's status
+    // the way exit_hook would have (it never runs for init: we don't return).
+#ifdef _WIN32
+    px_boot_mark("exit");
+#endif
+    if (status & 0xff)
+        _exit(128 + (status & 0xff));
+    _exit((status >> 8) & 0xff);
 }
 
 dword_t sys_exit(dword_t status) {
@@ -830,9 +926,7 @@ retry:
         // Update last_progress_ns: waitpid is actively polling for a child,
         // this is real work (not a stuck thread). Prevents the poll_wait
         // safety valve from killing a parent waiting for a long-running child.
-        struct timespec _ts;
-        clock_gettime(CLOCK_MONOTONIC, &_ts);
-        uint64_t now = (uint64_t)_ts.tv_sec * 1000000000ULL + _ts.tv_nsec;
+        uint64_t now = coarse_now_ns();
         current->last_unblocked_ns = now;
         atomic_store_explicit(&current->group->last_progress_ns, now,
                               memory_order_relaxed);

@@ -1,8 +1,10 @@
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <stddef.h>
 #include <stdatomic.h>
+#include "util/timer.h"
 #include "debug.h"
 #include "kernel/task.h"
 #include "kernel/diag.h"
@@ -16,6 +18,9 @@
 #if defined(GUEST_ARM64)
 #define CPU_SP(cpu) ((cpu).sp)
 #define CPU_RETVAL(cpu) ((cpu).regs[0])
+#elif defined(GUEST_X86_64)
+#define CPU_SP(cpu) ((cpu).rsp)
+#define CPU_RETVAL(cpu) ((cpu).rax)
 #else
 #define CPU_SP(cpu) ((cpu).esp)
 #define CPU_RETVAL(cpu) ((cpu).eax)
@@ -189,10 +194,7 @@ static struct tgroup *tgroup_copy(struct tgroup *old_group) {
     group->doing_group_exit = false;
     group->children_rusage = (struct rusage_) {};
     {
-        struct timespec _ts;
-        clock_gettime(CLOCK_MONOTONIC, &_ts);
-        atomic_store_explicit(&group->last_progress_ns,
-            (uint64_t)_ts.tv_sec * 1000000000ULL + _ts.tv_nsec,
+        atomic_store_explicit(&group->last_progress_ns, coarse_now_ns(),
             memory_order_relaxed);
     }
     cond_init(&group->child_exit);
@@ -253,10 +255,19 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
     unlock(&old_group->lock);
     unlock(&pids_lock);
 
+    // A new thread (shared mm, not vfork) starts without an alternate signal
+    // stack, as on Linux; a forked process keeps the parent's (task_create_
+    // copied it).
+    if ((flags & CLONE_VM_) && !(flags & CLONE_VFORK_)) {
+        task->altstack = 0;
+        task->altstack_size = 0;
+    }
+
     if (flags & CLONE_SETTLS_) {
-#if defined(GUEST_ARM64)
+#if defined(GUEST_ARM64) || defined(GUEST_X86_64)
         // On ARM64, the TLS argument is the actual TLS pointer value (for TPIDR_EL0),
-        // not a pointer to a descriptor structure like x86.
+        // not a pointer to a descriptor structure like x86. On x86_64 it is the
+        // fs base.
         task->cpu.tls_ptr = tls_addr;
 #else
         err = task_set_thread_area(task, tls_addr);

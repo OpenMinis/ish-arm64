@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "util/timer.h"
 #include "kernel/calls.h"
 #include "kernel/pmu.h"
 #include "kernel/task.h"
@@ -75,6 +76,10 @@ struct task *task_create_(struct task *parent) {
     *task = (struct task) {};
     if (parent != NULL)
         *task = *parent;
+#ifdef _WIN32
+    // The parent is inside fork(); the child is not (state_dump.c).
+    task->sc_active = false;
+#endif
     task->pid = pid->id;
     pid->task = task;
     // Copied from the parent above; a new task has not begun exiting.
@@ -99,9 +104,7 @@ struct task *task_create_(struct task *parent) {
     // Initialize blocking state for deadlock detection.
     task->blocking = false;
     {
-        struct timespec _ts;
-        clock_gettime(CLOCK_MONOTONIC, &_ts);
-        task->last_unblocked_ns = (uint64_t)_ts.tv_sec * 1000000000ULL + _ts.tv_nsec;
+        task->last_unblocked_ns = coarse_now_ns();
     }
     list_init(&task->children);
     list_init(&task->siblings);
@@ -117,6 +120,10 @@ struct task *task_create_(struct task *parent) {
     task->robust_list = 0;
     task->futex_pipe[0] = -1;
     task->futex_pipe[1] = -1;
+    task->sctimes = NULL;
+#ifdef _WIN32
+    task->futex_wake = NULL;
+#endif
     task->did_exec = false;
     lock_init(&task->general_lock);
 
@@ -172,6 +179,10 @@ void task_destroy(struct task *task) {
     }
 }
 
+#ifdef _WIN32
+static void reap_self(void);
+#endif
+
 // [FIX-261114-33] Reaped thread groups, kept allocated for a while.
 //
 // Field crash (Minis 1.16 (25), iOS 16.0.3, 2026-11-14): SIGABRT in
@@ -201,7 +212,7 @@ void tgroup_retire(struct tgroup *group, pid_t_ pid) {
 }
 
 static void task_run_tlb_cleanup(void *arg) {
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
     tlb_detach((struct tlb *) arg);   // exited while running guest code
 #endif
 #if ISH_HVF
@@ -235,7 +246,24 @@ static void task_run_tlb_cleanup(void *arg) {
         ish_diag_event(DIAG_EV_DEFERRED_RELEASE, (int64_t) mm->refcount, 0);
         mm_release_from(mm, "cleanup_handler");
     }
+#ifdef _WIN32
+    reap_self();
+#endif
 }
+
+#ifdef _WIN32
+// winpthreads' pthread_exit() runs no pthread_cleanup_push() handlers, only
+// the destructors of thread-specific keys, so on Windows the cleanup below
+// is a key's: with the handler, no guest thread's TLB was ever freed, and a
+// shell loop running /bin/true grew ish.exe by 0.35 MB a run (Minis' 2 GiB
+// job limit killed it after 150 s of a polling loop).
+static pthread_key_t tlb_key;
+static pthread_once_t tlb_key_once = PTHREAD_ONCE_INIT;
+static void tlb_key_init(void) {
+    if (pthread_key_create(&tlb_key, task_run_tlb_cleanup) != 0)
+        die("could not create the TLB key");
+}
+#endif
 
 void task_run_current() {
     struct cpu_state *cpu = &current->cpu;
@@ -247,7 +275,12 @@ void task_run_current() {
     // (e.g. do_exit() after a native-offloaded execve, or SIGKILL path).
     // Without this, every guest process leaks ~304KB of TLB + ~48KB of
     // fiber_frame, dominating app memory after repeated ffmpeg invocations.
+#ifdef _WIN32
+    pthread_once(&tlb_key_once, tlb_key_init);
+    pthread_setspecific(tlb_key, tlb);
+#else
     pthread_cleanup_push(task_run_tlb_cleanup, tlb);
+#endif
 
     while (true) {
         // Check for group exit before entering JIT — this catches threads
@@ -276,13 +309,24 @@ void task_run_current() {
             }
         }
 #endif
+#if defined(_WIN32) && defined(GUEST_64BIT)
+        // a writer waits for this lock: let it have it first (memory.c mem_poke_readers)
+        for (int spins = 0; atomic_load(&self->mem->lock.writers_waiting) > 0 && spins < 20000; spins++) {
+            struct timespec ts = {0, spins < 100 ? 0 : 20000};
+            if (spins < 100) sched_yield(); else nanosleep(&ts, NULL);
+        }
+#endif
+#ifdef FASTMEM
+        if (self->mem->mmu.fm_want && self->mem->mmu.fm_base == NULL)
+            mem_window_migrate(self->mem);
+#endif
         read_wrlock_behind_writer(&self->mem->lock);
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
         tlb_attach(tlb, &self->mem->mmu);
 #endif
         tlb_refresh(tlb, &self->mem->mmu);
         int interrupt = cpu_run_to_interrupt(cpu, tlb);
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
         tlb_detach(tlb);
 #endif
         read_wrunlock(&self->mem->lock);
@@ -291,7 +335,9 @@ void task_run_current() {
 
     // Never reached in practice (loop only exits via pthread_exit/do_exit),
     // but the pop is required for pthread_cleanup_push/pop balance.
+#ifndef _WIN32
     pthread_cleanup_pop(1);
+#endif
 }
 
 static void *task_thread(void *vtask) {
@@ -313,6 +359,9 @@ static void *task_thread(void *vtask) {
 #if ISH_MAC_OPT
     pmu_thread_init();
 #endif
+#ifdef _WIN32
+    px_prof_register();
+#endif
     task_run_current();
     die("task_thread returned"); // above function call should never return
 }
@@ -320,7 +369,102 @@ static void *task_thread(void *vtask) {
 static pthread_attr_t task_thread_attr;
 __attribute__((constructor)) static void create_attr() {
     pthread_attr_init(&task_thread_attr);
+#ifndef _WIN32
     pthread_attr_setdetachstate(&task_thread_attr, PTHREAD_CREATE_DETACHED);
+#endif
+}
+
+#ifdef _WIN32
+// winpthreads keeps an event of every detached thread for good, and of one
+// pthread_detach()ed after it started, and gives it back only to
+// pthread_join() (3000 threads: 3000 events more either way, 2 joined): one
+// for every guest thread that ever ran. So task threads are joinable, and as
+// each ends (its TLB key's destructor, about the last thing it runs) it
+// queues itself for a reaper thread that joins it. The reaper holds no lock,
+// so a thread whose last steps take one cannot deadlock against it.
+static lock_t reap_lock = LOCK_INITIALIZER;
+static cond_t reap_cond = COND_INITIALIZER;
+static pthread_t *reap_queue;
+static unsigned reap_count, reap_capacity;
+
+static void *reaper(void *unused) {
+    (void) unused;
+    lock(&reap_lock);
+    for (;;) {
+        while (reap_count == 0)
+            wait_for_ignore_signals(&reap_cond, &reap_lock, NULL);
+        pthread_t thread = reap_queue[--reap_count];
+        unlock(&reap_lock);
+        pthread_join(thread, NULL);
+        lock(&reap_lock);
+    }
+    return NULL;
+}
+
+static void reaper_start(void) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t thread;
+    if (pthread_create(&thread, &attr, reaper, NULL) != 0)
+        die("could not start the thread reaper");
+    pthread_attr_destroy(&attr);
+}
+
+static void reap_self(void) {
+    lock(&reap_lock);
+    if (reap_count == reap_capacity) {
+        unsigned capacity = reap_capacity ? reap_capacity * 2 : 64;
+        pthread_t *bigger = realloc(reap_queue, capacity * sizeof(*bigger));
+        if (bigger == NULL) {
+            // not joined: it keeps its event, nothing worse
+            unlock(&reap_lock);
+            return;
+        }
+        reap_queue = bigger;
+        reap_capacity = capacity;
+    }
+    reap_queue[reap_count++] = pthread_self();
+    notify_once(&reap_cond);
+    unlock(&reap_lock);
+}
+#endif
+
+// task_start, its thread running first(arg) as the task before the guest's
+// code (ish.exe --serve's exec happens there: a failure exits the task)
+struct task_first {
+    struct task *task;
+    void (*first)(void *);
+    void *arg;
+};
+static void *task_thread_first(void *v) {
+    struct task_first f = *(struct task_first *) v;
+    free(v);
+    current = f.task;
+    update_thread_name();
+#ifdef _WIN32
+    px_prof_register();
+#endif
+    f.first(f.arg);
+    task_run_current();
+    die("task_thread returned");
+}
+
+int task_start_first(struct task *task, void (*first)(void *), void *arg) {
+#ifdef _WIN32
+    static pthread_once_t reaper_once = PTHREAD_ONCE_INIT;
+    pthread_once(&reaper_once, reaper_start);
+#endif
+    struct task_first *f = malloc(sizeof(*f));
+    if (f == NULL)
+        return _ENOMEM;
+    *f = (struct task_first) {task, first, arg};
+    int err = pthread_create(&task->thread, &task_thread_attr, task_thread_first, f);
+    if (err != 0) {
+        free(f);
+        return err == EAGAIN ? _EAGAIN : _ENOMEM;
+    }
+    return 0;
 }
 
 int task_start(struct task *task) {
@@ -329,6 +473,10 @@ int task_start(struct task *task) {
     // thread was never started. Under thread-stack exhaustion (EAGAIN) that
     // has to become a guest-visible clone() failure, not a dead task or a
     // die(). [T-ish-jit-oom-abort]
+#ifdef _WIN32
+    static pthread_once_t reaper_once = PTHREAD_ONCE_INIT;
+    pthread_once(&reaper_once, reaper_start);
+#endif
     int err = pthread_create(&task->thread, &task_thread_attr, task_thread, task);
     if (err != 0)
         return err == EAGAIN ? _EAGAIN : _ENOMEM;

@@ -24,17 +24,31 @@ add_project_arguments('-DENGINE_' + get_option('engine').to_upper() + '=1', lang
 
 guest_arch = get_option('guest_arch')
 add_project_arguments('-DGUEST_' + guest_arch.to_upper() + '=1', language: 'c')
+# x86 and x86_64 share the x86 decoder, gadgets and emu; arm64 and x86_64
+# share the 64-bit kernel (addresses, page tables, struct layouts).
+guest_x86_family = guest_arch in ['x86', 'x86_64']
+if guest_arch in ['arm64', 'x86_64']
+    add_project_arguments('-DGUEST_64BIT=1', language: 'c')
+endif
 
 if get_option('no_crlf')
     add_project_arguments('-DNO_CRLF', language: 'c')
 endif
 
-# Native JIT for the ARM64 guest (asbestos/guest-arm64/jit.h). Off by default;
-# without it the build is the plain gadget engine.
-ish_jit = get_option('jit')
+# Native JIT. Off by default; without it the build is the plain gadget engine.
+# ARM64 guest: translator (asbestos/guest-arm64/jit.h), Apple arm64 hosts.
+# x86 guest: gadget-template JIT (asbestos/guest-x86/xjit.h), x86_64 hosts.
+ish_jit = get_option('jit') and guest_arch == 'arm64'
+ish_xjit = get_option('jit') and guest_x86_family
+if ish_xjit
+    if host_machine.cpu_family() != 'x86_64'
+        error('-Djit=true with an x86 guest needs an x86_64 host')
+    endif
+    add_project_arguments('-DISH_XJIT=1', language: 'c')
+endif
 if ish_jit
-    if guest_arch != 'arm64' or host_machine.system() != 'darwin' or host_machine.cpu_family() != 'aarch64'
-        error('-Djit=true needs guest_arch=arm64 on an Apple arm64 host')
+    if host_machine.system() not in ['darwin', 'windows'] or host_machine.cpu_family() != 'aarch64'
+        error('-Djit=true needs guest_arch=arm64 on an Apple or Windows arm64 host')
     endif
     add_project_arguments('-DISH_JIT=1', language: 'c')
     if not get_option('jit_emit')
@@ -45,6 +59,21 @@ if ish_jit
 endif
 
 add_project_arguments('-Wno-switch', language: 'c')
+
+# Windows: iSH's sources see POSIX through platform/windows/compat.h (forced
+# in) and the empty headers next to it; libpx implements it on Win32.
+host_windows = host_machine.system() == 'windows'
+if host_windows
+    win_dir = meson.current_source_dir() / 'platform' / 'windows'
+    add_project_arguments('-I' + (win_dir / 'include'), '-include', win_dir / 'compat.h',
+        # long is 32 bits here: a pointer squeezed through one is a bug
+        '-Werror=pointer-to-int-cast', '-Werror=int-to-pointer-cast',
+        '-Werror=shift-count-overflow',
+        # GCC bitfield packing, not Microsoft's: the guest structures (and
+        # float80's double_bits) mix bitfield types within one word
+        '-mno-ms-bitfields',
+        language: 'c')
+endif
 
 # ISH_GADGET_PROFILE: enable gadget call ring-buffer + atexit dump.
 # Activate via:  meson setup ... -Dc_args=-DISH_GADGET_PROFILE
@@ -59,11 +88,39 @@ libm = cc.find_library('m', required: false)
 libdl = cc.find_library('dl', required: false)
 sqlite3 = cc.find_library('sqlite3')
 dependencies = [librt, libm, libdl, threads, sqlite3]
+if host_windows
+    libpx = static_library('px', [
+            'platform/windows/fd.c',
+            'platform/windows/path.c',
+            'platform/windows/net.c',
+            'platform/windows/wait.c',
+            'platform/windows/mman.c',
+            'platform/windows/misc.c',
+            'platform/windows/serve_io.c',
+            'platform/windows/fcache.c',
+        ] + (host_machine.cpu_family() == 'x86_64' ? ['platform/windows/whp.c'] : []),
+        c_args: ['-DPX_IMPL', '-D_WIN32_WINNT=0x0A00', '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-DUNICODE', '-D_UNICODE'],
+        dependencies: threads)
+    # the commit ish.exe --serve reports (-Dcommit=, or git's when built from a checkout)
+    ish_commit = get_option('commit')
+    if ish_commit == ''
+        git_rev = run_command('git', '-C', meson.current_source_dir(), 'rev-parse', '--short=8', 'HEAD', check: false)
+        ish_commit = git_rev.returncode() == 0 ? git_rev.stdout().strip() : 'unknown'
+    endif
+    configure_file(output: 'ish_commit.h', configuration: {'ISH_COMMIT': '"' + ish_commit + '"'})
+    dependencies += declare_dependency(link_with: libpx,
+        dependencies: [cc.find_library('ws2_32'), cc.find_library('bcrypt'),
+                       cc.find_library('ntdll'), cc.find_library('psapi'), cc.find_library('iphlpapi'),
+                       cc.find_library('winmm')])
+endif
 
 # vdso is arch-specific
 if guest_arch == 'x86'
     subdir('vdso/x86')
     vdso_inc = include_directories('vdso/x86')
+elif guest_arch == 'x86_64'
+    subdir('vdso/x86_64')
+    vdso_inc = include_directories('vdso/x86_64')
 elif guest_arch == 'arm64'
     subdir('vdso/arm64')
     vdso_inc = include_directories('vdso/arm64')
@@ -80,14 +137,14 @@ emu_src = [
 ]
 
 # Architecture-specific emu sources
-if guest_arch == 'x86'
+if guest_x86_family
     emu_src += [
         'emu/arch/x86/fpu.c',
         'emu/arch/x86/vec.c',
         'emu/arch/x86/mmx.c',
         'emu/arch/x86/float80.c',
     ]
-    gadgets_base = 'asbestos/guest-x86/gadgets-'
+    gadgets_base = guest_arch == 'x86_64' ? 'asbestos/guest-x86_64/gadgets-' : 'asbestos/guest-x86/gadgets-'
 elif guest_arch == 'arm64'
     emu_src += [
         'emu/arch/arm64/fpu.c',
@@ -96,10 +153,10 @@ elif guest_arch == 'arm64'
 endif
 
 gadgets = gadgets_base + host_machine.cpu_family()
-if guest_arch == 'x86'
+if guest_x86_family
     emu_src += [
         'asbestos/asbestos.c',
-        'asbestos/guest-x86/gen.c',
+        guest_arch == 'x86_64' ? 'asbestos/guest-x86_64/gen.c' : 'asbestos/guest-x86/gen.c',
         'asbestos/helpers.c',
         gadgets+'/entry.S',
         gadgets+'/memory.S',
@@ -110,6 +167,9 @@ if guest_arch == 'x86'
         gadgets+'/misc.S',
         offsets,
     ]
+    if ish_xjit
+        emu_src += 'asbestos/guest-x86/xjit.c'
+    endif
 elif guest_arch == 'arm64'
     emu_src += [
         'asbestos/asbestos.c',
@@ -136,6 +196,17 @@ elif guest_arch == 'arm64'
 endif
 
 libish_emu = library('ish_emu', emu_src, include_directories: includes)
+
+# The gadgets once more, as copyable templates (ISH_GADGET_TEMPLATES). Nothing
+# references them by name, so they are link_whole'd into ish below.
+xjit_libs = []
+if ish_xjit
+    xjit_libs += static_library('ish_xjit_templates',
+        [gadgets+'/bits.S', gadgets+'/control.S', gadgets+'/math.S',
+         gadgets+'/memory.S', gadgets+'/misc.S', gadgets+'/string.S', offsets],
+        c_args: ['-DISH_GADGET_TEMPLATES'],
+        include_directories: includes)
+endif
 
 # Per-offload verification handlers (dev only, ARM64). Default off: the test
 # files do NOT compile at all. Each offload type has its own switch + files, so
@@ -1700,6 +1771,8 @@ if get_option('kernel') == 'ish'
     # Architecture-specific kernel sources
     if guest_arch == 'x86'
         arch_kernel_src = ['kernel/arch/x86/calls.c']
+    elif guest_arch == 'x86_64'
+        arch_kernel_src = ['kernel/arch/x86_64/calls.c']
     elif guest_arch == 'arm64'
         arch_kernel_src = ['kernel/arch/arm64/calls.c']
     endif
@@ -1728,6 +1801,9 @@ if get_option('kernel') == 'ish'
         'kernel/uname.c',
         'kernel/tls.c',
         'kernel/futex.c',
+        'kernel/state_dump.c',
+        'kernel/serve.c',
+        'kernel/sctimes.c',
         'kernel/getset.c',
         'kernel/signal.c',
         'kernel/resource.c',
@@ -1803,18 +1879,23 @@ if get_option('kernel') == 'ish'
         sources: offsets,
         # link_whole so the offload test handlers' self-registering constructors
         # survive dead-strip (empty unless -Doffload_test_*=true).
-        link_whole: offload_test_libs,
+        link_whole: offload_test_libs + xjit_libs,
         dependencies: dependencies,
         include_directories: includes)
 
-    if not meson.is_cross_build()
+    # Windows: a self-contained ish.exe (winpthread, sqlite, the C++-free
+    # runtime) that runs outside MSYS2 without its DLLs on PATH.
+    cli_link_args = host_windows ? ['-static'] : []
+    # Windows: UTF-8 process code page (platform/windows/utf8.manifest).
+    cli_res = host_windows ? import('windows').compile_resources('platform/windows/utf8.rc') : []
+    if get_option('cli').enabled() or (get_option('cli').auto() and not meson.is_cross_build())
         # AOT images are not part of ish: the CLI links them in only when
         # given (-Dcli_aot=aot_<name>.S from tools/jit_aot/gen.py).
         cli_aot = get_option('cli_aot')
         if cli_aot.length() > 0 and not ish_jit
             error('-Dcli_aot needs -Djit=true (the images register with the JIT runtime)')
         endif
-        ish_exe = executable('ish', ['main.c'] + files(cli_aot), dependencies: ish)
+        ish_exe = executable('ish', ['main.c', cli_res] + files(cli_aot), dependencies: ish, link_args: cli_link_args)
         if guest_arch == 'arm64' and host_machine.system() == 'darwin' and host_machine.cpu_family() == 'aarch64'
             # Hypervisor.framework runs guest code (kernel/hvf.h) only for an
             # executable with its entitlement.
@@ -1822,6 +1903,9 @@ if get_option('kernel') == 'ish'
                           command: [find_program('tools/hvf-sign.sh'), '-s', '@OUTPUT@', '@INPUT@'],
                           build_by_default: true)
         endif
+    endif
+    if get_option('agent_harness') and not get_option('cli').disabled()
+        executable('ish-agent-harness', ['tests/agent/harness.c', cli_res], dependencies: ish, link_args: cli_link_args)
     endif
 
 elif get_option('kernel') == 'linux'

@@ -158,9 +158,21 @@ static int netlink_stub_reply(struct fd *fd, const void *req, size_t req_len) {
     return (int) req_len;
 }
 
+
+// [STAGE-0 PROBE] sendmsg/recvmsg on a netlink fd. Go's netlinkrib uses
+// sendmsg/recvmsg (not send/recv) and passes a sockaddr_nl as msg_name, which
+// the generic path rejects in sockaddr_read() -> EINVAL. These two shims
+// bypass sockaddr handling entirely and move payload only.
+// The guest's struct iovec: pointer-sized base and len.
+#ifdef GUEST_64BIT
+typedef struct iovec64_ guest_iovec_t;
+#else
+typedef struct iovec_ guest_iovec_t;
+#endif
+
 static int netlink_stub_sendmsg(struct fd *sock, addr_t msghdr_addr) {
     addr_t iov_addr; uint64_t iovlen;
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
     struct msghdr64_ m;
     if (user_get(msghdr_addr, m)) return _EFAULT;
     iov_addr = (addr_t) m.msg_iov; iovlen = m.msg_iovlen;
@@ -171,7 +183,7 @@ static int netlink_stub_sendmsg(struct fd *sock, addr_t msghdr_addr) {
 #endif
     char req[4096]; size_t total = 0;
     for (uint64_t i = 0; i < iovlen && total < sizeof(req); i++) {
-        struct iovec64_ iv;
+        guest_iovec_t iv;
         if (user_get(iov_addr + i * sizeof(iv), iv)) return _EFAULT;
         size_t n = (size_t) iv.len;
         if (n > sizeof(req) - total) n = sizeof(req) - total;
@@ -182,7 +194,7 @@ static int netlink_stub_sendmsg(struct fd *sock, addr_t msghdr_addr) {
     return r < 0 ? r : (int) total;
 }
 
-static long monotonic_ms(void);
+static int64_t monotonic_ms(void);
 
 // Take (or with MSG_PEEK_, look at) the next reply datagram. Returns its
 // full length, which may exceed `cap`, or a negative errno. Never blocks
@@ -248,7 +260,7 @@ static ssize_t netlink_stub_dequeue(struct fd *sock, int guest_flags, char *buf,
 
 static int netlink_stub_recvmsg(struct fd *sock, addr_t msghdr_addr, int flags) {
     addr_t iov_addr, name_addr; uint64_t iovlen; uint32_t namelen;
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
     struct msghdr64_ m;
     if (user_get(msghdr_addr, m)) return _EFAULT;
     iov_addr = (addr_t) m.msg_iov; iovlen = m.msg_iovlen;
@@ -266,7 +278,7 @@ static int netlink_stub_recvmsg(struct fd *sock, addr_t msghdr_addr, int flags) 
 
     size_t off = 0;
     for (uint64_t i = 0; i < iovlen && off < have_total; i++) {
-        struct iovec64_ iv;
+        guest_iovec_t iv;
         if (user_get(iov_addr + i * sizeof(iv), iv)) return _EFAULT;
         size_t want = (size_t) iv.len, have = have_total - off;
         if (want > have) want = have;
@@ -391,8 +403,9 @@ int_t sys_socket(dword_t domain, dword_t type, dword_t protocol) {
     if (sock < 0)
         return errno_map();
 
-#ifdef __APPLE__
-    if (domain == AF_INET_ && type == SOCK_DGRAM_) {
+#if defined(__APPLE__) || defined(_WIN32)
+    // (type carries SOCK_CLOEXEC/SOCK_NONBLOCK too)
+    if (domain == AF_INET_ && (type & SOCKET_TYPE_MASK) == SOCK_DGRAM_) {
         // in some cases, such as ICMP, datagram sockets on mac can default to
         // including the IP header like raw sockets
         int one = 1;
@@ -857,10 +870,18 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     if (err < 0) {
         int ce = errno;
         // Log connect failures except the routine nonblock in-progress case,
-        // so VPN / routing issues are visible in user-shared logs.
-        if (ce != EINPROGRESS && ce != EALREADY) {
-            printk("NETDIAG connect(pid=%d comm=%s fd=%d) errno=%d\n",
-                   current->pid, current->comm, sock_fd, ce);
+        // so VPN / routing issues are visible in user-shared logs. Refused and
+        // unreachable are routine too (no IPv6 route, nobody on that port):
+        // the program goes on to the next address: log the first few.
+        bool routine = ce == ENETUNREACH || ce == EHOSTUNREACH || ce == ECONNREFUSED;
+        int diag = ish_netdiag();
+        if (ce != EINPROGRESS && ce != EALREADY && diag > 0) {
+            if (routine && diag < 2)
+                printk_first(8, "NETDIAG connect(pid=%d comm=%s fd=%d) errno=%d\n",
+                             current->pid, current->comm, sock_fd, ce);
+            else
+                printk("NETDIAG connect(pid=%d comm=%s fd=%d) errno=%d\n",
+                       current->pid, current->comm, sock_fd, ce);
         }
         errno = ce;
         return errno_map();
@@ -1125,14 +1146,14 @@ int_t sys_socketpair(dword_t domain, dword_t type, dword_t protocol, addr_t sock
     if (err < 0)
         return errno_map();
 
+    // peer_lock is taken only to link the two ends. It was held across both
+    // sock_fd_create() calls, and the failure path's sys_close() takes it
+    // again in sock_close(): a socketpair() at RLIMIT_NOFILE hung its thread
+    // on a non-recursive mutex, and with it every later unix socket call in
+    // any guest process.
     // [T-ish-host-fd-double-close] Each host end is closed exactly once: by
     // sock_fd_create() when it fails, by sys_close() once it is installed,
     // and here only while it has no guest fd yet.
-    // [T-ish-socketpair-emfile-deadlock] peer_lock is taken only to link the
-    // two ends. It used to be held across sock_fd_create(), whose failure
-    // path (f_install() -> fd_close() -> sock_close()) takes peer_lock again:
-    // a socketpair() at RLIMIT_NOFILE hung its thread forever on a
-    // non-recursive mutex, and with it every later unix socket call.
     int fake_sockets[2];
     err = fake_sockets[0] = sock_fd_create(sockets[0], domain, type, protocol);
     if (fake_sockets[0] < 0) {
@@ -1140,8 +1161,10 @@ int_t sys_socketpair(dword_t domain, dword_t type, dword_t protocol, addr_t sock
         return err;
     }
     err = fake_sockets[1] = sock_fd_create(sockets[1], domain, type, protocol);
-    if (fake_sockets[1] < 0)
-        goto close_fake_0;
+    if (fake_sockets[1] < 0) {
+        sys_close(fake_sockets[0]);
+        return err;
+    }
     struct fd *sock1 = f_get_retained(fake_sockets[0]);
     struct fd *sock2 = f_get_retained(fake_sockets[1]);
     if (sock1 != NULL && sock2 != NULL) {
@@ -1155,18 +1178,13 @@ int_t sys_socketpair(dword_t domain, dword_t type, dword_t protocol, addr_t sock
     if (sock2 != NULL)
         fd_close(sock2);
 
-    err = _EFAULT;
-    if (user_put(sockets_addr, fake_sockets))
-        goto close_fake_1;
-
+    if (user_put(sockets_addr, fake_sockets)) {
+        sys_close(fake_sockets[1]);
+        sys_close(fake_sockets[0]);
+        return _EFAULT;
+    }
     STRACE(" [%d, %d]", fake_sockets[0], fake_sockets[1]);
     return 0;
-
-close_fake_1:
-    sys_close(fake_sockets[1]);
-close_fake_0:
-    sys_close(fake_sockets[0]);
-    return err;
 }
 
 int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, addr_t sockaddr_addr, dword_t sockaddr_len) {
@@ -1229,18 +1247,18 @@ error:
 }
 
 // Read a socket timeout option as milliseconds. Returns 0 if unset or error.
-static long sock_get_timeout_ms(int real_fd, int optname) {
+static int64_t sock_get_timeout_ms(int real_fd, int optname) {
     struct timeval tv = {0, 0};
     socklen_t len = sizeof(tv);
     if (getsockopt(real_fd, SOL_SOCKET, optname, &tv, &len) < 0)
         return 0;
-    return (long)tv.tv_sec * 1000L + (long)tv.tv_usec / 1000L;
+    return (int64_t)tv.tv_sec * 1000 + (int64_t)tv.tv_usec / 1000;
 }
 
-static long monotonic_ms(void) {
+static int64_t monotonic_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long)ts.tv_sec * 1000L + (long)ts.tv_nsec / 1000000L;
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)ts.tv_nsec / 1000000;
 }
 
 // Wait for a socket fd to become ready (readable or writable), with a
@@ -1251,9 +1269,9 @@ static long monotonic_ms(void) {
 // Returns 0 when ready, _EINTR on guest signal, _EAGAIN on timeout expiry,
 // or a negative errno on poll() error.
 static int sock_wait_for(int real_fd, short events, int timeout_opt) {
-    long timeout_ms = sock_get_timeout_ms(real_fd, timeout_opt);
-    long start_ms = monotonic_ms();
-    long deadline_ms = (timeout_ms > 0) ? (start_ms + timeout_ms) : 0;
+    int64_t timeout_ms = sock_get_timeout_ms(real_fd, timeout_opt);
+    int64_t start_ms = monotonic_ms();
+    int64_t deadline_ms = (timeout_ms > 0) ? (start_ms + timeout_ms) : 0;
     bool slow_logged = false;
     for (;;) {
         if (current->sighand != NULL) {
@@ -1266,10 +1284,11 @@ static int sock_wait_for(int real_fd, short events, int timeout_opt) {
 
         int poll_ms = 1000;
         if (deadline_ms > 0) {
-            long remaining = deadline_ms - monotonic_ms();
+            int64_t remaining = deadline_ms - monotonic_ms();
             if (remaining <= 0) {
-                printk("NETDIAG sock_wait(pid=%d comm=%s fd=%d ev=%#x) deadline-expired after %ldms\n",
-                       current->pid, current->comm, real_fd, events, timeout_ms);
+                if (ish_netdiag() >= 2)
+                    printk("NETDIAG sock_wait(pid=%d comm=%s fd=%d ev=%#x) deadline-expired after %lldms\n",
+                           current->pid, current->comm, real_fd, events, (long long) timeout_ms);
                 return _EAGAIN;
             }
             if (remaining < poll_ms)
@@ -1286,7 +1305,7 @@ static int sock_wait_for(int real_fd, short events, int timeout_opt) {
             return 0;
         if (pr == 0) {
             // Log once if we're stuck > 3 seconds without any ready event
-            if (!slow_logged && (monotonic_ms() - start_ms) >= 3000) {
+            if (!slow_logged && (monotonic_ms() - start_ms) >= 3000 && ish_netdiag() >= 2) {
                 printk("NETDIAG sock_wait(pid=%d comm=%s fd=%d ev=%#x) no-event for 3s (timeout_opt_ms=%ld)\n",
                        current->pid, current->comm, real_fd, events, timeout_ms);
                 slow_logged = true;
@@ -1296,8 +1315,9 @@ static int sock_wait_for(int real_fd, short events, int timeout_opt) {
         if (saved_errno == EINTR)
             continue;
         errno = saved_errno;
-        printk("NETDIAG sock_wait(pid=%d comm=%s fd=%d ev=%#x) poll err=%d\n",
-               current->pid, current->comm, real_fd, events, saved_errno);
+        if (ish_netdiag() >= 1)
+            printk("NETDIAG sock_wait(pid=%d comm=%s fd=%d ev=%#x) poll err=%d\n",
+                   current->pid, current->comm, real_fd, events, saved_errno);
         return errno_map();
     }
 }
@@ -1373,10 +1393,11 @@ int_t sys_recvfrom(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags,
         // Diagnostic: a blocking recv is exceptional for most network
         // programs (Node, Go, Python asyncio all use nonblock). Log it so
         // we can see the guest/host fd state in user-shared logs.
-        printk("NETDIAG recvfrom-block(pid=%d comm=%s fd=%d real=%d len=%u gflags=%#x hflags=%#x sflags=%#x)\n",
-               current->pid, current->comm, sock_fd, sock->real_fd,
-               (unsigned)len, (unsigned)flags,
-               host_flags, sock->flags);
+        if (ish_netdiag() >= 2)
+            printk("NETDIAG recvfrom-block(pid=%d comm=%s fd=%d real=%d len=%u gflags=%#x hflags=%#x sflags=%#x)\n",
+                   current->pid, current->comm, sock_fd, sock->real_fd,
+                   (unsigned)len, (unsigned)flags,
+                   host_flags, sock->flags);
         for (;;) {
             res = sock_host_recvfrom(sock, buffer, len, real_flags | MSG_DONTWAIT,
                     sockaddr_addr != 0 ? (void *) sockaddr : NULL,
@@ -1800,7 +1821,7 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     // Read the guest msghdr struct into our internal 32-bit representation
     struct msghdr msg;
     struct msghdr_ msg_fake;
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
     struct msghdr64_ msg_fake64;
     if (user_get(msghdr_addr, msg_fake64))
         return _EFAULT;
@@ -1832,7 +1853,7 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     }
 
     // msg_iovec
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
     struct iovec64_ msg_iov_fake64[msg_fake.msg_iovlen];
     if (user_read(msg_fake.msg_iov, msg_iov_fake64, sizeof(msg_iov_fake64)))
         return _EFAULT;
@@ -2041,7 +2062,7 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
 
     // Read the guest msghdr struct into our internal 32-bit representation
     struct msghdr_ msg_fake;
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
     struct msghdr64_ msg_fake64;
     if (user_get(msghdr_addr, msg_fake64))
         return _EFAULT;
@@ -2085,7 +2106,7 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
         return _EINVAL;
 
     // msg_iovec (no initial content)
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
     struct iovec64_ msg_iov_fake64[msg_fake.msg_iovlen];
     if (user_read(msg_fake.msg_iov, msg_iov_fake64, sizeof(msg_iov_fake64)))
         return _EFAULT;
@@ -2128,9 +2149,10 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     ssize_t res = -1;
     int err = 0;
     if (should_wait_rm) {
-        printk("NETDIAG recvmsg-block(pid=%d comm=%s fd=%d real=%d gflags=%#x hflags=%#x sflags=%#x)\n",
-               current->pid, current->comm, sock_fd, sock->real_fd,
-               (unsigned)flags, host_flags_rm, sock->flags);
+        if (ish_netdiag() >= 2)
+            printk("NETDIAG recvmsg-block(pid=%d comm=%s fd=%d real=%d gflags=%#x hflags=%#x sflags=%#x)\n",
+                   current->pid, current->comm, sock_fd, sock->real_fd,
+                   (unsigned)flags, host_flags_rm, sock->flags);
         for (;;) {
             res = sock_host_recvmsg(sock, &msg, real_flags | MSG_DONTWAIT);
             if (res >= 0)
@@ -2164,7 +2186,7 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
         if (chunk_size > n)
             chunk_size = n;
         if (chunk_size > 0) {
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
             if (user_write(msg_iov_bases[i], msg_iov[i].iov_base, chunk_size))
 #else
             if (user_write(msg_iov_fake[i].base, msg_iov[i].iov_base, chunk_size))
@@ -2233,7 +2255,7 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     msg_fake.msg_flags = sock_flags_from_real(msg.msg_flags) | cmsg_flags;
 
     // Write back the updated msghdr to guest memory
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
     msg_fake64.msg_namelen = msg_fake.msg_namelen;
     msg_fake64.msg_controllen = msg_fake.msg_controllen;
     msg_fake64.msg_flags = msg_fake.msg_flags;
@@ -2251,7 +2273,7 @@ struct mmsghdr_ {
     uint_t len;
 };
 
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
 struct mmsghdr64_ {
     struct msghdr64_ hdr;
     uint32_t len;
@@ -2262,7 +2284,7 @@ struct mmsghdr64_ {
 int_t sys_recvmmsg(fd_t sock_fd, addr_t msg_vec, uint_t vec_len, int_t flags, addr_t timeout_addr) {
     STRACE("recvmmsg(%d, %#x, %d, %d)", sock_fd, msg_vec, vec_len, flags);
     int num_recv = 0;
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
     size_t mmsghdr_size = sizeof(struct mmsghdr64_);
     size_t len_offset = offsetof(struct mmsghdr64_, len);
 #else
@@ -2291,7 +2313,7 @@ int_t sys_recvmmsg(fd_t sock_fd, addr_t msg_vec, uint_t vec_len, int_t flags, ad
 
 int_t sys_sendmmsg(fd_t sock_fd, addr_t msg_vec, uint_t vec_len, int_t flags) {
     int num_sent = 0;
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
     size_t mmsghdr_size = sizeof(struct mmsghdr64_);
     size_t len_offset = offsetof(struct mmsghdr64_, len);
 #else
@@ -2399,7 +2421,7 @@ static ssize_t sock_read(struct fd *fd, void *buf, size_t size) {
         }
         // no guest signal — retry the host read
     }
-    if (eintr_count >= 3) {
+    if (eintr_count >= 3 && ish_netdiag() >= 1) {
         printk("NETDIAG sock_read-eintr(pid=%d comm=%s fd=%d) count=%d err=%d\n",
                current->pid, current->comm, fd->real_fd, eintr_count, err);
     }
@@ -2433,7 +2455,7 @@ static ssize_t sock_write(struct fd *fd, const void *buf, size_t size) {
             if (pending) { err = _EINTR; break; }
         }
     }
-    if (eintr_count >= 3) {
+    if (eintr_count >= 3 && ish_netdiag() >= 1) {
         printk("NETDIAG sock_write-eintr(pid=%d comm=%s fd=%d) count=%d err=%d\n",
                current->pid, current->comm, fd->real_fd, eintr_count, err);
     }
@@ -2495,12 +2517,22 @@ struct ifreq_ {
         int16_t flags;
         int32_t ivalue;
         struct { addr_t mem_start, mem_end; uint16_t base_addr; uint8_t irq, dma, port; } map;
+        char pad[24];
     };
 };
 struct ifconf_ {
     int32_t len;
     addr_t buf;
 };
+#ifdef _WIN32
+// struct sockaddr_in: family, port, then the address in network order
+static void sock_lo_addr(struct sockaddr_ *sa, uint32_t addr) {
+    memset(sa, 0, sizeof(*sa));
+    sa->family = AF_INET_;
+    uint32_t net = htonl(addr);
+    memcpy(sa->data + 2, &net, 4);
+}
+#else
 
 static int ifflags_from_host(unsigned host) {
     static const struct { unsigned host; int linux_; } map[] = {
@@ -2612,6 +2644,7 @@ static int sock_ifreq(int cmd, struct ifreq_ *req) {
     freeifaddrs(ifas);
     return err;
 }
+#endif
 
 static ssize_t sock_ioctl_size(int cmd) {
     switch (cmd) {
@@ -2625,6 +2658,41 @@ static ssize_t sock_ioctl_size(int cmd) {
 }
 
 static int sock_ioctl(struct fd *fd, int cmd, void *arg) {
+#ifdef _WIN32
+    if (cmd == SIOCGIFCONF_) {
+        struct ifconf_ *conf = arg;
+        struct ifreq_ lo = {.name = "lo"};
+        sock_lo_addr(&lo.addr, 0x7f000001);
+        if (conf->buf == 0) {
+            conf->len = sizeof(lo);
+            return 0;
+        }
+        if (conf->len < (int32_t) sizeof(lo)) {
+            conf->len = 0;
+            return 0;
+        }
+        if (user_write(conf->buf, &lo, sizeof(lo)))
+            return _EFAULT;
+        conf->len = sizeof(lo);
+        return 0;
+    }
+    if (sock_ioctl_size(cmd) == sizeof(struct ifreq_) && realfs_ioctl_size(cmd) < 0) {
+        struct ifreq_ *req = arg;
+        if (strncmp(req->name, "lo", sizeof(req->name)) != 0)
+            return _ENODEV;
+        memset(req->pad, 0, sizeof(req->pad));
+        switch (cmd) {
+            case SIOCGIFFLAGS_: req->flags = 0x1 | 0x8 | 0x40; break;   // IFF_UP, IFF_LOOPBACK, IFF_RUNNING
+            case SIOCGIFADDR_: sock_lo_addr(&req->addr, 0x7f000001); break;
+            case SIOCGIFBRDADDR_: sock_lo_addr(&req->addr, 0); break;
+            case SIOCGIFNETMASK_: sock_lo_addr(&req->addr, 0xff000000); break;
+            case SIOCGIFMTU_: req->ivalue = 65536; break;
+            case SIOCGIFHWADDR_: req->addr.family = 772; break;   // ARPHRD_LOOPBACK, all zeroes
+            case SIOCGIFINDEX_: req->ivalue = 1; break;
+        }
+        return 0;
+    }
+#else
     switch (cmd) {
         case SIOCGIFCONF_:
             return sock_ifconf(arg);
@@ -2632,6 +2700,7 @@ static int sock_ioctl(struct fd *fd, int cmd, void *arg) {
         case SIOCGIFMTU_: case SIOCGIFHWADDR_: case SIOCGIFINDEX_: case SIOCGIFTXQLEN_:
             return sock_ifreq(cmd, arg);
     }
+#endif
     return realfs_ioctl(fd, cmd, arg);
 }
 
@@ -2674,8 +2743,8 @@ static struct socket_call {
     {(syscall_t) sys_getsockopt, 5},
     {(syscall_t) sys_sendmsg, 3},
     {(syscall_t) sys_recvmsg, 3},
-    {NULL}, // accept4
-    {NULL}, // recvmmsg
+    {(syscall_t) sys_accept4, 4},
+    {(syscall_t) sys_recvmmsg, 5},
     {(syscall_t) sys_sendmmsg, 4},
 };
 

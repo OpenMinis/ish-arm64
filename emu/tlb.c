@@ -5,7 +5,26 @@
 #include "kernel/fs.h"
 #include "util/sync.h"
 
+#ifdef GUEST_X86_64
+_Atomic(unsigned) tlb_xsites;
+// ISH_XLAT_SITESTATS: the calling thread's counts, when it exits
+static __thread struct tlb *stats_tlb;
+void (*tlb_stats_hook)(void);   // the translator's own (ISH_XLAT_SITEDUMP)
+void tlb_stats_exit(void) {
+    if (tlb_stats_hook != NULL)
+        tlb_stats_hook();
+    struct tlb *tlb = stats_tlb;
+    if (tlb != NULL && getenv("ISH_XLAT_SITESTATS"))
+        fprintf(stderr, "[xsite] sites %u flushes %llu misses %llu checks %llu lookups %llu sp-checks %llu members %llu\n", (unsigned) tlb_xsites, (unsigned long long) tlb->xs_flush,
+                (unsigned long long) tlb->xs_miss, (unsigned long long) tlb->xs_check, (unsigned long long) tlb->xs_lookup,
+                (unsigned long long) tlb->xs_check_sp, (unsigned long long) tlb->xs_member);
+}
+#endif
+
 void tlb_refresh(struct tlb *tlb, struct mmu *mmu) {
+#ifdef GUEST_X86_64
+    stats_tlb = tlb;
+#endif
 #if ISH_MAC_OPT
     if (tlb->mmu == mmu) {
         uint64_t changes = __atomic_load_n(&mmu->changes, __ATOMIC_ACQUIRE);
@@ -40,7 +59,7 @@ void tlb_refresh(struct tlb *tlb, struct mmu *mmu) {
     tlb_flush(tlb);
 }
 
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
 void tlb_attach(struct tlb *tlb, struct mmu *mmu) {
     lock(&mmu->tlbs_lock);
     list_add(&mmu->tlbs, &tlb->tlbs_link);
@@ -76,8 +95,24 @@ void mmu_tlbs_stale(struct mmu *mmu) {
 
 void tlb_flush(struct tlb *tlb) {
     tlb->mem_changes = tlb->mmu->changes;
+#ifdef GUEST_X86_64
+    if (!tlb->filled && tlb->xsite_inited) {
+        tlb->xs_flush++;
+        return;
+    }
+    tlb->filled = false;
+#endif
     for (unsigned i = 0; i < TLB_SIZE; i++)
         tlb->entries[i] = (struct tlb_entry) {.page = TLB_PAGE_EMPTY, .page_if_writable = TLB_PAGE_EMPTY};
+#ifdef GUEST_X86_64
+    tlb->xs_flush++;
+    unsigned used = tlb_xsites, size = sizeof(tlb->xsite) / sizeof(tlb->xsite[0]);
+    if (used > size || !tlb->xsite_inited)
+        used = size;
+    tlb->xsite_inited = true;
+    for (unsigned i = 0; i < used; i++)
+        tlb->xsite[i].page = TLB_PAGE_EMPTY;
+#endif
 }
 
 #if ISH_MAC_OPT
@@ -162,6 +197,9 @@ __no_instrument void *tlb_handle_miss(struct tlb *tlb, addr_t addr, int type) {
     // so the gen we stamp on the entry truly matches the backing it points at.
     uint64_t gen;
     char *ptr;
+#ifdef GUEST_X86_64
+    tlb->xs_miss++;
+#endif
     // A write miss on a CoW page performs the copy inside mmu_translate, which
     // itself bumps mmu->changes; the retry then sees a stable generation once
     // the page is resolved. Bound the loop so a thread continuously remapping
@@ -169,7 +207,7 @@ __no_instrument void *tlb_handle_miss(struct tlb *tlb, addr_t addr, int type) {
     // translation (the per-block coherence check will still catch a later
     // change).
     for (int attempt = 0; ; attempt++) {
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
         // Clear the stale mark before reading the generation: a change this
         // read misses marks the TLB stale again (mmu_tlbs_stale()).
         __atomic_store_n(&tlb->stale, 0, __ATOMIC_SEQ_CST);
@@ -207,9 +245,12 @@ __no_instrument void *tlb_handle_miss(struct tlb *tlb, addr_t addr, int type) {
     tlb->dirty_page = TLB_PAGE(addr);
 
     struct tlb_entry *tlb_ent = &tlb->entries[TLB_INDEX(addr)];
+#ifdef GUEST_X86_64
+    tlb->filled = true;
+#endif
     tlb_ent->page = TLB_PAGE(addr);
     tlb_ent->data_minus_addr = (uintptr_t) ptr - TLB_PAGE(addr);
-#ifdef GUEST_ARM64
+#ifdef GUEST_64BIT
     // Record the coherence generation this host pointer is valid for. A hit on
     // this entry is only trustworthy while mmu->changes still equals this; if
     // another thread remapped the page (CoW/mmap/munmap) mmu->changes advances

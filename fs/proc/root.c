@@ -17,9 +17,7 @@ static int proc_show_stat(struct proc_entry *UNUSED(entry), struct proc_data *bu
     proc_printf(buf, "cpu  %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64"\n", usage.user_ticks, usage.nice_ticks, usage.system_ticks, usage.idle_ticks);
 
     // calculate btime (boot time in seconds since epoch) by subtracting uptime from current time
-    struct uptime_info uptime = get_uptime();
-    struct timespec uptime_ts = {.tv_sec = uptime.uptime_ticks / 100, .tv_nsec = uptime.uptime_ticks % 100};
-    struct timespec boot_time = timespec_subtract(timespec_now(CLOCK_REALTIME), uptime_ts);
+    struct timespec boot_time = timespec_subtract(timespec_now(CLOCK_REALTIME), timespec_now(CLOCK_MONOTONIC));
     proc_printf(buf, "btime %ld\n", boot_time.tv_sec);
 
     return 0;
@@ -50,12 +48,12 @@ static int proc_show_cpuinfo(struct proc_entry *UNUSED(entry), struct proc_data 
 }
 
 static void show_kb(struct proc_data *buf, const char *name, uint64_t value) {
-    proc_printf(buf, "%s%8"PRIu64" kB\n", name, value / 1000);
+    proc_printf(buf, "%s%8"PRIu64" kB\n", name, value / 1024);
 }
 
 static int proc_show_meminfo(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
     struct mem_usage usage = get_mem_usage();
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
     // Cap reported memory to match sys_sysinfo limit.
     // Reporting full host RAM (e.g. 24GB) causes V8 to set heap_size_limit=4GB
     // which exhausts the emulator's limited address space.
@@ -67,6 +65,9 @@ static int proc_show_meminfo(struct proc_entry *UNUSED(entry), struct proc_data 
 #endif
     show_kb(buf, "MemTotal:       ", usage.total);
     show_kb(buf, "MemFree:        ", usage.free);
+    // what a program may still have: the JVM sizes its heap from this, and
+    // without it falls back to assuming 128 GB
+    show_kb(buf, "MemAvailable:   ", usage.free);
     show_kb(buf, "MemShared:      ", usage.free);
     // a bunch of crap busybox top needs to see or else it gets stack garbage
     show_kb(buf, "Shmem:          ", 0);
@@ -82,10 +83,13 @@ static int proc_show_meminfo(struct proc_entry *UNUSED(entry), struct proc_data 
     return 0;
 }
 
+// Seconds since boot, to the hundredth, as CLOCK_BOOTTIME counts them for the
+// guest (sys_clock_gettime). (get_uptime() counts whole seconds: read as
+// hundredths, the clock ran 100 times slow.)
 static int proc_show_uptime(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    struct uptime_info uptime_info = get_uptime();
-    unsigned long uptime = uptime_info.uptime_ticks;
-    proc_printf(buf, "%lu.%lu %lu.%lu\n", uptime / 100, uptime % 100, uptime / 100, uptime % 100);
+    struct timespec up = timespec_now(CLOCK_MONOTONIC);
+    unsigned long sec = (unsigned long) up.tv_sec, hundredths = (unsigned long) (up.tv_nsec / 10000000);
+    proc_printf(buf, "%lu.%02lu %lu.%02lu\n", sec, hundredths, sec, hundredths);
     return 0;
 }
 

@@ -20,8 +20,8 @@
 int xsave_extra = 0;
 int fxsave_extra = 0;
 static void sigmask_set(sigset_t_ set);
-static void altstack_to_user(struct sighand *sighand, struct stack_t_ *user_stack);
-static bool is_on_altstack(addr_t sp, struct sighand *sighand);
+static void altstack_to_user(struct task *task, struct stack_t_ *user_stack);
+static bool is_on_altstack(addr_t sp, struct task *task);
 
 static int signal_is_blockable(int sig) {
     return sig != SIGKILL_ && sig != SIGSTOP_;
@@ -266,6 +266,58 @@ int send_group_signal(dword_t pgid, int sig, struct siginfo_ info) {
     return 0;
 }
 
+// every process of session sid (ish.exe --serve's commands)
+int send_session_signal(dword_t sid, int sig, struct siginfo_ info) {
+    lock(&pids_lock);
+    struct pid *pid = pid_get(sid);
+    int sent = 0;
+    if (pid != NULL) {
+        struct tgroup *tgroup;
+        list_for_each_entry(&pid->session, tgroup, session) {
+            if (tgroup->leader->zombie)
+                continue;
+            send_signal(process_signal_target(tgroup->leader, sig), sig, info);
+            sent++;
+        }
+    }
+    unlock(&pids_lock);
+    return sent > 0 ? 0 : _ESRCH;
+}
+
+#ifdef _WIN32
+// every process descended from one command of ish.exe --serve, wherever it
+// went (setsid, a double fork); how many got it
+int send_tree_signal(uint64_t tree, int sig, struct siginfo_ info) {
+    int sent = 0;
+    lock(&pids_lock);
+    for (dword_t p = 2; p <= MAX_PID; p++) {
+        struct task *t = pid_get_task(p);
+        if (t == NULL || t != t->group->leader || t->group->serve_tree != tree ||
+                list_empty(&t->group->threads))
+            continue;
+        send_signal(process_signal_target(t, sig), sig, info);
+        sent++;
+    }
+    unlock(&pids_lock);
+    return sent;
+}
+#endif
+
+// every process but init
+int send_all_signal(int sig, struct siginfo_ info) {
+    lock(&pids_lock);
+    int sent = 0;
+    for (dword_t id = 2; id <= MAX_PID; id++) {
+        struct task *task = pid_get_task(id);
+        if (task == NULL || task->zombie || task != task->group->leader)
+            continue;
+        send_signal(process_signal_target(task, sig), sig, info);
+        sent++;
+    }
+    unlock(&pids_lock);
+    return sent > 0 ? 0 : _ESRCH;
+}
+
 static addr_t sigreturn_trampoline(const char *name) {
     addr_t sigreturn_addr = vdso_symbol(name);
     if (sigreturn_addr == 0) {
@@ -275,7 +327,7 @@ static addr_t sigreturn_trampoline(const char *name) {
 }
 
 int sigset_size_valid(dword_t size) {
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
     return size >= sizeof(sigset_t_) && (size % sizeof(sigset_t_) == 0);
 #else
     return size == sizeof(sigset_t_);
@@ -285,7 +337,7 @@ int sigset_size_valid(dword_t size) {
 int user_get_sigset(addr_t addr, dword_t size, sigset_t_ *out) {
     if (!sigset_size_valid(size))
         return _EINVAL;
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
     uint64_t word = 0;
     if (user_read(addr, &word, sizeof(word)))
         return _EFAULT;
@@ -301,7 +353,7 @@ int user_get_sigset(addr_t addr, dword_t size, sigset_t_ *out) {
 int user_put_sigset(addr_t addr, dword_t size, sigset_t_ set) {
     if (!sigset_size_valid(size))
         return _EINVAL;
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
     uint64_t word = (uint64_t) set;
     if (user_write(addr, &word, sizeof(word)))
         return _EFAULT;
@@ -323,7 +375,7 @@ int user_put_sigset(addr_t addr, dword_t size, sigset_t_ set) {
 #endif
 }
 
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
 struct sigaction_arm64_kernel {
     uint64_t handler;
     uint64_t flags;
@@ -403,7 +455,91 @@ static void setup_sigcontext(struct sigcontext_ *sc, struct cpu_state *cpu) {
     term[0] = 0;  // magic = 0 terminates
     term[1] = 0;  // size = 0
 }
+#elif defined(GUEST_X86_64)
+static void save_fpstate(struct fpstate_ *fp, struct cpu_state *cpu) {
+    memset(fp, 0, sizeof(*fp));
+    fp->cwd = cpu->fcw;
+    fp->swd = cpu->fsw;
+    for (int i = 0; i < 8; i++)
+        memcpy(&fp->st_space[i * 4], &cpu->fp[(cpu->top + i) % 8], 10);
+    fp->mxcsr = cpu->mxcsr;
+    fp->mxcsr_mask = 0xffff;
+    memcpy(fp->xmm_space, cpu->xmm, sizeof(fp->xmm_space));
+}
+
+static void restore_fpstate(struct cpu_state *cpu, const struct fpstate_ *fp) {
+    cpu->fcw = fp->cwd;
+    cpu->fsw = fp->swd;
+    for (int i = 0; i < 8; i++)
+        memcpy(&cpu->fp[(cpu->top + i) % 8], &fp->st_space[i * 4], 10);
+    cpu->mxcsr = fp->mxcsr & 0xffff;
+    memcpy(cpu->xmm, fp->xmm_space, sizeof(fp->xmm_space));
+}
+
+static void setup_sigcontext(struct sigcontext_ *sc, struct cpu_state *cpu) {
+    memset(sc, 0, sizeof(*sc));
+    sc->r8 = cpu->r8;
+    sc->r9 = cpu->r9;
+    sc->r10 = cpu->r10;
+    sc->r11 = cpu->r11;
+    sc->r12 = cpu->r12;
+    sc->r13 = cpu->r13;
+    sc->r14 = cpu->r14;
+    sc->r15 = cpu->r15;
+    sc->di = cpu->rdi;
+    sc->si = cpu->rsi;
+    sc->bp = cpu->rbp;
+    sc->bx = cpu->rbx;
+    sc->dx = cpu->rdx;
+    sc->ax = cpu->rax;
+    sc->cx = cpu->rcx;
+    sc->sp = cpu->rsp;
+    sc->ip = cpu->rip;
+    collapse_flags(cpu);
+    sc->flags = cpu->eflags;
+    sc->cs = 0x33; // __USER_CS
+    sc->ss = 0x2b; // __USER_DS
+    sc->trapno = cpu->trapno;
+    if (cpu->trapno == INT_GPF)
+        sc->cr2 = cpu->segfault_addr;
+    sc->oldmask = current->blocked;
+}
 #else
+// The x87/MMX/SSE state, saved below the signal frame where sigcontext's
+// fpstate points (as Linux does), and restored by sigreturn. Without it a
+// handler that touches the XMM registers -- Go's signal handler does, through
+// memmove -- hands the interrupted code corrupted registers.
+static void save_fpstate(struct fpstate_ *fp, struct cpu_state *cpu) {
+    memset(fp, 0, sizeof(*fp));
+    fp->cw = 0xffff0000 | cpu->fcw;
+    fp->sw = 0xffff0000 | cpu->fsw;
+    fp->tag = 0xffffffff;
+    for (int i = 0; i < 8; i++) {
+        float80 *st = &cpu->fp[(cpu->top + i) % 8];
+        memcpy(&fp->st[i], st, 10);
+        memcpy(&fp->fxsr_st[i], st, 10);
+    }
+    fp->magic = 0; // FXSR data follows
+    fp->_fxsr_env[0] = cpu->fcw | ((dword_t) cpu->fsw << 16);
+    fp->mxcsr = cpu->mxcsr;
+    memcpy(fp->xmm, cpu->xmm, sizeof(fp->xmm));
+    // iSH keeps the MMX registers apart from the x87 stack
+    static_assert(sizeof(fp->padding) >= sizeof(cpu->mm), "room for mm");
+    memcpy(fp->padding, cpu->mm, sizeof(cpu->mm));
+}
+
+static void restore_fpstate(struct cpu_state *cpu, const struct fpstate_ *fp) {
+    cpu->fcw = fp->cw;
+    cpu->fsw = fp->sw;
+    for (int i = 0; i < 8; i++)
+        memcpy(&cpu->fp[(cpu->top + i) % 8], fp->magic == 0 ? (const void *) &fp->fxsr_st[i] : (const void *) &fp->st[i], 10);
+    if (fp->magic == 0) {
+        cpu->mxcsr = fp->mxcsr & 0xffff;
+        memcpy(cpu->xmm, fp->xmm, sizeof(cpu->xmm));
+        memcpy(cpu->mm, fp->padding, sizeof(cpu->mm));
+    }
+}
+
 static void setup_sigcontext(struct sigcontext_ *sc, struct cpu_state *cpu) {
     sc->ax = cpu->eax;
     sc->bx = cpu->ebx;
@@ -424,6 +560,17 @@ static void setup_sigcontext(struct sigcontext_ *sc, struct cpu_state *cpu) {
 }
 #endif
 
+#ifdef GUEST_X86_64
+static void setup_rt_sigframe(struct siginfo_ *info, struct rt_sigframe_ *frame) {
+    frame->restorer = sigreturn_trampoline("__kernel_rt_sigreturn");
+    frame->info = *info;
+    frame->uc.flags = 0;
+    frame->uc.link = 0;
+    altstack_to_user(current, &frame->uc.stack);
+    setup_sigcontext(&frame->uc.mcontext, &current->cpu);
+    frame->uc.sigmask = current->blocked;
+}
+#else
 static void setup_sigframe(struct siginfo_ *info, struct sigframe_ *frame) {
     frame->restorer = sigreturn_trampoline("__kernel_sigreturn");
     frame->sig = info->sig;
@@ -448,7 +595,7 @@ static void setup_rt_sigframe(struct siginfo_ *info, struct rt_sigframe_ *frame)
     frame->info = *info;
     frame->uc.flags = 0;
     frame->uc.link = 0;
-    altstack_to_user(current->sighand, &frame->uc.stack);
+    altstack_to_user(current, &frame->uc.stack);
     setup_sigcontext(&frame->uc.mcontext, &current->cpu);
     frame->uc.sigmask = current->blocked;
 
@@ -464,6 +611,69 @@ static void setup_rt_sigframe(struct siginfo_ *info, struct rt_sigframe_ *frame)
     };
     memcpy(frame->retcode, &rt_retcode, sizeof(rt_retcode));
 }
+#endif
+
+#ifdef GUEST_X86_64
+// Long mode signal delivery (arch/x86/kernel/signal_64.c): the frame goes
+// below the 128-byte red zone (or on the altstack), under the fxsave area,
+// with rsp + 8 16-byte aligned as at a function entry.
+static void setup_frame_x86_64(struct sigaction_ *action, struct siginfo_ *info) {
+    struct cpu_state *cpu = &current->cpu;
+    // SA_RESTART: rewind over `syscall` and put the number back in rax
+    if ((action->flags & SA_RESTART_) && current->syscall_restartable &&
+            cpu->rip == current->syscall_restart_pc) {
+        cpu->rip -= 2;
+        cpu->rax = current->syscall_restart_num;
+    }
+    // Either way a handler ran: without SA_RESTART it sees EINTR, and the
+    // no-handler restart in receive_signals() must not fire as well.
+    current->syscall_restartable = false;
+
+    struct rt_sigframe_ frame = {};
+    setup_rt_sigframe(info, &frame);
+
+    addr_t sp = cpu->rsp - 128;
+    if ((action->flags & SA_ONSTACK_) && current->altstack &&
+            !is_on_altstack(cpu->rsp, current))
+        sp = current->altstack + current->altstack_size;
+
+    sp -= sizeof(struct fpstate_);
+    sp &= ~(addr_t) 0x3f;
+    addr_t fpstate_addr = sp;
+    struct fpstate_ fps;
+    save_fpstate(&fps, cpu);
+    if (user_write(fpstate_addr, &fps, sizeof(fps)))
+        fpstate_addr = 0;
+    frame.uc.mcontext.fpstate = fpstate_addr;
+
+    sp -= sizeof(frame);
+    sp = (sp & ~(addr_t) 0xf) - 8;
+
+    if (!(action->flags & SA_NODEFER_))
+        sigset_add(&current->blocked, info->sig);
+    current->blocked |= action->mask;
+
+    if (user_write(sp, &frame, sizeof(frame))) {
+        printk("failed to install frame for %d at %#llx\n", info->sig, (unsigned long long) sp);
+        deliver_signal(current, SIGSEGV_, SIGINFO_NIL);
+    }
+
+    cpu->rsp = sp;
+    cpu->rip = action->handler;
+    cpu->rdi = info->sig;
+    cpu->rsi = sp + offsetof(struct rt_sigframe_, info);
+    cpu->rdx = sp + offsetof(struct rt_sigframe_, uc);
+    cpu->rax = 0;
+    // the handler starts with a clean FPU and DF clear, like on Linux
+    cpu->fcw = 0x37f;
+    cpu->fsw = 0;
+    cpu->mxcsr = 0x1f80;
+    collapse_flags(cpu);
+    cpu->eflags &= ~DF_FLAG;
+    cpu->df_offset = 1;
+    expand_flags(cpu);
+}
+#endif
 
 static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
     int sig = info->sig;
@@ -561,6 +771,9 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
     }
 
     struct sigaction_ *action = &sighand->action[info->sig];
+#ifdef GUEST_X86_64
+    setup_frame_x86_64(action, info);
+#else
     bool need_siginfo = action->flags & SA_SIGINFO_;
 #if defined(GUEST_ARM64)
     // ARM64 only provides __kernel_rt_sigreturn in the VDSO.
@@ -591,6 +804,14 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
     // Either way a handler ran: without SA_RESTART it sees EINTR, and the
     // no-handler restart in receive_signals() must not fire as well.
     current->syscall_restartable = false;
+#else
+    // x86: rewind over `int $0x80` and put the syscall number back in eax.
+    if ((action->flags & SA_RESTART_) && current->syscall_restartable &&
+            current->cpu.eip == current->syscall_restart_pc) {
+        current->cpu.eip -= 2;
+        current->cpu.eax = current->syscall_restart_num;
+        current->syscall_restartable = false;
+    }
 #endif
 
     // setup the frame
@@ -629,9 +850,9 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
     // on the altstack made sp fall outside those bounds, so the handler took
     // the bail path and never parked — the GC suspender then re-signalled
     // forever (the claude-cli startup deadlock).
-    if ((action->flags & SA_ONSTACK_) && sighand->altstack &&
-            !is_on_altstack(sp, sighand)) {
-        sp = sighand->altstack + sighand->altstack_size;
+    if ((action->flags & SA_ONSTACK_) && current->altstack &&
+            !is_on_altstack(sp, current)) {
+        sp = current->altstack + current->altstack_size;
     }
     if (xsave_extra) {
         // do as the kernel does
@@ -641,6 +862,26 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
         sp &=~ 0x3f;
         sp -= fxsave_extra;
     }
+#if !defined(GUEST_ARM64)
+    // FPU state area (fpu__alloc_mathframe): 16-byte aligned, below the frame
+    sp -= sizeof(struct fpstate_);
+    sp &= ~0xf;
+    addr_t fpstate_addr = sp;
+    {
+        struct fpstate_ fps;
+        save_fpstate(&fps, &current->cpu);
+        if (user_write(fpstate_addr, &fps, sizeof(fps)))
+            fpstate_addr = 0;
+        if (need_siginfo)
+            frame.rt_sigframe.uc.mcontext.fpstate = fpstate_addr;
+        else
+            frame.sigframe.sc.fpstate = fpstate_addr;
+        // the handler starts with a clean FPU, like on Linux
+        current->cpu.fcw = 0x37f;
+        current->cpu.fsw = 0;
+        current->cpu.mxcsr = 0x1f80;
+    }
+#endif
     sp -= frame_size;
 #if defined(GUEST_ARM64)
     // ARM64 requires the stack to be 16-byte aligned.
@@ -688,6 +929,7 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
     else
         current->cpu.regs[30] = frame.sigframe.restorer;
 #endif
+#endif // GUEST_X86_64
 
     if (action->flags & SA_RESETHAND_)
         *action = (struct sigaction_) {.handler = SIG_DFL_};
@@ -775,7 +1017,16 @@ void receive_signals() {
         current->cpu.regs[0] = current->syscall_restart_arg0;
         current->syscall_restartable = false;
     }
+#elif defined(GUEST_X86_64)
+    if (received && current->syscall_restartable &&
+            current->cpu.rip == current->syscall_restart_pc &&
+            current->cpu.rax == (uint64_t) (int64_t) _EINTR) {
+        current->cpu.rip -= 2;
+        current->cpu.rax = current->syscall_restart_num;
+        current->syscall_restartable = false;
+    }
 #endif
+    (void) received;
 
     unlock(&sighand->lock);
 
@@ -794,7 +1045,64 @@ void receive_signals() {
     }
 }
 
-#if defined(GUEST_ARM64)
+#if defined(GUEST_X86_64)
+static void restore_sigcontext(struct sigcontext_ *context, struct cpu_state *cpu) {
+    cpu->r8 = context->r8;
+    cpu->r9 = context->r9;
+    cpu->r10 = context->r10;
+    cpu->r11 = context->r11;
+    cpu->r12 = context->r12;
+    cpu->r13 = context->r13;
+    cpu->r14 = context->r14;
+    cpu->r15 = context->r15;
+    cpu->rdi = context->di;
+    cpu->rsi = context->si;
+    cpu->rbp = context->bp;
+    cpu->rbx = context->bx;
+    cpu->rdx = context->dx;
+    cpu->rax = context->ax;
+    cpu->rcx = context->cx;
+    cpu->rsp = context->sp;
+    cpu->rip = context->ip;
+    collapse_flags(cpu);
+    // AC, RF, OF, DF, TF, SF, ZF, AF, PF, CF, as on i386
+    const dword_t use_flags = 0b1010000110111010101;
+    cpu->eflags = (context->flags & use_flags) | (cpu->eflags & ~use_flags);
+    cpu->df_offset = (cpu->eflags & DF_FLAG) ? -1 : 1;
+    expand_flags(cpu);
+}
+
+int64_t sys_rt_sigreturn() {
+    struct cpu_state *cpu = &current->cpu;
+    struct rt_sigframe_ frame;
+    // the handler's ret popped pretcode
+    addr_t frame_addr = cpu->rsp - 8;
+    if (user_get(frame_addr, frame)) {
+        deliver_signal(current, SIGSEGV_, SIGINFO_NIL);
+        return _EFAULT;
+    }
+    restore_sigcontext(&frame.uc.mcontext, cpu);
+    if (frame.uc.mcontext.fpstate != 0) {
+        struct fpstate_ fps;
+        if (user_get(frame.uc.mcontext.fpstate, fps) == 0)
+            restore_fpstate(cpu, &fps);
+    }
+
+    lock(&current->sighand->lock);
+    if (!is_on_altstack(frame_addr, current) &&
+            frame.uc.stack.size >= MINSIGSTKSZ_) {
+        current->altstack = frame.uc.stack.stack;
+        current->altstack_size = frame.uc.stack.size;
+    }
+    sigmask_set(frame.uc.sigmask);
+    unlock(&current->sighand->lock);
+    return (int64_t) cpu->rax;
+}
+
+int64_t sys_sigreturn() {
+    return _ENOSYS;
+}
+#elif defined(GUEST_ARM64)
 static void restore_sigcontext(struct sigcontext_ *context, struct cpu_state *cpu) {
     memcpy(cpu->regs, context->regs, sizeof(cpu->regs));
     cpu->sp = context->sp;
@@ -827,9 +1135,16 @@ static void restore_sigcontext(struct sigcontext_ *context, struct cpu_state *cp
     // Use AC, RF, OF, DF, TF, SF, ZF, AF, PF, CF
 #define USE_FLAGS 0b1010000110111010101
     cpu->eflags = (context->flags & USE_FLAGS) | (cpu->eflags & ~USE_FLAGS);
+    // The gadgets read the arithmetic flags from the lazy state (res, cf,
+    // of, flags_res...), which still holds the handler's last operation:
+    // rebuild it from the restored eflags, or the interrupted code's next
+    // jcc tests the handler's flags (Go's `TESTL $7, ptr; JZ` between a
+    // preemption signal and its sigreturn panicked "unaligned 64-bit atomic").
+    expand_flags(cpu);
 }
 #endif
 
+#ifndef GUEST_X86_64
 int64_t sys_rt_sigreturn() {
     struct cpu_state *cpu = &current->cpu;
     struct rt_sigframe_ frame;
@@ -850,13 +1165,20 @@ int64_t sys_rt_sigreturn() {
         return _EFAULT;
     }
     restore_sigcontext(&frame.uc.mcontext, cpu);
+#if !defined(GUEST_ARM64)
+    if (frame.uc.mcontext.fpstate != 0) {
+        struct fpstate_ fps;
+        if (user_get(frame.uc.mcontext.fpstate, fps) == 0)
+            restore_fpstate(cpu, &fps);
+    }
+#endif
 
     lock(&current->sighand->lock);
     // FIXME this duplicates logic from sys_sigaltstack
-    if (!is_on_altstack(sp, current->sighand) &&
+    if (!is_on_altstack(sp, current) &&
             frame.uc.stack.size >= MINSIGSTKSZ_) {
-        current->sighand->altstack = frame.uc.stack.stack;
-        current->sighand->altstack_size = frame.uc.stack.size;
+        current->altstack = frame.uc.stack.stack;
+        current->altstack_size = frame.uc.stack.size;
     }
     sigmask_set(frame.uc.sigmask);
     unlock(&current->sighand->lock);
@@ -891,6 +1213,13 @@ int64_t sys_sigreturn() {
         return _EFAULT;
     }
     restore_sigcontext(&frame.sc, cpu);
+#if !defined(GUEST_ARM64)
+    if (frame.sc.fpstate != 0) {
+        struct fpstate_ fps;
+        if (user_get(frame.sc.fpstate, fps) == 0)
+            restore_fpstate(cpu, &fps);
+    }
+#endif
 
     lock(&current->sighand->lock);
 #if defined(GUEST_ARM64)
@@ -906,6 +1235,8 @@ int64_t sys_sigreturn() {
     return cpu->eax;
 #endif
 }
+
+#endif // GUEST_X86_64
 
 struct sighand *sighand_new() {
     struct sighand *sighand = malloc(sizeof(struct sighand));
@@ -952,7 +1283,7 @@ dword_t sys_rt_sigaction(dword_t signum, addr_t action_addr, addr_t oldaction_ad
         return _EINVAL;
     struct sigaction_ action = {}, oldaction;
     if (action_addr != 0) {
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
         int err = user_get_sigaction_arm64(action_addr, sigset_size, &action);
         if (err)
             return err;
@@ -973,7 +1304,7 @@ dword_t sys_rt_sigaction(dword_t signum, addr_t action_addr, addr_t oldaction_ad
 
     if (oldaction_addr != 0)
     {
-#if defined(GUEST_ARM64)
+#if defined(GUEST_64BIT)
         int err = user_put_sigaction_arm64(oldaction_addr, sigset_size, &oldaction);
         if (err)
             return err;
@@ -1056,62 +1387,53 @@ int_t sys_rt_sigpending(addr_t set_addr, dword_t size) {
     return user_put_sigset(set_addr, size, pending);
 }
 
-static bool is_on_altstack(addr_t sp, struct sighand *sighand) {
-    return sp > sighand->altstack && sp <= sighand->altstack + sighand->altstack_size;
+static bool is_on_altstack(addr_t sp, struct task *task) {
+    return sp > task->altstack && sp <= task->altstack + task->altstack_size;
 }
 
-static void altstack_to_user(struct sighand *sighand, struct stack_t_ *user_stack) {
-    user_stack->stack = sighand->altstack;
-    user_stack->size = sighand->altstack_size;
+static void altstack_to_user(struct task *task, struct stack_t_ *user_stack) {
+    user_stack->stack = task->altstack;
+    user_stack->size = task->altstack_size;
     user_stack->flags = 0;
-    if (sighand->altstack == 0)
+    if (task->altstack == 0)
         user_stack->flags |= SS_DISABLE_;
 #if defined(GUEST_ARM64)
-    if (is_on_altstack(current->cpu.sp, sighand))
+    if (is_on_altstack(task->cpu.sp, task))
 #else
-    if (is_on_altstack(current->cpu.esp, sighand))
+    if (is_on_altstack(task->cpu.esp, task))
 #endif
         user_stack->flags |= SS_ONSTACK_;
 }
 
 dword_t sys_sigaltstack(addr_t ss_addr, addr_t old_ss_addr) {
     STRACE("sigaltstack(0x%x, 0x%x)", ss_addr, old_ss_addr);
-    struct sighand *sighand = current->sighand;
-    lock(&sighand->lock);
+    // only ever touched by its own thread: no lock
     if (old_ss_addr != 0) {
         struct stack_t_ old_ss;
-        altstack_to_user(sighand, &old_ss);
-        if (user_put(old_ss_addr, old_ss)) {
-            unlock(&sighand->lock);
+        altstack_to_user(current, &old_ss);
+        if (user_put(old_ss_addr, old_ss))
             return _EFAULT;
-        }
     }
     if (ss_addr != 0) {
 #if defined(GUEST_ARM64)
-        if (is_on_altstack(current->cpu.sp, sighand)) {
+        if (is_on_altstack(current->cpu.sp, current))
 #else
-        if (is_on_altstack(current->cpu.esp, sighand)) {
+        if (is_on_altstack(current->cpu.esp, current))
 #endif
-            unlock(&sighand->lock);
             return _EPERM;
-        }
         struct stack_t_ ss;
-        if (user_get(ss_addr, ss)) {
-            unlock(&sighand->lock);
+        if (user_get(ss_addr, ss))
             return _EFAULT;
-        }
         if (ss.flags & SS_DISABLE_) {
-            sighand->altstack = 0;
+            current->altstack = 0;
+            current->altstack_size = 0;
         } else {
-            if (ss.size < MINSIGSTKSZ_) {
-                unlock(&sighand->lock);
+            if (ss.size < MINSIGSTKSZ_)
                 return _ENOMEM;
-            }
-            sighand->altstack = ss.stack;
-            sighand->altstack_size = ss.size;
+            current->altstack = ss.stack;
+            current->altstack_size = ss.size;
         }
     }
-    unlock(&sighand->lock);
     return 0;
 }
 

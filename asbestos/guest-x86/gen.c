@@ -7,16 +7,16 @@
 #include "emu/arch/x86/vec.h"
 #include "emu/interrupt.h"
 
-static int gen_step32(struct gen_state *state, struct tlb *tlb);
-static int gen_step16(struct gen_state *state, struct tlb *tlb);
+static int gen_step32(struct gen_state *state, struct tlb *tlb, bool seg_gs_in);
+static int gen_step16(struct gen_state *state, struct tlb *tlb, bool seg_gs_in);
 
 int gen_step(struct gen_state *state, struct tlb *tlb) {
     state->orig_ip = state->ip;
     state->orig_ip_extra = 0;
-    return gen_step32(state, tlb);
+    return gen_step32(state, tlb, false);
 }
 
-static void gen(struct gen_state *state, unsigned long thing) {
+static void gen(struct gen_state *state, uintptr_t thing) {
     assert(state->size <= state->capacity);
     // See the ARM64 gen() for why this reports failure instead of dying: a
     // single guest process exhausting memory must not take the app with it.
@@ -25,7 +25,7 @@ static void gen(struct gen_state *state, unsigned long thing) {
     if (state->size >= state->capacity) {
         unsigned new_capacity = state->capacity * 2;
         struct fiber_block *bigger_block = realloc(state->block,
-                sizeof(struct fiber_block) + new_capacity * sizeof(unsigned long));
+                sizeof(struct fiber_block) + new_capacity * sizeof(uintptr_t));
         if (bigger_block == NULL) {
             state->oom = true;
             return;
@@ -47,11 +47,19 @@ bool gen_start(addr_t addr, struct gen_state *state) {
     }
     state->block_patch_ip = 0;
 
-    struct fiber_block *block = malloc(sizeof(struct fiber_block) + state->capacity * sizeof(unsigned long));
+    struct fiber_block *block = malloc(sizeof(struct fiber_block) + state->capacity * sizeof(uintptr_t));
     if (block == NULL)
         return false;
     state->block = block;
     block->addr = addr;
+#ifdef ISH_XJIT
+    block->xjit_code = NULL;
+    block->xjit_data = NULL;
+    block->xjit_entry = 0;
+    block->xjit_link[0] = block->xjit_link[1] = NULL;
+    block->xjit_stub = NULL;
+    block->xjit_counter = NULL;
+#endif
     return true;
 }
 
@@ -69,7 +77,7 @@ void gen_end(struct gen_state *state) {
         list_init(&block->jumps_from_links[i]);
     }
     if (state->block_patch_ip != 0) {
-        block->code[state->block_patch_ip] = (unsigned long) block;
+        block->code[state->block_patch_ip] = (uintptr_t) block;
     }
     if (block->addr != state->ip)
         block->end_addr = state->ip - 1;
@@ -85,14 +93,14 @@ void gen_end(struct gen_state *state) {
 void gen_exit(struct gen_state *state) {
     extern void gadget_exit(void);
     // in case the last instruction didn't end the block
-    gen(state, (unsigned long) gadget_exit);
+    gen(state, (uintptr_t) gadget_exit);
     gen(state, state->ip);
 }
 
 #define DECLARE_LOCALS \
     dword_t addr_offset = 0; \
     bool end_block = false; \
-    bool seg_gs = false
+    bool seg_gs = seg_gs_in
 
 #define FINISH \
     return !end_block
@@ -139,7 +147,7 @@ enum repeat {
 
 typedef void (*gadget_t)(void);
 
-#define GEN(thing) gen(state, (unsigned long) (thing))
+#define GEN(thing) gen(state, (uintptr_t) (thing))
 #define g(g) do { extern void gadget_##g(void); GEN(gadget_##g); } while (0)
 #define gg(_g, a) do { g(_g); GEN(a); } while (0)
 #define ggg(_g, a, b) do { g(_g); GEN(a); GEN(b); } while (0)
@@ -253,14 +261,14 @@ static inline bool gen_op(struct gen_state *state, gadget_t *gadgets, enum arg a
 
 #define POP(thing,z) \
     gg(pop, state->orig_ip); \
-    state->orig_ip_extra = 1ul << 62; /* marks that on segfault the stack pointer should be adjusted */\
+    state->orig_ip_extra = 1ull << 62; /* marks that on segfault the stack pointer should be adjusted */\
     store(thing, z)
 #define PUSH(thing,z) load(thing, z); gg(push, state->orig_ip)
 
 #define INC(val,z) load(val, z); gz(inc, z); store(val, z)
 #define DEC(val,z) load(val, z); gz(dec, z); store(val, z)
 
-#define fake_ip (state->ip | (1ul << 63))
+#define fake_ip (state->ip | (1ull << 63))
 
 #define jump_ips(off1, off2) \
     state->jump_ip[0] = state->size + off1; \
@@ -302,18 +310,23 @@ static inline bool gen_op(struct gen_state *state, gadget_t *gadgets, enum arg a
     gag(skipn, cond_##cc, 0); \
     int start = state->size; \
     load(src, z); store(dst, z); \
-    state->block->code[start - 1] = (state->size - start) * sizeof(long); \
+    state->block->code[start - 1] = (state->size - start) * sizeof(uintptr_t); \
 } while (0)
 #define CMOVN(cc, src, dst,z) do { \
     gag(skip, cond_##cc, 0); \
     int start = state->size; \
     load(src, z); store(dst, z); \
-    state->block->code[start - 1] = (state->size - start) * sizeof(long); \
+    state->block->code[start - 1] = (state->size - start) * sizeof(uintptr_t); \
 } while (0)
 
 #define PUSHF() g(pushf)
 #define POPF() g(popf)
 #define SAHF g(sahf)
+#define FXSAVE   // still nothing for the 32-bit guest
+#define FXRSTOR
+#define CMC g(cmc)
+#define CLC g(clc)
+#define STC g(stc)
 #define CLD g(cld)
 #define STD g(std)
 
@@ -421,6 +434,8 @@ void helper_rdtsc(struct cpu_state *cpu);
 #define FSTENV(val,z) h_write(fpu_stenv, z)
 #define FLDENV(val,z) h_write(fpu_ldenv, z)
 #define FSAVE(val,z) h_write(fpu_save, z)
+#define LDMXCSR(z) h_read(sse_ldmxcsr, z)
+#define STMXCSR(z) h_write(sse_stmxcsr, z)
 #define FRESTORE(val,z) h_write(fpu_restore, z)
 #define FCLEX() h(fpu_clex)
 #define FPOP h(fpu_pop)
@@ -566,8 +581,10 @@ static inline bool gen_vec(enum arg src, enum arg dst, void (*helper)(), gadget_
 
 #define DECODER_RET static int
 #define DECODER_NAME gen_step
-#define DECODER_ARGS struct gen_state *state, struct tlb *tlb
-#define DECODER_PASS_ARGS state, tlb
+// A 0x66 prefix re-enters the other operand-size decoder, so a %gs prefix
+// read before it (65 66 0f 6e ...) has to be handed over.
+#define DECODER_ARGS struct gen_state *state, struct tlb *tlb, bool seg_gs_in
+#define DECODER_PASS_ARGS state, tlb, seg_gs
 
 #define OP_SIZE 32
 #include "emu/arch/x86/decode.h"

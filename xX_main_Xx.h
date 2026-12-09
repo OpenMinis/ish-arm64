@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <signal.h>
@@ -13,6 +14,9 @@
 #include "kernel/native_offload.h"
 #include "kernel/calls.h"
 #include "kernel/hvf.h"
+#ifdef _WIN32
+#include "kernel/serve.h"
+#endif
 #ifdef __APPLE__
 #include <sys/resource.h>
 #define IOPOL_TYPE_VFS_HFS_CASE_SENSITIVITY 1
@@ -20,6 +24,30 @@
 #endif
 
 void real_tty_reset_term(void);
+int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_only);
+void fakefs_set_rootfs_data_path(const char *abs_host_path);
+
+// -b GUEST=HOST[:ro]: show host directory (or file) HOST at GUEST, read-only
+// with :ro. Needs -f; the mount point is replaced by a link to HOST in the
+// rootfs and stays after exit (a later bind of GUEST replaces it).
+static int bind_from_cli(char *spec) {
+    char *host = strchr(spec, '=');
+    if (host == NULL || host == spec || host[1] == '\0') {
+        fprintf(stderr, "ish: -b %s: expected GUEST=HOST[:ro]\n", spec);
+        return _EINVAL;
+    }
+    *host++ = '\0';
+    bool ro = false;
+    size_t n = strlen(host);
+    if (n > 3 && strcmp(host + n - 3, ":ro") == 0) {
+        host[n - 3] = '\0';
+        ro = true;
+    }
+    int err = fakefs_bind_mount(spec, host, ro);
+    if (err < 0)
+        fprintf(stderr, "ish: -b %s=%s: bind failed (%d)\n", spec, host, err);
+    return err;
+}
 
 static void exit_handler(struct task *task, int code) {
     if (task->parent != NULL)
@@ -59,7 +87,9 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
     const char *workdir = NULL;
     const struct fs_ops *fs = &realfs;
     const char *console = "/dev/tty1";
-    while ((opt = getopt(argc, argv, "+r:f:d:c:n:")) != -1) {
+    char **binds = NULL;
+    int nbinds = 0;
+    while ((opt = getopt(argc, argv, "+r:f:d:c:n:b:")) != -1) {
         switch (opt) {
             case 'r':
             case 'f':
@@ -77,6 +107,10 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
                 if (native_offload_add(optarg) < 0)
                     fprintf(stderr, "warning: ignoring -n %s\n", optarg);
                 break;
+            case 'b':
+                binds = realloc(binds, (nbinds + 1) * sizeof(*binds));
+                binds[nbinds++] = strdup(optarg);
+                break;
         }
     }
 
@@ -87,14 +121,41 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
         perror(root);
         exit(1);
     }
-    if (fs == &fakefs)
+    if (fs == &fakefs) {
+        // [FIX-261119-LP-W] Bounded: a rootfs path this long cannot be used.
+        if (strlen(root_realpath) + strlen("/data") >= sizeof(root_realpath)) {
+            fprintf(stderr, "%s: rootfs path too long\n", root);
+            exit(1);
+        }
         strcat(root_realpath, "/data");
+    }
     int err = mount_root(fs, root_realpath);
     if (err < 0)
         return err;
+    // [FIX-261119-W2] The rootfs guard (ed3c8189, what iOS turns on from
+    // ISHKernel.m): a -b bind whose host folder holds this data folder - a
+    // whole user folder on Windows, where the rootfs is under
+    // %LOCALAPPDATA% - is skipped when an fd's host path is mapped back to
+    // a guest path; without it every rootfs file mapped into that bind and
+    // every exec failed with EACCES. Registered here, before any bind, with
+    // the very string the rootfs is mounted from (realpath + "/data"), so
+    // it has the form the binds' realpath'd host paths and F_GETPATH use.
+    if (fs == &fakefs)
+        fakefs_set_rootfs_data_path(root_realpath);
+#ifdef _WIN32
+    px_boot_mark("root mounted");
+#endif
 
     become_first_process();
     current->thread = pthread_self();
+
+    for (int k = 0; k < nbinds; k++) {
+        err = bind_from_cli(binds[k]);
+        if (err < 0)
+            return err;
+        free(binds[k]);
+    }
+    free(binds);
 
     // Create essential device nodes (only works with fakefs)
     if (fs != &realfs) {
@@ -130,6 +191,13 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
         }
         fs_chdir(current->fs, pwd);
     }
+#ifdef _WIN32
+    // pid 1 runs no guest program: the commands come later (kernel/serve.c)
+    if (ish_serve_mode) {
+        ish_serve_rootfs = root;
+        return 0;
+    }
+#endif
 
     if (argv[optind] == NULL)
 	    return _ENOENT;
@@ -310,7 +378,13 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
     }
 #undef EMULATED
 #else
+#ifdef _WIN32
+    px_boot_mark("execve");
+#endif
     err = do_execve(argv[optind], exec_argc, argv_copy, envp == NULL ? "\0" : envp);
+#ifdef _WIN32
+    px_boot_mark("execve done");
+#endif
 #endif
     free(argv_copy); // do_execve copied it into the guest
     if (err < 0)

@@ -7,9 +7,11 @@
 #include "kernel/pmu.h"
 #include <termios.h>
 #include <unistd.h>
-#include <mach/mach.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
 #include <sys/sysctl.h>   // [T-ish-cli-memory-governor] hw.memsize
+#endif
 #include "kernel/calls.h"
 #include "kernel/mm.h"    // [T-ish-cli-memory-governor] ish_set_memory_status
 #include "kernel/task.h"
@@ -56,6 +58,7 @@ extern void jit_crash_trampoline(void);
 #ifdef ISH_JIT
 #include "asbestos/guest-arm64/jit.h"
 #endif
+#ifdef GUEST_ARM64
 #define CRASH_CPU_pc                offsetof(struct cpu_state, pc)
 #define CRASH_CPU_segfault_addr     offsetof(struct cpu_state, segfault_addr)
 #define CRASH_CPU_segfault_was_write offsetof(struct cpu_state, segfault_was_write)
@@ -70,6 +73,31 @@ static_assert(CRASH_CPU_pc                 == CPU_pc,                 "cpu-offse
 static_assert(CRASH_CPU_segfault_addr      == CPU_segfault_addr,      "cpu-offsets drift: segfault_addr");
 static_assert(CRASH_CPU_segfault_was_write == CPU_segfault_was_write, "cpu-offsets drift: segfault_was_write");
 static_assert(CRASH_LOCAL_jit_exit_sp      == LOCAL_jit_exit_sp,      "cpu-offsets drift: jit_exit_sp");
+#endif
+
+#if defined(_WIN32) && defined(__aarch64__) && defined(GUEST_ARM64)
+// A host access violation while running guest code (stale TLB after CoW and
+// the like): what crash_handler() does on Apple, from a vectored handler --
+// the block runs again from its start, or the guest gets SIGSEGV.
+static bool guest_code_fault(struct px_fault *f) {
+    if (!in_jit)
+        return false;
+#ifdef ISH_JIT
+    jit_crash_sync_regs(f->pc, f->x);
+#endif
+    uint64_t cpu_ptr = f->x[1];   // _cpu
+    jit_last_host_fault = f->addr;
+    jit_last_x7 = f->x[7];
+    jit_last_x10 = f->x[10];
+    jit_crash_count++;
+    *(addr_t *) (cpu_ptr + CRASH_CPU_segfault_addr) = (f->x[7] - f->x[10]) & 0xffffffffffffULL;
+    *(bool *) (cpu_ptr + CRASH_CPU_segfault_was_write) = f->is_write;
+    *(uint64_t *) (cpu_ptr + CRASH_CPU_pc) = (uint64_t) jit_saved_pc;
+    f->sp = *(uint64_t *) (cpu_ptr + CRASH_LOCAL_jit_exit_sp);
+    f->pc = (uint64_t) jit_crash_trampoline;
+    return true;
+}
+#endif
 
 // [ish#42] Seconds the non-JIT crash report may take before the process exits
 // anyway: the report must never be what keeps a crashed process alive.
@@ -87,7 +115,7 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
     if ((sig == SIGSEGV || sig == SIGBUS) && jit_fastmem_fault(ctx))
         return;
 #endif
-#if defined(__aarch64__) && defined(GUEST_ARM64)
+#if defined(__aarch64__) && defined(GUEST_ARM64) && defined(__APPLE__)
     // If we're inside JIT code and got SIGSEGV/SIGBUS, recover by redirecting
     // execution to jit_crash_trampoline via ucontext PC manipulation.
     // This avoids the overhead of _setjmp on every block entry.
@@ -165,10 +193,10 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
 
     char buf[512];
     int len;
-    ucontext_t *uc = (ucontext_t *)ctx;
     len = snprintf(buf, sizeof(buf), "\n=== HOST CRASH: signal %d ===\nfault addr: %p\n", sig, info->si_addr);
     write(STDERR_FILENO, buf, len);
-#ifdef __aarch64__
+#if defined(__aarch64__) && defined(__APPLE__)
+    ucontext_t *uc = (ucontext_t *)ctx;
     len = snprintf(buf, sizeof(buf),
         "pc:  0x%llx\nlr:  0x%llx\nsp:  0x%llx\n"
         "x0:  0x%llx\nx1:  0x%llx\nx2:  0x%llx\n"
@@ -402,6 +430,17 @@ void *poll_fn(void *arg) {
 //   * a 250ms dispatch timer would drag libdispatch into a build that does not
 //     otherwise need it, so this is a plain detached pthread on the same
 //     cadence. The kernel's >2s staleness rule still fails closed if it dies.
+#ifdef _WIN32
+static uint64_t ish_cli_phys_footprint(void) {
+    return px_process_footprint();
+}
+
+static uint64_t ish_cli_host_ram(void) {
+    uint64_t total, avail;
+    px_mem_info(&total, &avail);
+    return total;
+}
+#else
 static uint64_t ish_cli_phys_footprint(void) {
     task_vm_info_data_t info;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -419,6 +458,7 @@ static uint64_t ish_cli_host_ram(void) {
         return 0;
     return bytes;
 }
+#endif
 
 static void ish_cli_memory_governor_tick(void) {
     uint64_t ram = ish_cli_host_ram();
@@ -764,9 +804,57 @@ static void test_guard_install(void) {
     fakefs_set_guard_hook(test_guard_hook);
     fakefs_set_guard_scope(scope);
 }
+#ifdef _WIN32
+void state_dump_init(void); // kernel/state_dump.c
+#endif
+
+#ifdef _WIN32
+#include "kernel/serve.h"
+#endif
 
 int main(int argc, char *const argv[]) {
+#ifdef _WIN32
+    // --serve-proto: which ish.exe --serve protocol this one speaks.
+    // --serve: one kernel for many commands, its control channel on stdin and
+    // stdout (kernel/serve.c), which nothing else may then touch.
+    char **args = malloc((argc + 1) * sizeof(*args));
+    int nargs = 0;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--serve-proto") == 0) {
+            printf("serve-proto=1\n");
+            return 0;
+        }
+        // --arch: what this ish.exe runs, without booting a kernel
+        if (strcmp(argv[i], "--arch") == 0) {
+            printf("guest_arch=%s host_arch=%s engine=%s\n", ish_guest_arch(), ish_host_arch(), ish_engine());
+            return 0;
+        }
+        if (strcmp(argv[i], "--serve") == 0)
+            ish_serve_mode = true;
+        else
+            args[nargs++] = argv[i];
+    }
+    args[nargs] = NULL;
+    if (ish_serve_mode) {
+        argc = nargs;
+        argv = args;
+        if (!px_serve_take_stdio()) {
+            fprintf(stderr, "ish: --serve needs stdin and stdout\n");
+            return 1;
+        }
+    }
+    px_boot_mark("main");
+    // The guest snapshot Minis asks for when a command looks stuck
+    // (ISH_STATE_DIR; nothing at all without it).
+    state_dump_init();
+#endif
     ish_signpost_init();
+#if defined(_WIN32) && defined(GUEST_X86_64)
+    // VMs where the machine can: the VM gets made while ish starts
+    // (asbestos/guest-x86_64/vm.c)
+    extern void vm_prepare(void);
+    vm_prepare();
+#endif
     atexit(dump_pc_hist);
     { extern void dump_wx_stats(void); atexit(dump_wx_stats); }
     // Write watchpoint (diagnostic): ISH_WATCH_PAGE=<hex page addr> arms the
@@ -849,8 +937,10 @@ int main(int argc, char *const argv[]) {
         }
     }
 
+#ifndef _WIN32
     // Redirect printk output (fd 666) to stderr
     dup2(STDERR_FILENO, 666);
+#endif
 
     static char altstack[SIGSTKSZ];
     stack_t ss = {.ss_sp = altstack, .ss_size = SIGSTKSZ};
@@ -865,6 +955,34 @@ int main(int argc, char *const argv[]) {
     sigaction(SIGTRAP, &sa, NULL);
 #if ISH_MAC_OPT
     pmu_start();
+#endif
+#if defined(_WIN32) && defined(__aarch64__) && defined(GUEST_ARM64)
+    px_fault_hook(guest_code_fault);
+#endif
+#ifndef _WIN32
+    // Guest job control is emulated. A guest program that sets the terminal
+    // mode with SIGTTOU blocked (node restoring stdin at exit) must not get
+    // ish stopped when ish itself is not in the terminal's foreground group
+    // (as under timeout(1)): with SIGTTOU ignored the host tcsetattr goes ahead.
+    signal(SIGTTOU, SIG_IGN);
+#endif
+#ifdef _WIN32
+    px_crash_init();
+    px_prof_register();
+    // A guest AF_UNIX socket with a path is a host one named
+    // sock_tmp_prefix<pid>.<n>. "/tmp/ishsock" is C:\tmp, which Windows does
+    // not have: every bind() failed and every connect() with it.
+    {
+        extern const char *sock_tmp_prefix;
+        const char *tmp = getenv("TEMP");
+        if (tmp == NULL)
+            tmp = getenv("TMP");
+        static char prefix[80];
+        if (tmp != NULL && strlen(tmp) + sizeof("/ishsock") <= sizeof(prefix) - 24) {
+            snprintf(prefix, sizeof(prefix), "%s/ishsock", tmp);
+            sock_tmp_prefix = prefix;
+        }
+    }
 #endif
     char envp[512] = {0};
     size_t p = 0;
@@ -910,5 +1028,9 @@ int main(int argc, char *const argv[]) {
     test_bind_install(getenv("ISH_TEST_BIND_RO"), true);
     test_guard_install();
     test_restat_install();
+#ifdef _WIN32
+    if (ish_serve_mode)
+        serve_main();
+#endif
     task_run_current();
 }

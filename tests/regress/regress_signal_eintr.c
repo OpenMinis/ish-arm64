@@ -130,7 +130,8 @@ static void case_read_handler(int restart) {
     hits = 0;
     handle(SIGUSR1, restart ? SA_RESTART : 0);
     pid_t h = helper(getpid(), SIGUSR1, GAP_MS, p[1], 2 * GAP_MS);
-    out("%s handler: %s, handler ran %d", restart ? "SA_RESTART" : "plain", read_report(p[0]), hits);
+    const char *r = read_report(p[0]);   // before hits: argument order is unspecified
+    out("%s handler: %s, handler ran %d", restart ? "SA_RESTART" : "plain", r, hits);
     if (!restart) out("  then %s", read_report(p[0]));
     reap(h);
 }

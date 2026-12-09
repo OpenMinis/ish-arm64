@@ -1,3 +1,4 @@
+#include "util/timer.h"
 #include "kernel/task.h"
 #include <string.h>
 #include <poll.h>
@@ -26,6 +27,8 @@ extern _Noreturn void do_exit_group(int status);
 #elif defined(__APPLE__)
 #include <sys/event.h>
 #define HAVE_KQUEUE 1
+#elif defined(_WIN32)
+#define HAVE_PX_POLL 1
 #endif
 
 static int real_poll_init(struct real_poll *real);
@@ -35,6 +38,9 @@ struct real_poll_event {
     struct epoll_event real;
 #elif HAVE_KQUEUE
     struct kevent real;
+#elif HAVE_PX_POLL
+    void *data;
+    int events;
 #endif
 };
 static void *rpe_data(struct real_poll_event *rpe);
@@ -52,6 +58,56 @@ static inline void safe_close(int fd) {
 }
 
 // lock order: fd, then poll
+
+// The pipe a wait is woken through. On Windows a pipe is a pair of loopback
+// TCP sockets, hundreds of microseconds to set up, and every poll(),
+// select() and epoll_wait() took a new one: keep a few released ones.
+// Nothing writes to a pipe once its poll gave it up (poll_wakeup checks
+// notify_pipe under poll->lock), so draining it on release is enough.
+#ifdef _WIN32
+#define NOTIFY_POOL 16
+static int notify_pool[NOTIFY_POOL][2];
+static int notify_pooled;
+static pthread_mutex_t notify_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+static int notify_pipe_get(int p[2]) {
+#ifdef _WIN32
+    pthread_mutex_lock(&notify_pool_lock);
+    if (notify_pooled > 0) {
+        notify_pooled--;
+        p[0] = notify_pool[notify_pooled][0];
+        p[1] = notify_pool[notify_pooled][1];
+        pthread_mutex_unlock(&notify_pool_lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&notify_pool_lock);
+#endif
+    if (pipe(p) < 0)
+        return -1;
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    fcntl(p[1], F_SETFL, O_NONBLOCK);
+    return 0;
+}
+
+static void notify_pipe_put(int p[2]) {
+#ifdef _WIN32
+    char buf[64];
+    while (read(p[0], buf, sizeof(buf)) > 0)
+        ;
+    pthread_mutex_lock(&notify_pool_lock);
+    if (notify_pooled < NOTIFY_POOL) {
+        notify_pool[notify_pooled][0] = p[0];
+        notify_pool[notify_pooled][1] = p[1];
+        notify_pooled++;
+        pthread_mutex_unlock(&notify_pool_lock);
+        return;
+    }
+    pthread_mutex_unlock(&notify_pool_lock);
+#endif
+    safe_close(p[0]);
+    safe_close(p[1]);
+}
 
 struct poll *poll_create() {
     struct poll *poll = malloc(sizeof(struct poll));
@@ -105,6 +161,13 @@ static _Atomic uint64_t poll_stat_regfile_skips; // host registrations skipped f
 // file`, or a log another process keeps appending to. Pipes, sockets and
 // character devices keep their registration.
 static bool poll_fd_wants_host(struct fd *fd) {
+#if HAVE_PX_POLL
+    // The Windows poll() reports a file or directory ready at once and never
+    // wakes for one, so there is nothing to guard against, and the fstat
+    // costs more than the poll itself.
+    (void) fd;
+    return true;
+#endif
     if (!poll_guard_regfile)
         return true;
     struct stat st;
@@ -407,12 +470,12 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
     // acquire the pipe
     if (poll_->waiters++ == 0) {
         assert(poll_->notify_pipe[0] == -1 && poll_->notify_pipe[1] == -1);
-        if (pipe(poll_->notify_pipe) < 0) {
+        if (notify_pipe_get(poll_->notify_pipe) < 0) {
+            poll_->waiters--;
+            poll_->notify_pipe[0] = poll_->notify_pipe[1] = -1;
             unlock(&poll_->lock);
             return errno_map();
         }
-        fcntl(poll_->notify_pipe[0], F_SETFL, O_NONBLOCK);
-        fcntl(poll_->notify_pipe[1], F_SETFL, O_NONBLOCK);
         real_poll_update(&poll_->real, poll_->notify_pipe[0], POLL_READ, NULL);
     }
 
@@ -424,8 +487,12 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
     // host wait that returned NO events as a timeout, so a host that keeps
     // reporting something the guest check then rejects never let a finite
     // wait end - with timeout 0 not even after the first pass.
+    // A zero timeout needs no clock: it is over at the first spurious
+    // wakeup. Reading the clock is not free everywhere (QueryPerformanceCounter
+    // traps to the hypervisor in some VMs: ~3.5 us, more than the poll).
+    bool zero_timeout = timeout != NULL && timeout->tv_sec == 0 && timeout->tv_nsec == 0;
     uint64_t deadline_ns = 0;
-    if (timeout != NULL) {
+    if (timeout != NULL && !zero_timeout) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         deadline_ns = (uint64_t) now.tv_sec * 1000000000ULL + now.tv_nsec
@@ -500,6 +567,10 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
                 poll_stat_spins++;
             if (spurious == POLL_SPIN_LOG_AT)
                 poll_spin_report(poll_, spurious, last_events, last_n);
+            if (zero_timeout && poll_guard_deadline) {
+                poll_stat_deadline++;
+                break; // res is 0: timed out
+            }
             if (timeout != NULL && poll_guard_deadline) {
                 struct timespec now;
                 clock_gettime(CLOCK_MONOTONIC, &now);
@@ -562,9 +633,7 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
         // loop is just cycling. This prevents the deadlock detector from being
         // fooled by idle poll_wait loops during exit cleanup.
         if (err > 0) {
-            struct timespec _ts;
-            clock_gettime(CLOCK_MONOTONIC, &_ts);
-            uint64_t now = (uint64_t)_ts.tv_sec * 1000000000ULL + _ts.tv_nsec;
+            uint64_t now = coarse_now_ns();
             current->last_unblocked_ns = now;
             atomic_store_explicit(&current->group->last_progress_ns, now,
                                   memory_order_relaxed);
@@ -592,9 +661,8 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
             //   - processes with a controlling TTY: interactive shells idle
             //     waiting for user input and must not be killed
             if (current->pid != 1 && current->group->tty == NULL) {
-                struct timespec _now;
-                clock_gettime(CLOCK_MONOTONIC, &_now);
-                uint64_t now_ns = (uint64_t)_now.tv_sec * 1000000000ULL + _now.tv_nsec;
+                // the clock the progress marks are taken with
+                uint64_t now_ns = coarse_now_ns();
                 uint64_t last = atomic_load_explicit(
                     &current->group->last_progress_ns, memory_order_relaxed);
                 int64_t idle_s = (int64_t)(now_ns - last) / 1000000000LL;
@@ -670,8 +738,7 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
     // release the pipe
     if (--poll_->waiters == 0) {
         real_poll_update(&poll_->real, poll_->notify_pipe[0], 0, NULL);
-        safe_close(poll_->notify_pipe[0]);
-        safe_close(poll_->notify_pipe[1]);
+        notify_pipe_put(poll_->notify_pipe);
         poll_->notify_pipe[0] = -1;
         poll_->notify_pipe[1] = -1;
     }
@@ -864,9 +931,107 @@ static int rpe_events(struct real_poll_event *rpe) {
     return 0;
 }
 
+#elif HAVE_PX_POLL
+
+// No epoll or kqueue: keep the interest set here and hand it to poll() (the
+// px layer's, which waits on sockets, pipes and stdin alike) on every wait.
+// Level-triggered only, so an edge-triggered real fd that stays ready is
+// reported again on the next wait instead of once.
+struct real_poll_set {
+    pthread_mutex_t lock;
+    struct real_poll_entry {
+        int fd;
+        int types;
+        void *data;
+    } *entries;
+    int count, capacity;
+    int start; // round-robin start, so one busy fd cannot starve the rest
+};
+
+static int real_poll_init(struct real_poll *real) {
+    real->fd = -1;
+    real->set = calloc(1, sizeof(*real->set));
+    if (real->set == NULL)
+        return -1;
+    pthread_mutex_init(&real->set->lock, NULL);
+    return 0;
+}
+
+static int real_poll_update(struct real_poll *real, int fd, int types, void *data) {
+    struct real_poll_set *set = real->set;
+    types &= POLL_READ | POLL_PRI | POLL_WRITE | POLL_ERR | POLL_HUP;
+    pthread_mutex_lock(&set->lock);
+    int i;
+    for (i = 0; i < set->count; i++)
+        if (set->entries[i].fd == fd)
+            break;
+    if (types == 0) {
+        if (i < set->count)
+            set->entries[i] = set->entries[--set->count];
+    } else {
+        if (i == set->count) {
+            if (set->count == set->capacity) {
+                set->capacity = set->capacity ? set->capacity * 2 : 8;
+                set->entries = realloc(set->entries, set->capacity * sizeof(*set->entries));
+            }
+            set->count++;
+        }
+        set->entries[i] = (struct real_poll_entry) {fd, types, data};
+    }
+    pthread_mutex_unlock(&set->lock);
+    return 0;
+}
+
+static int real_poll_wait(struct real_poll *real, struct real_poll_event *events, int max, struct timespec *timeout) {
+    struct real_poll_set *set = real->set;
+    pthread_mutex_lock(&set->lock);
+    int n = set->count;
+    struct pollfd *pfds = malloc((n ? n : 1) * sizeof(*pfds));
+    void **datas = malloc((n ? n : 1) * sizeof(*datas));
+    for (int i = 0; i < n; i++) {
+        pfds[i] = (struct pollfd) {.fd = set->entries[i].fd, .events = set->entries[i].types};
+        datas[i] = set->entries[i].data;
+    }
+    int start = n ? set->start++ % n : 0;
+    pthread_mutex_unlock(&set->lock);
+
+    int millis = -1;
+    if (timeout != NULL)
+        millis = timeout->tv_sec * 1000 + (timeout->tv_nsec + 999999) / 1000000;
+    int res = poll(pfds, n, millis);
+    if (res > 0) {
+        int out = 0;
+        for (int j = 0; j < n && out < max; j++) {
+            int i = (start + j) % n;
+            if (pfds[i].revents == 0)
+                continue;
+            events[out].data = datas[i];
+            events[out].events = pfds[i].revents;
+            out++;
+        }
+        res = out;
+    }
+    free(pfds);
+    free(datas);
+    return res;
+}
+
+static void *rpe_data(struct real_poll_event *rpe) {
+    return rpe->data;
+}
+static int rpe_events(struct real_poll_event *rpe) {
+    return rpe->events;
+}
+
 #endif
 
 static void real_poll_close(struct real_poll *real) {
+#if HAVE_PX_POLL
+    free(real->set->entries);
+    pthread_mutex_destroy(&real->set->lock);
+    free(real->set);
+#else
     safe_close(real->fd);
+#endif
 }
 

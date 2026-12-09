@@ -26,6 +26,10 @@
 #include <mach-o/dyld.h>
 #define HAS_POSIX_SPAWN 1
 #endif
+#elif defined(_WIN32)
+#include <spawn.h>
+#include <libgen.h>
+#define HAS_POSIX_SPAWN 1
 #endif
 
 #include "kernel/calls.h"
@@ -43,7 +47,7 @@
 #undef ISH_INTERNAL
 #endif
 
-#if !__APPLE__
+#if !__APPLE__ && !defined(_WIN32)
 int native_offload_add(const char *spec) { (void)spec; return -1; }
 const char *native_offload_lookup(const char *guest_path) { (void)guest_path; return NULL; }
 const char *native_offload_lookup_exec(const char *guest_path, const char *envp, bool *generic_out) {
@@ -76,6 +80,11 @@ struct offload_entry {
 };
 
 static struct offload_entry offload_entries[NATIVE_OFFLOAD_MAX];
+
+static bool is_guest_target(const struct offload_entry *e) {
+    return e->native_path != NULL && strncmp(e->native_path, NATIVE_OFFLOAD_GUEST_PREFIX,
+                                             strlen(NATIVE_OFFLOAD_GUEST_PREFIX)) == 0;
+}
 static int offload_count = 0;
 
 #ifdef HAS_POSIX_SPAWN
@@ -98,6 +107,9 @@ static char *auto_detect_host_path(const char *name) {
 
 // Find the redirect dylib next to the ish binary
 static void resolve_dylib_path(void) {
+#ifdef _WIN32
+    // no DYLD_INSERT_LIBRARIES: offloaded programs see host paths as they are
+#else
     char exe[PATH_MAX];
     uint32_t size = sizeof(exe);
     if (_NSGetExecutablePath(exe, &size) != 0)
@@ -112,6 +124,7 @@ static void resolve_dylib_path(void) {
     else
         fprintf(stderr, "native_offload: warning: %s not found, path redirection disabled\n",
                 dylib_path);
+#endif
 }
 
 int native_offload_add(const char *spec) {
@@ -127,7 +140,11 @@ int native_offload_add(const char *spec) {
     const char *eq = strchr(spec, '=');
     char *guest_name, *native_path;
 
-    if (eq) {
+    if (eq && strncmp(eq + 1, NATIVE_OFFLOAD_GUEST_PREFIX, strlen(NATIVE_OFFLOAD_GUEST_PREFIX)) == 0) {
+        // another guest program: exec.c runs it in place of this one
+        guest_name = strndup(spec, eq - spec);
+        native_path = strdup(eq + 1);
+    } else if (eq) {
         guest_name = strndup(spec, eq - spec);
         const char *path = eq + 1;
         if (access(path, X_OK) != 0) {
@@ -149,7 +166,11 @@ int native_offload_add(const char *spec) {
     struct offload_entry *e = &offload_entries[offload_count++];
     e->guest_name = guest_name;
     e->native_path = native_path;
-    fprintf(stderr, "native_offload: %s → %s\n", guest_name, native_path);
+    // A guest target stays quiet, here and at exec: on Windows ish's stderr
+    // is the guest command's, and the redirect should no more show than a
+    // symlink would.
+    if (!is_guest_target(e))
+        fprintf(stderr, "native_offload: %s → %s\n", guest_name, native_path);
     return 0;
 }
 #else
@@ -212,12 +233,14 @@ const char *native_offload_lookup_exec(const char *guest_path, const char *envp,
     bool generic = native_offload_name_is_generic(e->guest_name);
     if (generic_out) *generic_out = generic;
     if (!native_offload_path_allowed(e->guest_name, guest_path)) {
-        fprintf(stderr, "native_offload: %s: not a system path, running the guest's own file\n",
+        if (!is_guest_target(e))
+            fprintf(stderr, "native_offload: %s: not a system path, running the guest's own file\n",
                 guest_path);
         return NULL;
     }
     if (native_offload_env_disabled(e->guest_name, envp)) {
-        fprintf(stderr, "native_offload: %s: disabled by environment, running the guest's own file\n",
+        if (!is_guest_target(e))
+            fprintf(stderr, "native_offload: %s: disabled by environment, running the guest's own file\n",
                 guest_path);
         return NULL;
     }
@@ -623,7 +646,8 @@ static void apply_exec_semantics(const char *guest_file) {
             if (action->handler != SIG_IGN_)
                 action->handler = SIG_DFL_;
         }
-        current->sighand->altstack = 0;
+        current->altstack = 0;
+        current->altstack_size = 0;
         unlock(&current->sighand->lock);
     }
 }
