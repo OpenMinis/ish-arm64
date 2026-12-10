@@ -65,6 +65,8 @@ struct xprefix {
     uint8_t family; // AF_INET or AF_INET6
     uint8_t bits;
     uint8_t addr[16];
+    // Ports the entry is limited to, port_lo..port_hi; 0..0: every port.
+    uint16_t port_lo, port_hi;
 };
 
 static lock_t xnet_lock = LOCK_INITIALIZER;
@@ -187,11 +189,26 @@ static const char *errno_name(int err) {
 
 // --- prefixes --------------------------------------------------------------
 
+// "a.b.c.d/n", "x::y/n" or a bare address, optionally followed by a space
+// and a port or a port range ("10.0.0.5/32 8080", "10.0.0.0/8 8000-8100"):
+// such an entry covers only those ports of the prefix.
 static bool prefix_parse(const char *text, struct xprefix *p) {
-    char buf[INET6_ADDRSTRLEN + 8];
+    char buf[INET6_ADDRSTRLEN + 24];
     if (text == NULL || strlen(text) >= sizeof(buf))
         return false;
     strcpy(buf, text);
+    long port_lo = 0, port_hi = 0;
+    char *space = strchr(buf, ' ');
+    if (space != NULL) {
+        *space = '\0';
+        char *end;
+        port_lo = strtol(space + 1, &end, 10);
+        port_hi = port_lo;
+        if (*end == '-')
+            port_hi = strtol(end + 1, &end, 10);
+        if (space[1] == '\0' || *end != '\0' || port_lo < 1 || port_hi < port_lo || port_hi > 65535)
+            return false;
+    }
     char *slash = strchr(buf, '/');
     if (slash != NULL)
         *slash = '\0';
@@ -215,6 +232,8 @@ static bool prefix_parse(const char *text, struct xprefix *p) {
         bits = (int) n;
     }
     p->bits = bits;
+    p->port_lo = (uint16_t) port_lo;
+    p->port_hi = (uint16_t) port_hi;
     // Clear the host part, so "10.1.1.7/24" means 10.1.1.0/24.
     for (int i = 0; i < 16; i++) {
         int keep = bits - i * 8;
@@ -225,8 +244,10 @@ static bool prefix_parse(const char *text, struct xprefix *p) {
     return true;
 }
 
-static bool prefix_covers(const struct xprefix *p, int family, const uint8_t *addr) {
+static bool prefix_covers(const struct xprefix *p, int family, const uint8_t *addr, uint16_t port) {
     if (p->family != family)
+        return false;
+    if (p->port_hi != 0 && (port < p->port_lo || port > p->port_hi))
         return false;
     int full = p->bits / 8, rest = p->bits % 8;
     if (memcmp(p->addr, addr, full) != 0)
@@ -237,9 +258,9 @@ static bool prefix_covers(const struct xprefix *p, int family, const uint8_t *ad
     return (p->addr[full] & mask) == (addr[full] & mask);
 }
 
-static bool any_covers(const struct xprefix *list, size_t count, int family, const uint8_t *addr) {
+static bool any_covers(const struct xprefix *list, size_t count, int family, const uint8_t *addr, uint16_t port) {
     for (size_t i = 0; i < count; i++)
-        if (prefix_covers(&list[i], family, addr))
+        if (prefix_covers(&list[i], family, addr, port))
             return true;
     return false;
 }
@@ -893,7 +914,7 @@ int xnet_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len) {
     bool fail_closed = routes.fail_closed;
     // Port 53 of the guest's own nameserver is DNS, whatever the hook lists
     // say: intercepted as such, or left alone.
-    bool dns = c->port == 53 && any_covers(routes.resolvers, routes.resolver_count, c->family, c->addr);
+    bool dns = c->port == 53 && any_covers(routes.resolvers, routes.resolver_count, c->family, c->addr, c->port);
     if (entry.port == 0 || (routes.hook_count == 0 && !(dns && routes.dns_intercept))) {
         stats.pass_unconfigured++;
         reason = "unconfigured";
@@ -903,10 +924,10 @@ int xnet_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len) {
     } else if (dns) {
         if (now_ms() < entry_retry_at_ms)
             reason = "entry-down";
-    } else if (!any_covers(routes.hook, routes.hook_count, c->family, c->addr)) {
+    } else if (!any_covers(routes.hook, routes.hook_count, c->family, c->addr, c->port)) {
         stats.pass_no_match++;
         reason = "no-match";
-    } else if (any_covers(routes.exempt, routes.exempt_count, c->family, c->addr)) {
+    } else if (any_covers(routes.exempt, routes.exempt_count, c->family, c->addr, c->port)) {
         stats.pass_exempt++;
         reason = "exempt";
     } else if (now_ms() < entry_retry_at_ms) {
@@ -1332,22 +1353,22 @@ static int udp_decide(int real_fd, int domain, const struct xdst *d, const char 
     }
     int route = UR_DIRECT;
     lock(&xnet_lock);
-    bool dns = d->port == 53 && any_covers(routes.resolvers, routes.resolver_count, d->family, d->addr);
+    bool dns = d->port == 53 && any_covers(routes.resolvers, routes.resolver_count, d->family, d->addr, d->port);
     if (entry.port == 0) {
         // unconfigured: not counted per datagram
     } else if (dns && !routes.dns_intercept) {
         stats.pass_resolver++;
     } else if (dns) {
         route = UR_DNS;
-    } else if (!any_covers(routes.udp_hook, routes.udp_hook_count, d->family, d->addr)) {
-        if (any_covers(routes.hook, routes.hook_count, d->family, d->addr) &&
-                !any_covers(routes.exempt, routes.exempt_count, d->family, d->addr)) {
+    } else if (!any_covers(routes.udp_hook, routes.udp_hook_count, d->family, d->addr, d->port)) {
+        if (any_covers(routes.hook, routes.hook_count, d->family, d->addr, d->port) &&
+                !any_covers(routes.exempt, routes.exempt_count, d->family, d->addr, d->port)) {
             stats.udp_pass_proxy_route++;
             *reason = "udp-direct(proxy-route)";
         } else {
             stats.udp_pass_no_match++;
         }
-    } else if (any_covers(routes.exempt, routes.exempt_count, d->family, d->addr)) {
+    } else if (any_covers(routes.exempt, routes.exempt_count, d->family, d->addr, d->port)) {
         stats.udp_pass_exempt++;
         *reason = "pass reason=exempt";
     } else {

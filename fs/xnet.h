@@ -62,6 +62,10 @@ int ish_xnet_configure(uint16_t entry_port, const char *username, const char *pa
 //         subnet routes accepted from peers, or "0.0.0.0/0" and "::/0" when an
 //         exit node is in use. Nothing is built in: an empty list hooks
 //         nothing.
+//         An entry may be limited to ports: a space, then a port or a range
+//         ("10.0.0.5/32 8080", "10.0.0.0/8 8000-8100"); it then covers only
+//         those ports of the prefix (TCP and UDP alike). Without one, every
+//         port.
 // exempt: prefixes never forwarded even when a hook prefix covers them; it
 //         wins over hook. Must hold the local networks the device is on
 //         right now (e.g. the Wi-Fi subnet), which are reachable directly,
