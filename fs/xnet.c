@@ -19,8 +19,12 @@
 // makes it readable, writable and hung up like a socket whose connect failed,
 // and SO_ERROR, read and write report the mapped errno once, as Linux does.
 //
-// Only Darwin hosts (iOS, macOS) hook: on Linux an unconnected TCP socket
-// polls as writable and hung up, which would end the guest's wait at once.
+// Darwin hosts (iOS, macOS) hook this way. On Linux an unconnected TCP
+// socket polls as writable and hung up, which would end the guest's wait at
+// once, and Windows' descriptors are the px layer's: there (XNET_ASYNC 0) the
+// guest's own socket connects to the entry and the handshake runs inside
+// connect(), which returns once the entry has answered (a non-blocking
+// connect() blocks for that long). No dup2(), no pending state to poll.
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -43,10 +47,11 @@
 #include "util/sync.h"
 #include "debug.h"
 
-#if defined(__APPLE__)
 #define XNET_SUPPORTED 1
+#if defined(__APPLE__)
+#define XNET_ASYNC 1
 #else
-#define XNET_SUPPORTED 0
+#define XNET_ASYNC 0
 #endif
 
 // How long the entry may take to accept and to answer the greeting and the
@@ -896,6 +901,88 @@ static int settled_result(struct xnet_conn *c) {
     return err;
 }
 
+#if !XNET_ASYNC
+// The guest's socket itself connects to the entry, authenticates, asks for
+// CONNECT and reads the answer. Returns 0, a guest errno (negative) for the
+// destination's failure, or 1 when the entry could not be used (nothing was
+// asked of it; the socket's connect() to it failed or it refused us).
+static int sync_connect(struct fd *sock, struct xnet_conn *c, uint16_t port, const char *user, const char *pass,
+        const char **stage) {
+    int s = sock->real_fd;
+    int flags = fcntl(s, F_GETFL);
+    fcntl(s, F_SETFL, (flags < 0 ? 0 : flags) | O_NONBLOCK);
+    long deadline = now_ms() + XNET_ENTRY_MS;
+    int res, result = 1;
+    *stage = "entry-connect";
+    if (c->domain == AF_INET6) {
+        int off = 0;
+        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (void *) &off, sizeof(off));
+        struct sockaddr_in6 a = {.sin6_family = AF_INET6, .sin6_port = htons(port)};
+        inet_pton(AF_INET6, "::ffff:127.0.0.1", &a.sin6_addr);
+        res = connect(s, (void *) &a, sizeof(a));
+    } else {
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port),
+                .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        res = connect(s, (void *) &a, sizeof(a));
+    }
+    if (res < 0 && (errno == EINPROGRESS || errno == EWOULDBLOCK)) {
+        struct pollfd pfd = {s, POLLOUT, 0};
+        int so_error = 0;
+        socklen_t so_len = sizeof(so_error);
+        if (poll(&pfd, 1, XNET_ENTRY_MS) != 1 ||
+                getsockopt(s, SOL_SOCKET, SO_ERROR, (void *) &so_error, &so_len) != 0 || so_error != 0)
+            goto out;
+    } else if (res < 0) {
+        goto out;
+    }
+    *stage = "entry-greeting";
+    uint8_t hello[3] = {5, 1, 2}, choice[2];
+    if (xfer(s, hello, 3, true, deadline, NULL, NULL) < 0 || xfer(s, choice, 2, false, deadline, NULL, NULL) < 0 ||
+            choice[0] != 5 || choice[1] != 2)
+        goto out;
+    *stage = "entry-auth";
+    size_t ulen = strlen(user), plen = strlen(pass);
+    if (ulen > 255 || plen > 255)
+        goto out;
+    uint8_t auth[3 + 255 + 255], verdict[2];
+    auth[0] = 1;
+    auth[1] = (uint8_t) ulen;
+    memcpy(auth + 2, user, ulen);
+    auth[2 + ulen] = (uint8_t) plen;
+    memcpy(auth + 3 + ulen, pass, plen);
+    res = xfer(s, auth, 3 + ulen + plen, true, deadline, NULL, NULL);
+    wipe(auth, sizeof(auth));
+    if (res < 0 || xfer(s, verdict, 2, false, deadline, NULL, NULL) < 0 || verdict[1] != 0)
+        goto out;
+    // From here the entry was used: a failure is the destination's.
+    *stage = "request";
+    result = _ECONNREFUSED;
+    if (send_connect_request(s, c) < 0)
+        goto fail;
+    *stage = "reply";
+    long reply_deadline = now_ms() + XNET_REPLY_MS;
+    uint8_t head[4], skip[16 + 2];
+    if (xfer(s, head, 4, false, reply_deadline, NULL, NULL) < 0) {
+        result = errno == ETIMEDOUT ? _ETIMEDOUT : _ECONNREFUSED;
+        goto fail;
+    }
+    if (head[1] != 0) {
+        result = reply_errno(head[1]);
+        goto fail;
+    }
+    size_t alen = head[3] == 1 ? 4 : head[3] == 4 ? 16 : 0;
+    if (alen == 0 || xfer(s, skip, alen + 2, false, reply_deadline, NULL, NULL) < 0)
+        goto fail;
+    result = 0;
+    goto out;
+fail:
+    shutdown(s, SHUT_RDWR);
+out:
+    fcntl(s, F_SETFL, flags < 0 ? 0 : flags);
+    return result;
+}
+#endif
+
 int xnet_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len) {
     if (addr->sa_family != AF_INET && addr->sa_family != AF_INET6)
         return XNET_PASS;
@@ -990,7 +1077,36 @@ int xnet_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len) {
 
     c->start_ms = now_ms();
     const char *stage;
+#if !XNET_ASYNC
+    int sync = sync_connect(sock, c, port, user, pass, &stage);
+    wipe(pass, sizeof(pass));
+    if (sync != 1) {
+        lock(&xnet_lock);
+        if (entry_was_down) {
+            entry_was_down = false;
+            printk("[Net][Xparent] entry reachable again\n");
+        }
+        unlock(&xnet_lock);
+        stats.hooked++;
+        if (dns)
+            stats.dns_tcp_hooked++;
+        lock(&c->lock);
+        c->state = sync == 0 ? XC_CONNECTED : XC_FAILED;
+        c->err = sync;
+        c->err_reported = true;
+        unlock(&c->lock);
+        if (sync == 0)
+            printk("[Net][Xparent] x%x connected (sync) pid=%d comm=%.16s dst=%s after %ldms gen=%llu\n", c->id,
+                    current->pid, current->comm, c->text, now_ms() - c->start_ms, (unsigned long long) generation);
+        else
+            printk("[Net][Xparent] x%x FAIL (sync) stage=%s dst=%s -> %d after %ldms\n", c->id, stage, c->text, sync,
+                    now_ms() - c->start_ms);
+        return sync;
+    }
+    int s = -1;
+#else
     int s = entry_open(c->domain, port, user, pass, &stage);
+#endif
     wipe(pass, sizeof(pass));
     if (s >= 0 && send_connect_request(s, c) < 0) {
         stage = "request";
