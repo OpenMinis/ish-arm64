@@ -134,6 +134,12 @@ struct ish_xnet_routes {
 };
 int ish_xnet_set_routes2(const struct ish_xnet_routes *routes);
 
+// How long the entry may take to accept, greet and check the password before
+// it counts as unreachable: 2000 ms by default (an entry on this host's
+// loopback; anything slower is wedged). An entry at the far end of a tunnel
+// (Minis Bot's phone network, over SSH) needs more. 0 restores the default.
+void ish_xnet_set_entry_timeout(long ms);
+
 // The master switch, off at start. Off means connect() is not looked at at
 // all. Turning it off does not affect connections already forwarded.
 void ish_xnet_set_enabled(bool enabled);

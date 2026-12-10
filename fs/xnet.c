@@ -59,6 +59,8 @@
 // how long it may take to answer CONNECT, which is a dial to the destination
 // (Darwin's own connect timeout is 75 s).
 #define XNET_ENTRY_MS 2000
+// The deadline actually used (ish_xnet_set_entry_timeout).
+static atomic_long entry_ms = XNET_ENTRY_MS;
 #define XNET_REPLY_MS 75000
 // After the entry is found unreachable, connections go out directly (or
 // fail, with fail_closed) for this long before it is tried again.
@@ -387,6 +389,10 @@ int ish_xnet_set_routes(uint64_t generation,
     return ish_xnet_set_routes2(&r);
 }
 
+void ish_xnet_set_entry_timeout(long ms) {
+    atomic_store(&entry_ms, ms > 0 ? ms : XNET_ENTRY_MS);
+}
+
 void ish_xnet_set_enabled(bool enabled) {
     if (enabled && !XNET_SUPPORTED) {
         printk("[Net][Xparent] not supported on this host, staying off\n");
@@ -556,7 +562,7 @@ static int entry_open(int domain, uint16_t port, const char *user, const char *p
     setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
     fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
-    long deadline = now_ms() + XNET_ENTRY_MS;
+    long deadline = now_ms() + atomic_load(&entry_ms);
 
     *stage = "entry-connect";
     int res;
@@ -571,7 +577,7 @@ static int entry_open(int domain, uint16_t port, const char *user, const char *p
     }
     if (res < 0 && errno == EINPROGRESS) {
         struct pollfd pfd = {s, POLLOUT, 0};
-        if (poll(&pfd, 1, XNET_ENTRY_MS) != 1) {
+        if (poll(&pfd, 1, (int) atomic_load(&entry_ms)) != 1) {
             errno = ETIMEDOUT;
             goto fail;
         }
@@ -632,7 +638,7 @@ static int send_connect_request(int s, struct xnet_conn *c) {
     memcpy(req + 4, c->addr, alen);
     req[4 + alen] = c->port >> 8;
     req[5 + alen] = c->port & 0xff;
-    return xfer(s, req, 6 + alen, true, now_ms() + XNET_ENTRY_MS, NULL, NULL);
+    return xfer(s, req, 6 + alen, true, now_ms() + atomic_load(&entry_ms), NULL, NULL);
 }
 
 // The SOCKS5 reply code to the errno Linux gives for the same failure.
@@ -903,15 +909,18 @@ static int settled_result(struct xnet_conn *c) {
 
 #if !XNET_ASYNC
 // The guest's socket itself connects to the entry, authenticates, asks for
-// CONNECT and reads the answer. Returns 0, a guest errno (negative) for the
-// destination's failure, or 1 when the entry could not be used (nothing was
-// asked of it; the socket's connect() to it failed or it refused us).
+// CONNECT and reads the answer. Returns 0, a guest errno (negative), or 1
+// when the entry could not be reached at all (the socket's connect() to it
+// failed, so the socket is still unconnected and may go out directly). Once
+// the socket is connected to the entry it cannot go anywhere else: any later
+// failure, the greeting and password included, is the connection's.
+
 static int sync_connect(struct fd *sock, struct xnet_conn *c, uint16_t port, const char *user, const char *pass,
         const char **stage) {
     int s = sock->real_fd;
     int flags = fcntl(s, F_GETFL);
     fcntl(s, F_SETFL, (flags < 0 ? 0 : flags) | O_NONBLOCK);
-    long deadline = now_ms() + XNET_ENTRY_MS;
+    long deadline = now_ms() + atomic_load(&entry_ms);
     int res, result = 1;
     *stage = "entry-connect";
     if (c->domain == AF_INET6) {
@@ -929,21 +938,24 @@ static int sync_connect(struct fd *sock, struct xnet_conn *c, uint16_t port, con
         struct pollfd pfd = {s, POLLOUT, 0};
         int so_error = 0;
         socklen_t so_len = sizeof(so_error);
-        if (poll(&pfd, 1, XNET_ENTRY_MS) != 1 ||
+        if (poll(&pfd, 1, (int) atomic_load(&entry_ms)) != 1 ||
                 getsockopt(s, SOL_SOCKET, SO_ERROR, (void *) &so_error, &so_len) != 0 || so_error != 0)
             goto out;
     } else if (res < 0) {
         goto out;
     }
+    // Connected to the entry: from here a failure fails the connection.
     *stage = "entry-greeting";
+    result = _ETIMEDOUT;
     uint8_t hello[3] = {5, 1, 2}, choice[2];
     if (xfer(s, hello, 3, true, deadline, NULL, NULL) < 0 || xfer(s, choice, 2, false, deadline, NULL, NULL) < 0 ||
             choice[0] != 5 || choice[1] != 2)
-        goto out;
+        goto fail;
     *stage = "entry-auth";
+    result = _EACCES;
     size_t ulen = strlen(user), plen = strlen(pass);
     if (ulen > 255 || plen > 255)
-        goto out;
+        goto fail;
     uint8_t auth[3 + 255 + 255], verdict[2];
     auth[0] = 1;
     auth[1] = (uint8_t) ulen;
@@ -953,7 +965,7 @@ static int sync_connect(struct fd *sock, struct xnet_conn *c, uint16_t port, con
     res = xfer(s, auth, 3 + ulen + plen, true, deadline, NULL, NULL);
     wipe(auth, sizeof(auth));
     if (res < 0 || xfer(s, verdict, 2, false, deadline, NULL, NULL) < 0 || verdict[1] != 0)
-        goto out;
+        goto fail;
     // From here the entry was used: a failure is the destination's.
     *stage = "request";
     result = _ECONNREFUSED;
@@ -1598,7 +1610,7 @@ static int assoc_open(struct xnet_udp *u, int real_fd, int kind, const char **st
     // UDP ASSOCIATE, declaring where the datagrams come from: the guest
     // socket's port on the loopback (the entry takes no others).
     *stage = "associate";
-    long deadline = now_ms() + XNET_ENTRY_MS;
+    long deadline = now_ms() + atomic_load(&entry_ms);
     uint8_t req[10] = {5, 3, 0, 1, 127, 0, 0, 1, (uint8_t) (lport >> 8), (uint8_t) lport};
     uint8_t head[4], addr[16], pb[2];
     if (xfer(s, req, sizeof(req), true, deadline, NULL, NULL) < 0 ||
