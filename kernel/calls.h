@@ -42,6 +42,7 @@ int do_execve(const char *file, size_t argc, const char *argv, const char *envp)
 dword_t sys_exit(dword_t status);
 noreturn void do_exit(int status);
 noreturn void do_exit_group(int status);
+int exec_kill_other_threads(void); // execve: 0 once this thread is alone in its group
 dword_t sys_exit_group(dword_t status);
 dword_t sys_wait4(pid_t_ pid, addr_t status_addr, dword_t options, addr_t rusage_addr);
 dword_t sys_waitid(int_t idtype, pid_t_ id, addr_t info_addr, int_t options);

@@ -301,6 +301,86 @@ noreturn void do_exit(int status) {
     pthread_exit(NULL);
 }
 
+// execve with other threads in the group. Linux ends them before the new
+// program replaces anything (de_thread); here they ran on, in the old memory
+// but on the fd table and signal handlers the new program was taking over. Go
+// switching toolchains is an execve from a process with a dozen threads: one
+// of them wrote its netpoll eventfd after the exec had closed it (O_CLOEXEC),
+// got EBADF, and the runtime's "netpollBreak write failed" fatal error took
+// down the group, the half-exec'd thread included.
+//
+// The threads are ended the way an exit_group ends them - SIGKILL and
+// doing_group_exit, which every wait and every syscall return looks at - with
+// exec_task set, so that each leaves alone. Returns 0 when the caller is the
+// only thread left, an error if the group is already exiting or exec'ing.
+//
+// What Linux also does and this does not: the thread keeps its own pid, where
+// there it takes over the leader's. getpid() is the tgid either way.
+int exec_kill_other_threads(void) {
+    struct tgroup *group = current->group;
+    struct task *task;
+    lock(&pids_lock);
+    lock(&group->lock);
+    if (group->doing_group_exit) {
+        unlock(&group->lock);
+        unlock(&pids_lock);
+        return _EINTR;   // the syscall return ends this thread
+    }
+    int others = 0;
+    list_for_each_entry(&group->threads, task, group_links) {
+        if (task != current)
+            others++;
+    }
+    if (others == 0) {
+        unlock(&group->lock);
+        unlock(&pids_lock);
+        return 0;
+    }
+    group->exec_task = current;
+    group->group_exit_code = 0;
+    group->doing_group_exit = true;
+
+    long wait_interval_us = 50;
+    long waited_us = 0, kicked_us = -1;
+    const long EXEC_KILL_CAP_US = 30 * 1000000L;
+    while (true) {
+        others = 0;
+        list_for_each_entry(&group->threads, task, group_links) {
+            if (task == current)
+                continue;
+            others++;
+            // again every 100ms: a kick can land between a thread's check and
+            // its wait
+            if (kicked_us < 0 || waited_us - kicked_us >= 100000) {
+                deliver_signal(task, SIGKILL_, SIGINFO_NIL);
+                group->stopped = false;
+                notify(&group->stopped_cond);
+            }
+        }
+        if (kicked_us < 0 || waited_us - kicked_us >= 100000)
+            kicked_us = waited_us;
+        if (others == 0 || waited_us >= EXEC_KILL_CAP_US)
+            break;
+        unlock(&group->lock);
+        unlock(&pids_lock);
+        struct timespec ts = {0, wait_interval_us * 1000L};
+        nanosleep(&ts, NULL);
+        waited_us += wait_interval_us;
+        if (wait_interval_us < 10000)
+            wait_interval_us *= 2;
+        lock(&pids_lock);
+        lock(&group->lock);
+    }
+    if (others != 0)
+        printk("execve: pid=%d: %d other thread(s) still there after %lds, going on without them\n",
+                current->pid, others, waited_us / 1000000);
+    group->doing_group_exit = false;
+    group->exec_task = NULL;
+    unlock(&group->lock);
+    unlock(&pids_lock);
+    return 0;
+}
+
 noreturn void do_exit_group(int status) {
 #ifdef ISH_GADGET_PROFILE
     extern void dump_gadget_profile(void);
@@ -338,6 +418,12 @@ noreturn void do_exit_group(int status) {
     struct tgroup *group = current->group;
     lock(&pids_lock);
     lock(&group->lock);
+    if (group->exec_task != NULL && group->exec_task != current) {
+        // killed by a sibling's execve, not by an exit: only this thread goes
+        unlock(&group->lock);
+        unlock(&pids_lock);
+        do_exit(0);
+    }
     bool is_group_leader = false;
     if (!group->doing_group_exit) {
         group->doing_group_exit = true;

@@ -261,6 +261,11 @@ struct tgroup {
     //
     // TODO locking
     bool doing_group_exit;
+    // The thread that is in execve and ending the others, when there is one.
+    // doing_group_exit is set for as long as it waits, which is what gets
+    // them out of whatever they are in; they then leave one by one (do_exit)
+    // and the group lives on. Under group->lock.
+    struct task *exec_task;
     dword_t group_exit_code;
 
     // Once V8 prints a fatal-abort prefix to stderr (e.g. "abort: " or

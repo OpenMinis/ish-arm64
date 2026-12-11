@@ -222,6 +222,11 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
         }
     }
 
+    // the program is the thread calling execve from here on: the others go
+    // first (ish-arm64: go's toolchain switch, an execve with threads running)
+    if ((err = exec_kill_other_threads()) < 0)
+        goto out_free_interp;
+
     // free the process's memory.
     // from this point on, if any error occurs the process will have to be
     // killed before it even starts. please don't be too sad about it, it's

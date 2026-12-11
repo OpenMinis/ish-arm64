@@ -851,8 +851,19 @@ static int real_poll_wait(struct real_poll *real, struct real_poll_event *events
 
 static int real_poll_update(struct real_poll *real, int fd, int types, void *data) {
     types &= ~EPOLLONESHOT;
-    if (types == 0)
-        return epoll_ctl(real->fd, EPOLL_CTL_DEL, fd, NULL);
+    if (types == 0) {
+        // Nothing to take out is not a failure: a regular file or directory
+        // is never put in (poll_fd_wants_host), and kqueue's delete of such
+        // an fd succeeds. Failing here made poll_add_fd drop the fd from the
+        // poll altogether, so on a Linux host poll() never reported a file
+        // readable: busybox `read x < file` (it polls first) waited for ever,
+        // and an autoconf configure stopped at its first one.
+        int err = epoll_ctl(real->fd, EPOLL_CTL_DEL, fd, NULL);
+        // (EPERM is what epoll says of a file it cannot watch at all.)
+        if (err < 0 && (errno == ENOENT || errno == EPERM))
+            err = 0;
+        return err;
+    }
     struct epoll_event epevent = {.events = types, .data.ptr = data};
     int err = epoll_ctl(real->fd, EPOLL_CTL_MOD, fd, &epevent);
     if (err < 0 && errno == ENOENT)

@@ -211,6 +211,15 @@ static void dentry_cache_set(const char *key, uint64_t gen, int kind, const stru
     unlock(&dentry_cache_lock);
 }
 
+// Set by a walk that followed a procfs symlink. /proc/self, /proc/<pid>/exe,
+// cwd and fd/N name something different for each task that asks, so where
+// such a walk ends is the asking task's answer and not one to keep in the
+// table every task shares: kept, the next process to resolve /proc/self/exe
+// inside the TTL was sent to /proc/<previous pid>/exe, which is ENOENT once
+// that process is gone. Go finds its GOROOT that way, so every other `go`
+// in a row died with "cannot find GOROOT directory".
+static __thread bool path_walk_per_task;
+
 static int __path_normalize(const char *at_path, const char *path, char *out, int flags, int levels) {
     // you must choose one
     if (flags & N_SYMLINK_FOLLOW)
@@ -327,6 +336,8 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
                     res = mount->fs->readlink(mount, possible_symlink, c, MAX_PATH - (c - out));
                 if (mount->fs != &fakefs)
                     gen = 0;   // procfs (/proc/self) and the like: not for keeping
+                if (mount->fs == &procfs && res >= 0)
+                    path_walk_per_task = true;
             }
             if (res >= 0) {
                 if (mount != NULL) {
@@ -425,10 +436,11 @@ int path_normalize(struct fd *at, const char *path, char *out, int flags) {
     if (path_cache_get(full_input, flags, out, gen) == 0)
         return 0;
 
+    path_walk_per_task = false;
     int result = __path_normalize(at != NULL ? at_path : NULL, path, out, flags, 0);
 
     // Only successful results are cached; an error must be re-derived.
-    if (result == 0)
+    if (result == 0 && !path_walk_per_task)
         path_cache_set(full_input, flags, out, gen);
 
     return result;
