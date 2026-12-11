@@ -135,7 +135,11 @@ void set_console_device(int major, int minor) {
 
 int create_stdio(const char *file, int major, int minor) {
     struct fd *fd = generic_open(file, O_RDWR_, 0);
-    if (!IS_ERR(fd) && !S_ISCHR(fd->stat.mode)) {
+    // (fd->type: what generic_open found there. fd->stat is the adhoc fs's
+    // and stays zero for a file opened by path, which sent every console and
+    // pty here to the fallback below: a terminal without a path, so no
+    // ttyname() -- tmux and screen said "not a terminal", ish-arm64#20.)
+    if (!IS_ERR(fd) && fd->type != S_IFCHR) {
         // opened a regular file instead of a char device (e.g. realfs
         // can't create device nodes), so close it and use fallback
         fd_close(fd);
