@@ -116,6 +116,15 @@ int ish_xnet_set_routes(uint64_t generation,
 //         reachable when an exit node takes 0/0); with dns_intercept true it
 //         goes through the entry marked as DNS ("<user>~x<id>~dns"), and the
 //         entry answers tailnet names itself and passes the rest on.
+// fallback: a connection that no hook prefix covers, to the loopback or a
+//         private address (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7),
+//         is first made directly; when that is refused, finds no route, or
+//         gets no answer within 3 s, it is made again through the entry,
+//         to the same address. Only if the entry cannot make it either does
+//         connect() fail, with the direct attempt's error. For an entry on
+//         another device (Minis Bot's phone network), whose loopback and
+//         networks this host does not see. The guest waits for the direct
+//         attempt even on a non-blocking socket.
 // Other fields are as for ish_xnet_set_routes.
 struct ish_xnet_routes {
     uint64_t generation;
@@ -131,6 +140,7 @@ struct ish_xnet_routes {
     size_t self_count;
     bool dns_intercept;
     bool fail_closed;
+    bool fallback;
 };
 int ish_xnet_set_routes2(const struct ish_xnet_routes *routes);
 

@@ -65,6 +65,13 @@ static atomic_long entry_ms = XNET_ENTRY_MS;
 // After the entry is found unreachable, connections go out directly (or
 // fail, with fail_closed) for this long before it is tried again.
 #define XNET_ENTRY_RETRY_MS 10000
+// How long the direct attempt of a fallback connection may take before the
+// entry is tried (a host on a network this computer is on answers in far
+// less; the loopback at once).
+#define XNET_FALLBACK_DIRECT_MS 3000
+// And how long the entry may then take to make it: the guest has already
+// waited for the direct attempt, inside connect().
+#define XNET_FALLBACK_REPLY_MS 8000
 
 atomic_bool xnet_on;
 
@@ -90,6 +97,7 @@ static struct {
     size_t hook_count, exempt_count, self_count, udp_hook_count, resolver_count;
     bool fail_closed;
     bool dns_intercept;
+    bool fallback;
 } routes;
 static long entry_retry_at_ms; // breaker: entry unreachable until then
 static bool entry_was_down;
@@ -363,13 +371,14 @@ int ish_xnet_set_routes2(const struct ish_xnet_routes *r) {
     routes.resolver_count = r->resolver_count;
     routes.dns_intercept = r->dns_intercept;
     routes.fail_closed = r->fail_closed;
+    routes.fallback = r->fallback;
     unlock(&xnet_lock);
     for (size_t i = 0; i < sizeof(old) / sizeof(old[0]); i++)
         free(old[i]);
     printk("[Net][Xparent] routes gen=%llu hook=%zu exempt=%zu udp_hook=%zu resolvers=%zu self=%zu"
-            " dns_intercept=%d fail_closed=%d\n",
+            " dns_intercept=%d fail_closed=%d fallback=%d\n",
             (unsigned long long) r->generation, r->hook_count, r->exempt_count, r->udp_hook_count,
-            r->resolver_count, r->self_count, r->dns_intercept, r->fail_closed);
+            r->resolver_count, r->self_count, r->dns_intercept, r->fail_closed, r->fallback);
     return 0;
 }
 
@@ -907,7 +916,6 @@ static int settled_result(struct xnet_conn *c) {
     return err;
 }
 
-#if !XNET_ASYNC
 // The guest's socket itself connects to the entry, authenticates, asks for
 // CONNECT and reads the answer. Returns 0, a guest errno (negative), or 1
 // when the entry could not be reached at all (the socket's connect() to it
@@ -916,7 +924,7 @@ static int settled_result(struct xnet_conn *c) {
 // failure, the greeting and password included, is the connection's.
 
 static int sync_connect(struct fd *sock, struct xnet_conn *c, uint16_t port, const char *user, const char *pass,
-        const char **stage) {
+        long reply_ms, const char **stage) {
     int s = sock->real_fd;
     int flags = fcntl(s, F_GETFL);
     fcntl(s, F_SETFL, (flags < 0 ? 0 : flags) | O_NONBLOCK);
@@ -972,7 +980,7 @@ static int sync_connect(struct fd *sock, struct xnet_conn *c, uint16_t port, con
     if (send_connect_request(s, c) < 0)
         goto fail;
     *stage = "reply";
-    long reply_deadline = now_ms() + XNET_REPLY_MS;
+    long reply_deadline = now_ms() + reply_ms;
     uint8_t head[4], skip[16 + 2];
     if (xfer(s, head, 4, false, reply_deadline, NULL, NULL) < 0) {
         result = errno == ETIMEDOUT ? _ETIMEDOUT : _ECONNREFUSED;
@@ -993,7 +1001,198 @@ out:
     fcntl(s, F_SETFL, flags < 0 ? 0 : flags);
     return result;
 }
-#endif
+
+static void reset_socket(struct fd *sock, struct xnet_conn *c);
+
+// --- fallback (ish_xnet_routes.fallback) ----------------------------------
+
+static bool addr_is_loopback(int family, const uint8_t *a) {
+    static const uint8_t one[16] = {[15] = 1};
+    return family == AF_INET ? a[0] == 127 : memcmp(a, one, 16) == 0;
+}
+
+// The loopback and the private ranges: where the entry's device may reach
+// what this host does not. The public internet is the same from both.
+static bool fallback_dst(int family, const uint8_t *a) {
+    if (addr_is_loopback(family, a))
+        return true;
+    if (family == AF_INET)
+        return a[0] == 10 || (a[0] == 172 && (a[1] & 0xf0) == 16) || (a[0] == 192 && a[1] == 168) ||
+                (a[0] == 100 && (a[1] & 0xc0) == 64);
+    return (a[0] & 0xfe) == 0xfc;
+}
+
+// Direct attempt failures that the entry may do better with: nothing
+// listens here, no route from here, no answer from here.
+static bool fallback_errno(int err) {
+    return err == ECONNREFUSED || err == EHOSTUNREACH || err == ENETUNREACH || err == ETIMEDOUT;
+}
+
+static const char *host_errno_name(int err) {
+    switch (err) {
+        case 0: return "ok";
+        case ECONNREFUSED: return "ECONNREFUSED";
+        case EHOSTUNREACH: return "EHOSTUNREACH";
+        case ENETUNREACH: return "ENETUNREACH";
+        case ETIMEDOUT: return "ETIMEDOUT";
+        default: return "E?";
+    }
+}
+
+// Connect the guest's socket directly, waiting at most
+// XNET_FALLBACK_DIRECT_MS. Returns 0 or the host errno (ETIMEDOUT when the
+// time ran out with the attempt still going).
+static int direct_try(int s, const struct xnet_conn *c) {
+    if (connect(s, (const void *) &c->dst, c->dst_len) == 0)
+        return 0;
+    int err = errno;
+    if (err != EINPROGRESS && err != EAGAIN)
+        return err;
+    long deadline = now_ms() + XNET_FALLBACK_DIRECT_MS;
+    for (;;) {
+        long left = deadline - now_ms();
+        if (left <= 0)
+            return ETIMEDOUT;
+        struct pollfd pfd = {s, POLLOUT, 0};
+        int n = poll(&pfd, 1, (int) left);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n != 1)
+            return ETIMEDOUT;
+        int so_error = 0;
+        socklen_t so_len = sizeof(so_error);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, (void *) &so_error, &so_len) != 0)
+            return errno;
+        return so_error;
+    }
+}
+
+// Private addresses the entry reached after going direct failed: for a while
+// they go to the entry first, so a host only the entry's device reaches does
+// not cost the direct attempt's wait every time. The loopback is not kept
+// (refused there is immediate, and a service started here later must win).
+#define XNET_FALLBACK_CACHE 32
+#define XNET_FALLBACK_CACHE_MS (10 * 60 * 1000)
+static struct { int family; uint8_t addr[16]; long until_ms; } fb_cache[XNET_FALLBACK_CACHE];
+static lock_t fb_lock = LOCK_INITIALIZER;
+
+static int fb_cache_find(int family, const uint8_t *a) {
+    for (int i = 0; i < XNET_FALLBACK_CACHE; i++)
+        if (fb_cache[i].family == family && memcmp(fb_cache[i].addr, a, 16) == 0 && fb_cache[i].until_ms > now_ms())
+            return i;
+    return -1;
+}
+
+static bool fb_cache_has(int family, const uint8_t *a) {
+    lock(&fb_lock);
+    bool hit = fb_cache_find(family, a) >= 0;
+    unlock(&fb_lock);
+    return hit;
+}
+
+static void fb_cache_set(int family, const uint8_t *a, bool keep) {
+    lock(&fb_lock);
+    int i = fb_cache_find(family, a);
+    if (keep) {
+        if (i < 0) {
+            i = 0;
+            for (int j = 1; j < XNET_FALLBACK_CACHE; j++)
+                if (fb_cache[j].until_ms < fb_cache[i].until_ms)
+                    i = j;
+            fb_cache[i].family = family;
+            memcpy(fb_cache[i].addr, a, 16);
+        }
+        fb_cache[i].until_ms = now_ms() + XNET_FALLBACK_CACHE_MS;
+    } else if (i >= 0) {
+        fb_cache[i].until_ms = 0;
+    }
+    unlock(&fb_lock);
+}
+
+// A connection no hook covers, to the loopback or a private address: made
+// directly first; when that fails the way fallback_errno says, made again
+// through the entry. The guest gets the direct attempt's error when both
+// fail. Takes c.
+static int fallback_connect(struct fd *sock, struct xnet_conn *c, uint16_t port, const char *user,
+        const char *pass, bool entry_down) {
+    int s = sock->real_fd;
+    int flags = fcntl(s, F_GETFL);
+    flags = flags < 0 ? 0 : flags;
+    fcntl(s, F_SETFL, flags | O_NONBLOCK);
+    long start = now_ms();
+    bool cacheable = !addr_is_loopback(c->family, c->addr);
+    bool phone_first = cacheable && !entry_down && fb_cache_has(c->family, c->addr);
+    int direct = phone_first ? EHOSTUNREACH : direct_try(s, c);
+    if (direct == 0 || !fallback_errno(direct) || entry_down) {
+        if (direct != 0 && fallback_errno(direct))
+            printk("[Net][Xparent] fallback skipped (entry down) dst=%s direct=%s\n", c->text, host_errno_name(direct));
+        if (direct == ETIMEDOUT || direct == EINPROGRESS)
+            reset_socket(sock, c); // still connecting in the background
+        fcntl(sock->real_fd, F_SETFL, flags);
+        conn_free(c);
+        if (direct == 0)
+            return 0;
+        errno = direct;
+        return errno_map();
+    }
+
+    // Through the entry, on a fresh socket (a host socket whose connect
+    // failed cannot connect again on Darwin).
+    reset_socket(sock, c);
+    c->state = XC_SETUP;
+    struct xnet_conn *expected = NULL;
+    if (!__atomic_compare_exchange_n(&sock->socket.xnet, &expected, c, false,
+                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        // Another thread's connect() got there first.
+        fcntl(sock->real_fd, F_SETFL, flags);
+        conn_free(c);
+        return _EALREADY;
+    }
+    c->start_ms = now_ms();
+    const char *stage;
+    int res = sync_connect(sock, c, port, user, pass, XNET_FALLBACK_REPLY_MS, &stage);
+    if (res == 0) {
+        if (cacheable)
+            fb_cache_set(c->family, c->addr, true);
+        lock(&c->lock);
+        c->state = XC_CONNECTED;
+        c->guest_state = GS_CONNECTED;
+        c->err_reported = true;
+        unlock(&c->lock);
+        fcntl(sock->real_fd, F_SETFL, flags);
+        stats.hooked++;
+        printk("[Net][Xparent] x%x fallback connected pid=%d comm=%.16s dst=%s direct=%s after %ldms\n", c->id,
+                current->pid, current->comm, c->text, phone_first ? "skipped(cached)" : host_errno_name(direct),
+                now_ms() - start);
+        return 0;
+    }
+    if (res == 1) {
+        stats.entry_down_events++;
+        lock(&xnet_lock);
+        entry_retry_at_ms = now_ms() + XNET_ENTRY_RETRY_MS;
+        entry_was_down = true;
+        unlock(&xnet_lock);
+        stage = "entry-connect";
+    }
+    printk("[Net][Xparent] x%x fallback FAIL dst=%s direct=%s entry stage=%s -> %d after %ldms\n", c->id,
+            c->text, host_errno_name(direct), stage, res, now_ms() - start);
+    __atomic_store_n(&sock->socket.xnet, NULL, __ATOMIC_RELEASE);
+    reset_socket(sock, c);
+    if (phone_first) {
+        // The entry no longer reaches it: forget that, and go direct after all.
+        fb_cache_set(c->family, c->addr, false);
+        fcntl(sock->real_fd, F_SETFL, flags | O_NONBLOCK);
+        direct = direct_try(sock->real_fd, c);
+        if (direct == ETIMEDOUT)
+            reset_socket(sock, c);
+    }
+    fcntl(sock->real_fd, F_SETFL, flags);
+    conn_free(c);
+    if (direct == 0)
+        return 0;
+    errno = direct;
+    return errno_map();
+}
 
 int xnet_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len) {
     if (addr->sa_family != AF_INET && addr->sa_family != AF_INET6)
@@ -1002,7 +1201,8 @@ int xnet_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len) {
     if (c == NULL)
         return XNET_PASS;
 
-    if (addr_is_local(c->family, c->addr)) {
+    bool loopback = addr_is_loopback(c->family, c->addr);
+    if (addr_is_local(c->family, c->addr) && !(loopback && routes.fallback)) {
         stats.pass_local++;
         conn_free(c);
         return XNET_PASS; // not logged: the loopback is busy
@@ -1011,10 +1211,17 @@ int xnet_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len) {
     lock(&xnet_lock);
     const char *reason = NULL;
     bool fail_closed = routes.fail_closed;
+    if (loopback) {
+        stats.pass_local++;
+        reason = "local";
+    }
     // Port 53 of the guest's own nameserver is DNS, whatever the hook lists
     // say: intercepted as such, or left alone.
-    bool dns = c->port == 53 && any_covers(routes.resolvers, routes.resolver_count, c->family, c->addr, c->port);
-    if (entry.port == 0 || (routes.hook_count == 0 && !(dns && routes.dns_intercept))) {
+    bool dns = !loopback && c->port == 53 &&
+            any_covers(routes.resolvers, routes.resolver_count, c->family, c->addr, c->port);
+    if (loopback) {
+        // decided above
+    } else if (entry.port == 0 || (routes.hook_count == 0 && !(dns && routes.dns_intercept))) {
         stats.pass_unconfigured++;
         reason = "unconfigured";
     } else if (dns && !routes.dns_intercept) {
@@ -1032,10 +1239,15 @@ int xnet_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len) {
     } else if (now_ms() < entry_retry_at_ms) {
         reason = "entry-down";
     }
+    // Not hooked, but may be tried through the entry if going direct fails.
+    bool fallback = reason != NULL && routes.fallback && entry.port != 0 &&
+            (strcmp(reason, "local") == 0 || strcmp(reason, "no-match") == 0) &&
+            fallback_dst(c->family, c->addr);
+    bool entry_down = now_ms() < entry_retry_at_ms;
     uint16_t port = entry.port;
     char user[256 + 16], pass[256];
     c->id = ++next_conn_id;
-    if (reason == NULL) {
+    if (reason == NULL || fallback) {
         if (entry.append_id)
             snprintf(user, sizeof(user), "%s~x%x%s", entry.username, c->id, dns ? "~dns" : "");
         else
@@ -1063,8 +1275,16 @@ int xnet_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len) {
         }
         stats.pass_entry_down++;
     }
+    if (fallback && !socket_is_bound(sock->real_fd, c->domain)) {
+        int res = fallback_connect(sock, c, port, user, pass, entry_down);
+        wipe(pass, sizeof(pass));
+        return res;
+    }
+    if (fallback)
+        wipe(pass, sizeof(pass));
     if (reason != NULL) {
-        log_pass(reason, c);
+        if (strcmp(reason, "local") != 0)
+            log_pass(reason, c);
         conn_free(c);
         return XNET_PASS;
     }
@@ -1090,7 +1310,7 @@ int xnet_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len) {
     c->start_ms = now_ms();
     const char *stage;
 #if !XNET_ASYNC
-    int sync = sync_connect(sock, c, port, user, pass, &stage);
+    int sync = sync_connect(sock, c, port, user, pass, XNET_REPLY_MS, &stage);
     wipe(pass, sizeof(pass));
     if (sync != 1) {
         lock(&xnet_lock);
