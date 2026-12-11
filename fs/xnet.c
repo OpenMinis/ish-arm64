@@ -402,6 +402,12 @@ void ish_xnet_set_entry_timeout(long ms) {
     atomic_store(&entry_ms, ms > 0 ? ms : XNET_ENTRY_MS);
 }
 
+static _Atomic(ish_xnet_tag_fn) tagger;
+
+void ish_xnet_set_tagger(ish_xnet_tag_fn fn) {
+    atomic_store(&tagger, fn);
+}
+
 void ish_xnet_set_enabled(bool enabled) {
     if (enabled && !XNET_SUPPORTED) {
         printk("[Net][Xparent] not supported on this host, staying off\n");
@@ -1245,7 +1251,7 @@ int xnet_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len) {
             fallback_dst(c->family, c->addr);
     bool entry_down = now_ms() < entry_retry_at_ms;
     uint16_t port = entry.port;
-    char user[256 + 16], pass[256];
+    char user[256 + 16 + 100], pass[256];
     c->id = ++next_conn_id;
     if (reason == NULL || fallback) {
         if (entry.append_id)
@@ -1274,6 +1280,28 @@ int xnet_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len) {
             return _ENETUNREACH;
         }
         stats.pass_entry_down++;
+    }
+    // [FEAT-261211-10] The tag names the guest command this connection
+    // belongs to; a refusal keeps it away from the entry.
+    ish_xnet_tag_fn tag_fn = atomic_load(&tagger);
+    if (tag_fn != NULL && (reason == NULL || fallback)) {
+        char tag[96] = "";
+        int terr = tag_fn(tag, sizeof(tag));
+        if (terr < 0 && fallback) {
+            // not logged: a leftover daemon polling localhost would flood it
+            fallback = false;
+            wipe(pass, sizeof(pass));
+        } else if (terr < 0) {
+            wipe(pass, sizeof(pass));
+            stats.fail_denied++;
+            printk("[Net][Xparent] x%x refused (tag) pid=%d comm=%.16s dst=%s -> %d\n", c->id,
+                    current ? current->pid : 0, current ? current->comm : "", c->text, terr);
+            conn_free(c);
+            return terr;
+        } else if (tag[0] != '\0') {
+            size_t ul = strlen(user);
+            snprintf(user + ul, sizeof(user) - ul, "~%s", tag);
+        }
     }
     if (fallback && !socket_is_bound(sock->real_fd, c->domain)) {
         int res = fallback_connect(sock, c, port, user, pass, entry_down);

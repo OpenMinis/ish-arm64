@@ -150,6 +150,19 @@ int ish_xnet_set_routes2(const struct ish_xnet_routes *routes);
 // (Minis Bot's phone network, over SSH) needs more. 0 restores the default.
 void ish_xnet_set_entry_timeout(long ms);
 
+// Per-connection tag (MinisApp FEAT-261211-10): when set, it is called on
+// the guest thread making a TCP connection that is about to go to the entry
+// (hooked, a fallback attempt, or DNS), before anything is sent. It writes a
+// tag of at most size - 1 bytes to out, which is appended to the username as
+// "~<tag>" (after the connection id), and returns 0. A negative errno
+// refuses the connection instead: a hooked connect() fails with it, a
+// fallback connection keeps only its direct attempt. The entry can then tell
+// which guest command a connection belongs to (Minis Bot's phone network
+// admits only commands the agent started that are still running). NULL, the
+// default, adds nothing. UDP associations are not tagged.
+typedef int (*ish_xnet_tag_fn)(char *out, size_t size);
+void ish_xnet_set_tagger(ish_xnet_tag_fn fn);
+
 // The master switch, off at start. Off means connect() is not looked at at
 // all. Turning it off does not affect connections already forwarded.
 void ish_xnet_set_enabled(bool enabled);
