@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include "asbestos/guest-x86/xjit.h"
 #include "asbestos/asbestos.h"
 
@@ -630,6 +633,58 @@ static void arena_free(struct arena *ar, void *p) {
 
 static void *code_alloc(size_t size) { return arena_alloc(&code_arena, size); }
 static void code_free(void *p) { arena_free(&code_arena, p); }
+
+// [MinisApp FIX-261211-06] A region keeps every page it ever touched: freed
+// pieces wait in the free lists, still resident, so the high-water mark of
+// the busiest command stays for good (about 100 MB after compiling a small
+// C program). Pages whose every chunk sits in a free list are given back
+// here: nothing reads a free piece (its size is the list it is in, its
+// number lives in the list's own array), and one handed out again is
+// written before it runs. Under the arena's lock, so nothing is allocated
+// meanwhile.
+static size_t arena_trim(struct arena *ar) {
+#ifdef _WIN32
+    (void) ar;
+    return 0;
+#else
+    long pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0 || pg % CHUNK != 0 || ar->base == NULL)
+        return 0;
+    size_t per = (size_t) pg / CHUNK, released = 0;
+    pthread_mutex_lock(&ar->lock);
+    size_t npages = (size_t) (ar->next - ar->base) / (size_t) pg;
+    uint32_t *nfree = npages ? calloc(npages, sizeof(*nfree)) : NULL;
+    if (nfree != NULL) {
+        for (unsigned cls = 0; cls < NCLASSES; cls++) {
+            size_t size = cls < NEXACT ? cls + 1 : (size_t) 1 << (cls - NEXACT);
+            struct free_heap *h = &ar->free_lists[cls];
+            for (uint32_t k = 0; k < h->n; k++)
+                for (size_t c = h->v[k]; c < h->v[k] + size; c++)
+                    if (c / per < npages)
+                        nfree[c / per]++;
+        }
+        for (size_t p = 0; p < npages;) {
+            if (nfree[p] != per) {
+                p++;
+                continue;
+            }
+            size_t q = p;
+            while (q < npages && nfree[q] == per)
+                q++;
+            if (madvise(ar->base + p * (size_t) pg, (q - p) * (size_t) pg, MADV_DONTNEED) == 0)
+                released += (q - p) * (size_t) pg;
+            p = q;
+        }
+        free(nfree);
+    }
+    pthread_mutex_unlock(&ar->lock);
+    return released;
+#endif
+}
+
+size_t xjit_trim(void) {
+    return arena_trim(&code_arena) + arena_trim(&data_arena);
+}
 
 static void xjit_splice(struct fiber_block *block);
 #ifdef GUEST_X86_64
