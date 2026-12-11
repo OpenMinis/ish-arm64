@@ -51,7 +51,7 @@ void xjit_unlink(struct fiber_block *from, int i);
 // The block is being freed (no thread runs it).
 void xjit_block_free(struct fiber_block *block);
 void xjit_dump_stats(void);
-// [MinisApp FIX-261211-06] Gives the pages of the code and data regions
+// [MinisApp FIX-261211-07] Gives the pages of the code and data regions
 // that hold no translation back to the system (they read as zero when
 // handed out again). For an embedder whose guest has gone idle; returns
 // the bytes released. Not on Windows.

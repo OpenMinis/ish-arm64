@@ -634,7 +634,7 @@ static void arena_free(struct arena *ar, void *p) {
 static void *code_alloc(size_t size) { return arena_alloc(&code_arena, size); }
 static void code_free(void *p) { arena_free(&code_arena, p); }
 
-// [MinisApp FIX-261211-06] A region keeps every page it ever touched: freed
+// [MinisApp FIX-261211-07] A region keeps every page it ever touched: freed
 // pieces wait in the free lists, still resident, so the high-water mark of
 // the busiest command stays for good (about 100 MB after compiling a small
 // C program). Pages whose every chunk sits in a free list are given back
