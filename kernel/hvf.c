@@ -3,6 +3,8 @@
 #include <Hypervisor/Hypervisor.h>
 #include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -73,7 +75,7 @@ static unsigned asid_nfree;
 static uint64_t ttbr1, mm_ids;
 
 static _Atomic uint64_t st_runs, st_sys, st_faults, st_fault_slow, st_s2, st_flush, st_kick, st_mrs, st_blocks, st_datamaps,
-    st_copies, st_sync;
+    st_copies, st_sync, st_icache_opened;
 // for hvf_describe()
 static hv_return_t vm_error;
 static _Atomic int64_t vcpus_live, mms_live;
@@ -327,10 +329,10 @@ size_t hvf_describe(char *buf, size_t size) {
                   "address spaces: %lld in use, %llu made, %llu refused (those run in the JIT)\n"
                   "exits: %llu runs, %llu syscalls, %llu faults (%llu to the kernel), %llu kicks, %llu stage-2\n"
                   "tlb: %llu flushes on entry, %llu synchronous\n"
-                  "memory: %llu 2MB window blocks mapped, %llu data objects (%llu copied)\n",
+                  "memory: %llu 2MB window blocks mapped, %llu data objects (%llu copied), %llu closed pages opened for cache maintenance\n",
                   (long long) vcpus_live, vcpus_made, vcpus_refused, (long long) mms_live, mms_made, mms_refused,
                   st_runs, st_sys, st_faults, st_fault_slow, st_kick, st_s2, st_flush, st_sync, st_blocks, st_datamaps,
-                  st_copies);
+                  st_copies, st_icache_opened);
     return (size_t) n < size ? (size_t) n : size - 1;
 }
 
@@ -693,6 +695,38 @@ static uint64_t page_ipa(struct mem *mem, struct pt_entry *e) {
     return d->hvf_ipa + e->offset;
 }
 
+// The instruction caches forget the guest page at p, through the host's own
+// mapping of it. That mapping may let nothing through while the VM's does:
+// a guest PROT_NONE page (mapped for the VM all the same, see put_page), a
+// window page not read in yet, or a 4K guest page sharing a 16K host page
+// with one that was closed later (the host protects whole host pages). Cache
+// maintenance there faults like a store (SIGBUS: a JVM's code next to its
+// guard pages, run in the VM). Such a page is opened to reads for the
+// maintenance and closed again; protections only change under mem->lock's
+// write lock, held for reading here, so what is put back is still right.
+static void icache_forget(char *p) {
+    mach_vm_size_t host_page = vm_page_size;
+    mach_vm_address_t hp = (mach_vm_address_t) p & ~(host_page - 1);
+    mach_vm_address_t at = hp;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64,
+                       (vm_region_info_t) &info, &count, &object) != KERN_SUCCESS || at > hp)
+        return;   // nothing mapped there: nothing cached through it either
+    if (info.protection & VM_PROT_READ) {
+        sys_icache_invalidate(p, PAGE_SIZE);
+        return;
+    }
+    if (!(info.max_protection & VM_PROT_READ) ||
+            mach_vm_protect(mach_task_self(), hp, host_page, FALSE, info.protection | VM_PROT_READ) != KERN_SUCCESS)
+        return;
+    sys_icache_invalidate(p, PAGE_SIZE);
+    mach_vm_protect(mach_task_self(), hp, host_page, FALSE, info.protection);
+    st_icache_opened++;
+}
+
 // Point page's entry where e says, with what its flags allow. Any mapped
 // page can be read (as mem_ptr() has it: PROT_NONE pages, and the vdso,
 // mapped with no flags at all) and run: ish maps ELF segments without
@@ -712,7 +746,7 @@ static bool put_page(struct hvf_mm *m, struct mem *mem, page_t page, struct pt_e
     if (*pte == d)
         return true;
     if (exec && (*pte == 0 || (*pte & D_UXN)) && e->data->data != vdso_data)
-        sys_icache_invalidate((char *) e->data->data + e->offset, PAGE_SIZE);
+        icache_forget((char *) e->data->data + e->offset);
     __atomic_store_n(pte, d, __ATOMIC_RELEASE);
     return true;
 }
