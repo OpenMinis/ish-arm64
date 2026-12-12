@@ -29,6 +29,9 @@ int realfs_utime(struct mount *mount, const char *path, struct timespec atime, s
 
 int realfs_statfs(struct mount *mount, struct statfsbuf *stat);
 int realfs_flock(struct fd *fd, int operation);
+// [FIX-261212-18] flock through a proxy named by key (netfs), and its release.
+int realfs_flock_keyed(struct fd *fd, const char *key, int operation);
+void realfs_flock_proxy_close(struct fd *fd);
 int realfs_getpath(struct fd *fd, char *buf);
 bool realfs_eintr_retry(void);
 ssize_t realfs_read_ready(int real_fd, void *buf, size_t bufsize);

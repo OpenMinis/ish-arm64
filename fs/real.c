@@ -866,6 +866,62 @@ int realfs_flock(struct fd *fd, int operation) {
     return 0;
 }
 
+// [FIX-261212-18] flock for a file system with no host file to lock (netfs:
+// the phone's folders over WebDAV). The proxy file is named by a hash of
+// `key`, which the caller makes unique per mount and path, so every
+// description of that file in this process - and in other ish processes on
+// this host sharing the proxy directory - locks the same proxy. Same
+// semantics and lifetime as realfs_flock's proxy: one per description,
+// released by realfs_flock_proxy_close().
+int realfs_flock_keyed(struct fd *fd, const char *key, int operation) {
+    int real_op = 0;
+    if (operation & LOCK_SH_) real_op |= LOCK_SH;
+    if (operation & LOCK_EX_) real_op |= LOCK_EX;
+    if (operation & LOCK_UN_) real_op |= LOCK_UN;
+    if (operation & LOCK_NB_) real_op |= LOCK_NB;
+    int pfd;
+    int have = atomic_load(&fd->flock_proxy);
+    if (have != 0) {
+        pfd = have - 1;
+    } else {
+        const char *dir = flock_proxy_dir();
+        if (dir[0] == '\0')
+            return _ENOLCK;
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (const unsigned char *p = (const unsigned char *) key; *p; p++) {
+            h ^= *p;
+            h *= 0x100000001b3ULL;
+        }
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/k-%016llx", dir, (unsigned long long) h);
+        pfd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (pfd < 0 && errno == ENOENT) {
+            flock_proxy_dir_recreate();
+            pfd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        }
+        if (pfd < 0)
+            return errno_map();
+        int expected = 0;
+        if (!atomic_compare_exchange_strong(&fd->flock_proxy, &expected, pfd + 1)) {
+            close(pfd);
+            pfd = expected - 1;
+        }
+    }
+    int res;
+    do {
+        res = flock(pfd, real_op);
+    } while (res < 0 && errno == EINTR && realfs_eintr_retry());
+    if (res < 0)
+        return errno_map();
+    return 0;
+}
+
+void realfs_flock_proxy_close(struct fd *fd) {
+    int proxy = atomic_exchange(&fd->flock_proxy, 0);
+    if (proxy != 0)
+        close(proxy - 1);
+}
+
 int realfs_statfs(struct mount *mount, struct statfsbuf *stat) {
     struct statvfs vfs = {};
     fstatvfs(mount->root_fd, &vfs);
