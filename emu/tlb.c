@@ -2,6 +2,7 @@
 #include "emu/tlb.h"
 #include "kernel/task.h"
 #include "kernel/memory.h"
+#include "kernel/hvf.h"
 #include "kernel/fs.h"
 #include "util/sync.h"
 
@@ -444,6 +445,17 @@ __no_instrument int c_store8(struct tlb *tlb, addr_t addr, uint8_t value) {
 __no_instrument void c_ic_ivau(struct tlb *tlb, addr_t addr) {
     extern void asbestos_invalidate_page(struct asbestos *asbestos, page_t page);
     asbestos_invalidate_page(tlb->mmu->asbestos, PAGE(addr));
+#if ISH_HVF
+    // threads of this process in the VM run the line natively: their
+    // instruction caches forget it too (the guest's line, 64 bytes as the
+    // JIT's CTR_EL0 says) (FIX-261212-14)
+    if (hvf_on()) {
+        extern void sys_icache_invalidate(void *start, size_t len);
+        void *p = __tlb_read_ptr(tlb, addr & ~(addr_t) 63);
+        if (p != NULL)
+            sys_icache_invalidate(p, 64);
+    }
+#endif
 }
 
 // Atomic memory operations (LSE): LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP
