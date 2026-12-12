@@ -14,6 +14,10 @@
 #include "kernel/task.h"
 #include "emu/cpu.h"
 #include "emu/tlb.h"
+#include "fs/xnet.h"
+#define ISH_INTERNAL
+#include "fs/fake.h"
+#undef ISH_INTERNAL
 #include "xX_main_Xx.h"
 
 // Thread-local JIT recovery state (defined in asbestos.c)
@@ -64,6 +68,17 @@ static_assert(CRASH_CPU_pc                 == CPU_pc,                 "cpu-offse
 static_assert(CRASH_CPU_segfault_addr      == CPU_segfault_addr,      "cpu-offsets drift: segfault_addr");
 static_assert(CRASH_CPU_segfault_was_write == CPU_segfault_was_write, "cpu-offsets drift: segfault_was_write");
 static_assert(CRASH_LOCAL_jit_exit_sp      == LOCAL_jit_exit_sp,      "cpu-offsets drift: jit_exit_sp");
+
+// [ish#42] Seconds the non-JIT crash report may take before the process exits
+// anyway: the report must never be what keeps a crashed process alive.
+#define CRASH_REPORT_TIMEOUT_S 3
+
+static void crash_report_timeout(int sig) {
+    (void) sig;
+    static const char msg[] = "\n=== HOST CRASH: report timed out, exiting ===\n";
+    write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    _exit(139);
+}
 
 static void crash_handler(int sig, siginfo_t *info, void *ctx) {
 #if defined(__aarch64__) && defined(GUEST_ARM64)
@@ -126,7 +141,22 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
     }
 #endif
 
-    // Non-JIT crash: dump state and exit
+    // Non-JIT crash: dump state and exit.
+    //
+    // [ish#42] Arm a watchdog first. The report below symbolizes frames with
+    // backtrace_symbols_fd -> dladdr, which is not async-signal-safe; with a
+    // smashed stack (a 16 KB command line overrunning argv_copy put
+    // 0x616161616161 in main's return address) dladdr spun inside dyld
+    // forever and the crashed CLI never exited.
+    struct sigaction watchdog = {0};
+    watchdog.sa_handler = crash_report_timeout;
+    sigaction(SIGALRM, &watchdog, NULL);
+    sigset_t alrm;
+    sigemptyset(&alrm);
+    sigaddset(&alrm, SIGALRM);
+    sigprocmask(SIG_UNBLOCK, &alrm, NULL);
+    alarm(CRASH_REPORT_TIMEOUT_S);
+
     char buf[512];
     int len;
     ucontext_t *uc = (ucontext_t *)ctx;
@@ -146,8 +176,43 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
 #endif
     void *bt[20];
     int n = backtrace(bt, 20);
-    backtrace_symbols_fd(bt, n, STDERR_FILENO);
+    // Symbolize frames up to the first one that cannot be a return address;
+    // past a smashed frame the chain is garbage, so print the rest raw
+    // instead of handing it to dladdr.
+    int good = 0;
+    while (good < n) {
+        uintptr_t a = (uintptr_t) bt[good];
+#ifdef __aarch64__
+        if (a == 0 || (a & 3) != 0) // an arm64 return address is 4-byte aligned
+            break;
+#else
+        if (a == 0)
+            break;
+#endif
+        good++;
+    }
+    backtrace_symbols_fd(bt, good, STDERR_FILENO);
+    for (int i = good; i < n; i++) {
+        len = snprintf(buf, sizeof(buf), "%-3d ??? 0x%016lx (not a code address)\n", i, (unsigned long) (uintptr_t) bt[i]);
+        write(STDERR_FILENO, buf, len);
+    }
     _exit(139);
+}
+
+// [ish#42] Append "name=value" and its NUL to the NUL-separated list in
+// envp[cap], keeping room for the list's final NUL; an entry that does not fit
+// is left out. The previous `p += snprintf(...) + 1` advanced p by the length
+// it WANTED to write, so a long host TERM pushed p past the buffer and the
+// next `sizeof(envp) - p` wrapped around to a huge size.
+static size_t envp_put(char *envp, size_t cap, size_t p, const char *name, const char *value) {
+    size_t nlen = strlen(name), vlen = strlen(value);
+    size_t need = nlen + 1 + vlen + 1;
+    if (p + need + 1 > cap)
+        return p;
+    memcpy(envp + p, name, nlen);
+    envp[p + nlen] = '=';
+    memcpy(envp + p + nlen + 1, value, vlen + 1);
+    return p + need;
 }
 
 static struct termios saved_termios;
@@ -381,6 +446,54 @@ static void ish_cli_memory_governor_start(void) {
         pthread_detach(t);
 }
 
+static char test_hook_guest[4096];
+static char test_hook_host[4096];
+
+static bool test_hook_prefix_match(const char *path, const char *prefix, const char **tail) {
+    size_t n = strlen(prefix);
+    if (strncmp(path, prefix, n) != 0 || (path[n] != '/' && path[n] != '\0'))
+        return false;
+    *tail = path + n;
+    return true;
+}
+
+static bool test_hook_translate(const char *guest_path, uint64_t fs_context,
+                                char *out, size_t out_size) {
+    (void) fs_context;
+    const char *tail;
+    if (!test_hook_prefix_match(guest_path, test_hook_guest, &tail))
+        return false;
+    snprintf(out, out_size, "%s%s", test_hook_host, tail);
+    return true;
+}
+
+static bool test_hook_reverse(const char *host_path, char *out, size_t out_size) {
+    const char *tail;
+    if (!test_hook_prefix_match(host_path, test_hook_host, &tail))
+        return false;
+    snprintf(out, out_size, "%s%s", test_hook_guest, tail);
+    return true;
+}
+
+static void test_path_hook_install(const char *spec) {
+    if (spec == NULL)
+        return;
+    const char *eq = strchr(spec, '=');
+    if (eq == NULL || eq == spec || spec[0] != '/') {
+        fprintf(stderr, "ISH_TEST_PATH_HOOK: expected /guest/prefix=/host/dir\n");
+        return;
+    }
+    snprintf(test_hook_guest, sizeof(test_hook_guest), "%.*s", (int) (eq - spec), spec);
+    // F_GETPATH reports the resolved path (/tmp -> /private/tmp), so the
+    // reverse hook has to compare against the same spelling.
+    if (realpath(eq + 1, test_hook_host) == NULL) {
+        fprintf(stderr, "ISH_TEST_PATH_HOOK: cannot resolve %s\n", eq + 1);
+        return;
+    }
+    fakefs_set_path_translate_hook(test_hook_translate);
+    fakefs_set_path_reverse_hook(test_hook_reverse);
+}
+
 int main(int argc, char *const argv[]) {
     ish_signpost_init();
     atexit(dump_pc_hist);
@@ -422,6 +535,20 @@ int main(int argc, char *const argv[]) {
         }
     }
 
+    // Transparent forwarding (fs/xnet.h), for tests: the app configures it
+    // through the API instead.
+    {
+        const char *xc = getenv("ISH_XNET_CONFIG");
+        if (xc != NULL && ish_xnet_load_file(xc) < 0)
+            fprintf(stderr, "ISH_XNET_CONFIG: cannot load %s\n", xc);
+    }
+
+    // Path-translate hook (fs/fake.h), for tests: ISH_TEST_PATH_HOOK=
+    // <guest prefix>=<host dir> routes that guest subtree to the host dir
+    // the way the app routes /var/minis/workspace per session, so fakefs's
+    // hook-routed paths can be exercised from the CLI. Needs a -f rootfs.
+    test_path_hook_install(getenv("ISH_TEST_PATH_HOOK"));
+
     // Microbench helper: on SIGTERM/SIGINT, dump stats then _exit. This
     // bypasses the normal halt_system path which doesn't trigger when
     // ish is killed externally during an infinite-loop guest workload.
@@ -458,14 +585,12 @@ int main(int argc, char *const argv[]) {
     sigaction(SIGTRAP, &sa, NULL);
     char envp[512] = {0};
     size_t p = 0;
-    if (getenv("TERM")) {
-        const char *term = getenv("TERM");
-        p += snprintf(envp + p, sizeof(envp) - p, "TERM=%s", term) + 1;
-    }
-    p += snprintf(envp + p, sizeof(envp) - p, "HOME=/root") + 1;
-    p += snprintf(envp + p, sizeof(envp) - p, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") + 1;
+    if (getenv("TERM"))
+        p = envp_put(envp, sizeof(envp), p, "TERM", getenv("TERM"));
+    p = envp_put(envp, sizeof(envp), p, "HOME", "/root");
+    p = envp_put(envp, sizeof(envp), p, "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
 #ifdef GUEST_ARM64
-    p += snprintf(envp + p, sizeof(envp) - p, "PYTHONMALLOC=malloc") + 1;
+    p = envp_put(envp, sizeof(envp), p, "PYTHONMALLOC", "malloc");
 #endif
     // [T-ish-cli-memory-governor] Put the CLI on the same memory governor the
     // iOS app uses, instead of leaving it on the legacy compile-time ledger.

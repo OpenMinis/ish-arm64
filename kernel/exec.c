@@ -1,4 +1,5 @@
 #include "kernel/signal.h"
+#include "kernel/diag.h"
 #include "task.h"
 #include "util/signpost.h"
 #define _GNU_SOURCE
@@ -21,7 +22,6 @@
 #include "kernel/native_offload.h"
 #include "tools/ptraceomatic-config.h"
 
-#define ARGV_MAX 32 * PAGE_SIZE
 
 // Use architecture-appropriate ELF structures
 #if defined(GUEST_ARM64)
@@ -98,6 +98,12 @@ static int load_entry(exec_prg_header ph, addr_t bias, struct fd *fd) {
     int flags = P_READ;
     if (ph.flags & PH_W) flags |= P_WRITE;
 
+    // [T-netfs-host-call] A filesystem may offer no mmap (netfs). The main
+    // binary is stopped earlier by its missing x bit, but an ELF interpreter
+    // is opened without that check; calling the NULL pointer would kill the
+    // app rather than fail the exec.
+    if (fd->ops->mmap == NULL)
+        return _ENOEXEC;
     if ((err = fd->ops->mmap(fd, current->mem, PAGE(addr),
                     PAGE_ROUND_UP(filesize + PGOFFSET(addr)),
                     offset - PGOFFSET(addr), flags, MMAP_PRIVATE)) < 0)
@@ -717,6 +723,7 @@ int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) 
     unlock(&current->general_lock);
 
     update_thread_name();
+    ish_diag_exec(strcmp(basename, "node") == 0);   // [FEAT-261027-15]
 
     // cloexec
     // consider putting this in fd.c?
@@ -1005,6 +1012,7 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
                 if (strcmp(a, "--jitless") == 0 || strcmp(a, "--no-expose-wasm") == 0)
                     jitless = true;
             }
+            ish_diag_node_mode(jitless);   // [FEAT-261027-15]
             // Conditionally inject --require for polyfill files that exist in guest fs.
             // With real WebAssembly (the default mode) only the fetch transport is used.
             static const char *optional_requires[] = {

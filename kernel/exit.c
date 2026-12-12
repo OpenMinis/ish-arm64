@@ -8,6 +8,7 @@
 #include <malloc/malloc.h>
 #endif
 #include "kernel/calls.h"
+#include "kernel/diag.h"
 #include "kernel/mm.h"
 #include "kernel/futex.h"
 #include "kernel/ptrace.h"
@@ -34,6 +35,10 @@ static bool exit_tgroup(struct task *task) {
         // - locking pids_lock first, which do_exit did
         if (group->itimer)
             timer_free(group->itimer);
+        // [FIX-261031-04] POSIX timers are not freed here (their threads keep
+        // firing into this group after it is freed - left for a later fix);
+        // count them, and mark their slots gone so such a fire is recorded.
+        ish_diag_timer_leak(group);
 
         // The group will be removed from its group and session by reap_if_zombie,
         // because fish tries to set the pgid to that of an exited but not reaped
@@ -191,7 +196,11 @@ noreturn void do_exit(int status) {
 
         // notify parent that we died
         struct task *parent = leader->parent;
-        if (parent == NULL && current->pid != 1) {
+        // A process is its leader: the last thread out of init's group need
+        // not be init's first thread (java runs main on another thread), and
+        // "reparenting" that group to pid 1 made init its own parent, so the
+        // system never halted.
+        if (parent == NULL && leader->pid != 1) {
             // Non-init process with no parent - try to find one
             // This can happen during reparenting or if parent exited first
             parent = pid_get_task(1); // Reparent to init
@@ -286,6 +295,8 @@ noreturn void do_exit_group(int status) {
         notify(&task->group->stopped_cond);
     }
     (void)is_group_leader;
+    ish_diag_add(DIAG_EXIT_GROUPS, 1);   // [FEAT-261027-15]
+    ish_diag_event(DIAG_EV_EXIT_GROUP, thread_count, 0);
 
     // Only the first thread (group leader) waits for others to exit
     // Other threads exit immediately to avoid deadlock
@@ -444,9 +455,12 @@ noreturn void do_exit_group(int status) {
             unlock(&pids_lock);
             // [T-ish-mm-diag] Unconditional: do_exit_group runs once per
             // process, so this is at most one line per exiting process.
-            if (leaked > 0)
+            if (leaked > 0) {
                 printk("[iSH][SAFETY-VALVE] pid=%d leaked %d stuck threads, mm_release deferred\n",
                        current->pid, leaked);
+                ish_diag_add(DIAG_VALVE_LEAKED, (uint64_t) leaked);   // [FEAT-261027-15]
+                ish_diag_event(DIAG_EV_VALVE_LEAK, leaked, 0);
+            }
         } else {
 
             // Give extra time for pthread cleanup on host system
@@ -476,13 +490,24 @@ noreturn void do_exit_group(int status) {
 }
 
 // always called from init process
+static int halt_count_tasks(void) {
+    int n = 0;
+    for (int i = 2; i < MAX_PID; i++) {
+        struct task *task = pid_get_task(i);
+        if (task != NULL && task != current)
+            n++;
+    }
+    return n;
+}
+
+// always called from init process, by do_exit with pids_lock held
 static void halt_system(void) {
-    int max_iterations = 10; // Timeout: wait maximum 10 seconds
     for (int state = 0; state < 3; state++) {
         int tasks_found = 0;
         for (int i = 2; i < MAX_PID; i++) {
             struct task *task = pid_get_task(i);
-            if (task != NULL) {
+            // The caller can be any thread of init's group, not only pid 1.
+            if (task != NULL && task != current) {
                 tasks_found++;
                 switch (state) {
                 case 0:
@@ -496,16 +521,23 @@ static void halt_system(void) {
                 }
             }
         }
+        if (tasks_found == 0 || state == 2)
+            break;
+        // Give them up to a second to exit. Wait without pids_lock: exiting
+        // takes it, so holding it here - as this used to, through a whole
+        // sleep(1) per state - kept every task signalled above from
+        // finishing its exit, and a process that happened to be exiting when
+        // init did (an officecli resident just closed) reached state 2, whose
+        // host SIGTERM ended iSH with status 143 before the unmount below.
+        for (int waited = 0; waited < 1000 && tasks_found != 0; waited += 10) {
+            unlock(&pids_lock);
+            struct timespec ts = {0, 10 * 1000000L};
+            nanosleep(&ts, NULL);
+            lock(&pids_lock);
+            tasks_found = halt_count_tasks();
+        }
         if (tasks_found == 0)
             break;
-        if (state != 2) {
-            sleep(1);
-            // Timeout protection: if we've waited too long, force exit
-            if (--max_iterations <= 0) {
-                printk("halt_system: timeout after 10 seconds, %d tasks remaining\n", tasks_found);
-                break;
-            }
-        }
     }
 
     // unmount all filesystems
@@ -588,6 +620,7 @@ static bool reap_if_zombie(struct task *task, struct siginfo_ *info_out, struct 
     cond_destroy(&task->group->child_exit);
     task_leave_session(task);
     list_remove(&task->group->pgroup);
+    ish_diag_group_gone(task->group);   // [FEAT-261027-15]
     free(task->group);
     atomic_fetch_sub_explicit(&ish_live_guest_procs, 1, memory_order_relaxed);   // [T-ish-freeze-watch]
 

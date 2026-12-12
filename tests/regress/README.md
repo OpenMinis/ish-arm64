@@ -15,6 +15,7 @@ reintroduces one of them fails here instead of in a user's shell.
 | JIT gadget-buffer OOM | `gen()` called `abort()` when `realloc()` could not grow the gadget buffer, so one guest process outgrowing memory (a `python3` thread pool backgrounded on a phone) killed the whole app — every other guest thread plus the UI — with SIGABRT in `gen_ldst`/`gen_step`. It also advanced `capacity` before the `realloc`, leaving it describing memory that was never allocated. | `regress_jit_oom.c` |
 | AF_NETLINK stub hang | The stub answered a request only when it was sent with `sendto()`/`sendmsg()`, and its read was a bare blocking `read()` of the backing socketpair that ignored `MSG_PEEK`, `MSG_DONTWAIT` and `O_NONBLOCK`. busybox `ip` sends with `write()`, so `ip addr` waited for a reply that was never produced until the 900 s tool timeout or a manual stop (exit 143); iproute2 peeks first, and the peek consumed the only reply. Since the stub was switched on by default (`2952b439`) this hit every `ip addr \|\| ifconfig`. Now every send path is answered, links and addresses come from the host's `getifaddrs()`, what the host cannot tell us (routes, rules, neighbours) is `NLMSG_ERROR EOPNOTSUPP` at once, and no read blocks without bound. | `regress_netlink_stub.c` |
 | Leaked thread wedges every fork | `do_exit_group`'s safety valve gives up on a thread that has not left the group within 500 + 10*N ms, unlinks it and releases its sighand/files, but leaves the host thread running. A thread parked in `epoll_wait` then woke from `poll_wait`'s bounded 1 s host wait and dereferenced its torn-down `current->group`; in the idle check it did so holding `pids_lock`, faulted, and `jit_crash_handler` parked it forever with the lock held, so no `fork()` ever completed again (Minis 1.16(1), 2026-10-14, `gh` netpoller). `poll_wait` and `do_wait` now leave as soon as they wake up orphaned (`task_orphaned()`), and the post-syscall guard ends the thread. On an idle host the valve seldom leaks anything, so the test passing locally is necessary but not sufficient: the leak itself reproduces on a loaded iPhone. | `regress_leaked_thread_exit.c` |
+| poll / select vs close | `poll_common()` took its fd reference after `f_get()` had dropped `files->lock` (the old FIXME), and `select_common()` took none before `poll_add_fd()`. A `close()` of the number in that window freed the fd under the poller: on a macOS host ish died with SIGSEGV within a second of threads polling pipes that other threads close and recreate; on Windows `realfs_poll()` asserted on `POLLNVAL`. Both now use `f_get_retained()` (FIX-261109-13). | `regress_poll_close_race.c` |
 
 ## Running
 
@@ -82,3 +83,32 @@ also checks CPU time inside timed waits. `/proc/ish/poll_spin` switches the four
 guards (`regfile`, `hupedge`, `deadline`, `backoff`) off one by one, e.g.
 `echo hupedge 0 > /proc/ish/poll_spin`; with all four off the test must fail
 (5 of 7 cases hang), which proves it catches the bug.
+
+## CLI command line longer than 4 KB (2026-10-26, ish-arm64#42)
+
+| Fix | What broke before it | Covered by |
+| --- | --- | --- |
+| argv sized from the arguments, E2BIG past `ARGV_MAX` | `xX_main_Xx.h` packed the guest argv into a fixed `char argv_copy[4096]` on the stack with unchecked `strcpy`, while the kernel accepts up to `ARGV_MAX` (128 KB). A ~16 KB `sh -c` command line smashed `main`'s frame and SIGSEGVed the host. | `regress_long_cmdline.sh` |
+| crash report always exits | The report symbolized every frame with `backtrace_symbols_fd` (dladdr, not async-signal-safe); on the smashed return address `0x616161616161` dladdr spun inside dyld, so the crashed CLI never reached `_exit` and had to be killed. Frames past the first non-code address are now printed raw, and a 3 s `SIGALRM` watchdog ends the process if the report still stalls. | manual: see the commit |
+
+`tests/regress/regress_long_cmdline.sh -i <ish> -t <alpine minirootfs tarball>`
+runs 4 KB to exactly 128 KB command lines and two past it, each under a 30 s
+watchdog. Against an unfixed `ish` the 16 KB and longer cases fail with 142
+(killed by the watchdog: the hang).
+
+## POSIX timer ids and signal numbers (2026-10-31, FIX-261031-04)
+
+| Fix | What broke before it | Covered by |
+| --- | --- | --- |
+| timer syscall bounds | `timer_delete` indexed `posix_timers[]` with the guest's id and no upper bound (an out-of-range read, `timer_free` and NULL store into host memory: `timer_delete(16)` crashed iSH in `timer_free`); `timer_settime` checked `> TIMERS_MAX` instead of `>=` and used an empty slot's NULL timer (`timer_settime(16)` crashed in `timer_set`). | `regress_posix_timer_bounds.c` (`ids`, `diag`) |
+| timer signal numbers | `timer_create` stored any signal number for `posix_timer_callback` to send; `send_signal` then indexed `sighand->action[sig]` (a 10-31 SIGBUS had sig=0x40814800). Now EINVAL outside 1..NUM_SIGS-1 for SIGEV_SIGNAL / SIGEV_THREAD_ID, and `send_signal` drops and records such a number. | `regress_posix_timer_bounds.c` (`signo`), `host_timer_diag.c` |
+| SIGEV_THREAD_ID, no such thread | `timer_create` returned EINVAL with `pids_lock` still held: the next fork / kill / wait hung forever. | `regress_posix_timer_bounds.c` (`thread_id`) |
+| probes | Counters (`timer_create`, `timer_delete`, `timer_delete_oob`, `timer_settime_oob`, `timer_signo_rejected`, `send_signal_oob`, `timer_leaked_at_exit`, `timer_threads_live`), events (`send_signal_oob`, `timer_oob`, `timer_leak_exit`, `timer_stale`) and a 16-slot ring of the last `timer_fire`s in the crash dump. Observation only. | `regress_posix_timer_bounds.c` (`diag`, `leak`), `host_timer_diag.c` |
+
+`tests/regress/run_posix_timer.sh [-i build-native/ish]` runs each guest case in its
+own iSH under a 20 s host timeout (a crash or a hang fails only that case) and
+builds `host_timer_diag.c` against the `libish.a` next to the binary. The guest
+binary is static, so without `-r` a throwaway rootfs with only `/tmp` is used.
+The `normal` case pins the unchanged paths: SIGEV_SIGNAL SIGALRM with its
+siginfo, `timer_create(clock, NULL, &id)` (coreutils `timeout`), SIGEV_THREAD_ID
+to the caller, all 16 slots then ENOMEM, `setitimer` and `alarm`.

@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/ucontext.h>
+#include "kernel/diag.h"
 #include "asbestos/guest-arm64/jit.h"
 #include "asbestos/guest-arm64/aot.h"
 #include "asbestos/asbestos.h"
@@ -807,6 +808,86 @@ static bool emit_simd(struct em *e, uint32_t x) {
     return true;
 }
 
+// Scalar floating point (single and double): data processing with 1, 2 and 3
+// sources, fmov immediate, compares, conditional select / compare, and the
+// conversions to and from general registers. Like the gadgets, it runs under
+// the host's FPCR and doesn't update the guest FPSR. Returns false for anything
+// not handled.
+static bool emit_fp_scalar(struct em *e, uint32_t x) {
+    if ((x >> 22 & 3) > 1) return false;                                      // half precision
+    int rd = x & 31, rn = (x >> 5) & 31, rm = (x >> 16) & 31;
+    uint32_t base = x & ~0x001F03FFu;
+    if ((x & 0xFF000000u) == 0x1F000000u) {                                   // fmadd fmsub fnmadd fnmsub
+        int ra = (x >> 10) & 31;
+        vload(e, V_N, rn); vload(e, V_M, rm); vload(e, V_T, ra);
+        put(e, (x & ~0x001F7FFFu) | ((uint32_t) V_M << 16) | ((uint32_t) V_T << 10) | ((uint32_t) V_N << 5) | V_D);
+        vstore(e, V_D, rd);
+        return true;
+    }
+    if ((x & 0x7F20FC00u) == 0x1E200000u) {                                   // conversions to / from integer
+        unsigned rmode = (x >> 19) & 3, op = (x >> 16) & 7;
+        if (rmode == 0 && (op == 2 || op == 3)) {                             // scvtf ucvtf: Vd <- Xn/Wn
+            int hn = rn == 31 ? 31 : hreg(e, rn);
+            put(e, (x & ~0x3FFu) | ((uint32_t) hn << 5) | V_D);
+            vstore(e, V_D, rd);
+            return true;
+        }
+        if (op <= 1 || (rmode == 0 && (op == 4 || op == 5))) {               // fcvt{n,p,m,z,a}{s,u}: Xd/Wd <- Vn
+            vload(e, V_N, rn);
+            if (rd == 31) return true;
+            int hd = hreg(e, rd);
+            put(e, (x & ~0x3FFu) | ((uint32_t) V_N << 5) | (uint32_t) hd);
+            writeback(e, rd);
+            return true;
+        }
+    }
+    if ((x & 0xFF200000u) != 0x1E200000u) return false;
+    if ((x & 0x7C00u) == 0x4000u && (x & 0x001F8000u) <= 0x00078000u) {   // 1 source: fmov fabs fneg fsqrt fcvt frint*
+        unsigned op = (x >> 15) & 0x3f;
+        if (op == 6 || op == 7 || op == 13 || op > 15) return false;         // bfcvt, fcvt to half, unallocated
+        vload(e, V_N, rn);
+        put(e, (x & ~0x3FFu) | ((uint32_t) V_N << 5) | V_D);
+        vstore(e, V_D, rd);
+        return true;
+    }
+    if ((x & 0xC00u) == 0x800u) {                                            // 2 source
+        if (((x >> 12) & 15) > 8) return false;
+        vload(e, V_N, rn); vload(e, V_M, rm);
+        put(e, base | ((uint32_t) V_M << 16) | ((uint32_t) V_N << 5) | V_D);
+        vstore(e, V_D, rd);
+        return true;
+    }
+    if ((x & 0x1FE0u) == 0x1000u) {                                           // fmov immediate
+        put(e, (x & ~0x1Fu) | V_D);
+        vstore(e, V_D, rd);
+        return true;
+    }
+    if ((x & 0xFC07u) == 0x2000u) {                                           // fcmp fcmpe (register or #0.0)
+        bool zero = x & 8;                                                     // #0.0: Rm must stay 0
+        vload(e, V_N, rn);
+        if (!zero) vload(e, V_M, rm);
+        put(e, (x & ~0x001F03E0u) | (zero ? 0 : (uint32_t) V_M << 16) | ((uint32_t) V_N << 5));
+        store_flags(e);
+        e->hflags = true;
+        return true;
+    }
+    if ((x & 0xC00u) == 0xC00u || (x & 0xC00u) == 0x400u) {                  // fcsel / fccmp fccmpe
+        bool sel = (x & 0xC00u) == 0xC00u;
+        if (!e->hflags) load_flags(e);
+        vload(e, V_N, rn); vload(e, V_M, rm);
+        if (sel) {
+            put(e, base | ((uint32_t) V_M << 16) | ((uint32_t) V_N << 5) | V_D);
+            vstore(e, V_D, rd);
+        } else {
+            put(e, (x & ~0x001F03E0u) | ((uint32_t) V_M << 16) | ((uint32_t) V_N << 5));
+            store_flags(e);
+            e->hflags = true;
+        }
+        return true;
+    }
+    return false;
+}
+
 // base (+ offset) -> x9 for a load/store; returns the host register of the base
 static int ldst_addr(struct em *e, int gn, int64_t imm, bool post) {
     int hn = hreg(e, gn);
@@ -823,7 +904,7 @@ static void ldst_wb(struct em *e, int gn, int hn, int64_t imm) {
     writeback(e, gn);
 }
 
-// SIMD & FP loads and stores (b/h/s/d/q, single and pair, no register offset)
+// SIMD & FP loads and stores (b/h/s/d/q, single and pair)
 static bool emit_ldst_fp(struct em *e, uint32_t x, unsigned spos) {
     if ((x & 0x3A000000u) == 0x28000000u) {                                   // pair
         unsigned opc = x >> 30, L = (x >> 22) & 1, idx = (x >> 23) & 3;
@@ -855,6 +936,19 @@ static bool emit_ldst_fp(struct em *e, uint32_t x, unsigned spos) {
         if (k == 2) return false;
         imm = sext((x >> 12) & 0x1ff, 9);
         wbmode = k == 1 ? 1 : k == 3 ? 2 : 0;
+    } else if ((x & 0x3B200C00u) == 0x38200800u) {                            // register offset
+        unsigned option = (x >> 13) & 7, S = (x >> 12) & 1;
+        if (!(option & 2)) return false;
+        int rm = (x >> 16) & 31;
+        int gn = rn == 31 ? G_SP : rn;
+        int hn = hreg(e, gn), hm = rm == 31 ? 31 : hreg(e, rm);
+        put(e, 0x8B200000u | ((uint32_t) hm << 16) | (option << 13) | ((S ? scale : 0) << 10) | ((uint32_t) hn << 5) | T_A);
+        bool load = opc & 1;
+        tlb_lookup(e, 1u << scale, !load, spos);
+        if (!load) vload(e, V_N, rt);
+        put(e, (x & 0xC0C00000u) | 0x3D000000u | (T_A << 5) | V_N);          // ldr/str vN, [x9]
+        if (load) vstore(e, V_N, rt);
+        return true;
     } else {
         return false;
     }
@@ -970,6 +1064,8 @@ static bool emit_insn(struct em *e, uint32_t x, uint64_t pc, unsigned spos, bool
         put(e, x);
         return true;
     }
+    if ((x & 0x5E000000u) == 0x1E000000u && simd_on && emit_fp_scalar(e, x))   // scalar floating point
+        return !e->fail;
     if ((x & 0x0E000000u) == 0x0E000000u && (x & 0x1F000000u) != 0x1F000000u && simd_on) {   // SIMD data processing
         if (emit_simd(e, x)) return !e->fail;
     }
@@ -2338,6 +2434,8 @@ static void aot_init(void) {
                     "(abi %08x, this ish %08x), not used\n", m->path, m->abi, abi);
             if (aot_nrejected < 64)
                 aot_rejected[aot_nrejected++] = m;
+            ish_diag_add(DIAG_AOT_REJECTED_IMAGES, 1);   // [FEAT-261027-15]
+            ish_diag_event(DIAG_EV_AOT_REJECT, m->abi, abi);
             continue;
         }
         aot_images[aot_nimages++] = m;
@@ -2575,6 +2673,26 @@ static bool aot_slot_usable(struct aot_place *p, const struct aot_module *m, con
     return !owner || owner == b;
 }
 
+// [FEAT-261027-15] An installed moved translation whose words differ from the
+// block's only in pc-relative immediates: count which classes differed.
+static void diag_count_fixed(const struct aot_trans *t, const uint32_t *k, unsigned nkey) {
+    for (unsigned i = 4; i < nkey; i++) {
+        if (key_is_gadget(i) || !key_is_insn(i))
+            continue;
+        uint32_t w = aot_key_word(t, i);
+        if (w == k[i])
+            continue;
+        enum ish_diag_counter c =
+            (w & 0x7C000000u) == 0x14000000u ? DIAG_AOT_FIX_B :
+            (w & 0xFF000010u) == 0x54000000u ? DIAG_AOT_FIX_BCOND :
+            (w & 0x7E000000u) == 0x34000000u ? DIAG_AOT_FIX_CBZ :
+            (w & 0x7E000000u) == 0x36000000u ? DIAG_AOT_FIX_TBZ :
+            (w & 0x9F000000u) == 0x10000000u ? DIAG_AOT_FIX_ADR :
+            (w & 0x9F000000u) == 0x90000000u ? DIAG_AOT_FIX_ADRP : DIAG_AOT_FIX_OTHER;
+        ish_diag_add(c, 1);
+    }
+}
+
 // Would recorded translation t (key tk) run block b (key k, at file offset
 // off) right, and with what dbase? Every word must be the same except the
 // immediates insn_norm() leaves out; where adr / adrp targets moved, all of
@@ -2589,10 +2707,21 @@ static bool aot_fits_moved(const struct aot_trans *t, const uint32_t *k, unsigne
             continue;
         uint32_t w = aot_key_word(t, i);
         if (!key_is_insn(i) || loop) {
-            if (w != k[i]) return false;
+            if (w != k[i]) {
+                ish_diag_add(key_is_insn(i) ? DIAG_AOT_GIVEUP_LOOP : DIAG_AOT_GIVEUP_DATA, 1);   // [FEAT-261027-15]
+                return false;
+            }
             continue;
         }
-        if (insn_norm(w) != insn_norm(k[i])) return false;
+        if (insn_norm(w) != insn_norm(k[i])) {
+            // [FEAT-261027-15] An ldr (literal) whose offset alone moved is
+            // the one pc-relative class insn_norm() does not leave out.
+            bool ldrlit = (w & 0x3B000000u) == 0x18000000u && (w & ~0x00FFFFE0u) == (k[i] & ~0x00FFFFE0u);
+            ish_diag_add(DIAG_AOT_GIVEUP_INSN, 1);
+            if (ldrlit)
+                ish_diag_add(DIAG_AOT_GIVEUP_LDRLIT, 1);
+            return false;
+        }
         fixed |= w != k[i];
     }
     for (unsigned u = 0; u < k[4]; u++) {
@@ -2603,8 +2732,10 @@ static bool aot_fits_moved(const struct aot_trans *t, const uint32_t *k, unsigne
                 continue;
             int64_t d = (int64_t) (adr_target(ku[5 + j], off + dpc + 4 * j) -
                                    adr_target(aot_key_word(t, 7 + 9 * u + 5 + j), t->off + dpc + 4 * j));
-            if (have && d != shift)
+            if (have && d != shift) {
+                ish_diag_add(DIAG_AOT_GIVEUP_ADRSHIFT, 1);   // [FEAT-261027-15]
                 return false;
+            }
             have = true;
             shift = d;
         }
@@ -2738,6 +2869,19 @@ struct aot_memo {
 static struct aot_memo *aot_memo;   // reg_lock
 static _Atomic uint64_t st_memo_hits, st_search_n, st_search_ticks;
 
+// [FEAT-261027-15] For kernel/diag.c (crash dump and snapshots): atomic loads only.
+static void jit_diag_counts(uint64_t out[6]) {
+    out[0] = __atomic_load_n(&aot_nimages, __ATOMIC_RELAXED);
+    out[1] = __atomic_load_n(&aot_nrejected, __ATOMIC_RELAXED);
+    out[2] = atomic_load_explicit(&st_aot, memory_order_relaxed);
+    out[3] = atomic_load_explicit(&st_aot_moved, memory_order_relaxed);
+    out[4] = atomic_load_explicit(&st_aot_fixed, memory_order_relaxed);
+    out[5] = atomic_load_explicit(&st_aot_busy, memory_order_relaxed);
+}
+__attribute__((constructor)) static void jit_diag_register(void) {
+    ish_diag_jit_counts = jit_diag_counts;
+}
+
 // Look b up in the images of its module (reg_lock held): those recorded from
 // this very file first, so that with several images of one family linked in,
 // the one made from this build wins wherever it has the block; then other
@@ -2835,8 +2979,10 @@ static void jit_translate(struct fiber_block *b, const struct jit_units *U, stru
         atomic_fetch_add_explicit(&st_aot, 1, memory_order_relaxed);
         if (moved)
             atomic_fetch_add_explicit(&st_aot_moved, 1, memory_order_relaxed);
-        if (fixed)
+        if (fixed) {
             atomic_fetch_add_explicit(&st_aot_fixed, 1, memory_order_relaxed);
+            diag_count_fixed(at, key, nkey);
+        }
         pthread_mutex_lock(&reg_lock);
         if ((unsigned) mod < mod_next_cap) {
             mod_hits[mod]++;

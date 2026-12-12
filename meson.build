@@ -1713,6 +1713,7 @@ if get_option('kernel') == 'ish'
         'kernel/user.c',
         'kernel/vdso.c', vdso,
         'kernel/task.c',
+        'kernel/diag.c',
         'kernel/group.c',
         'kernel/log.c',
 
@@ -1748,6 +1749,7 @@ if get_option('kernel') == 'ish'
         'fs/path.c',
         'fs/real.c',
         'fs/fake.c',
+        'fs/netfs.c',
 
         'fs/proc.c',
         'fs/proc/entry.c',
@@ -1761,6 +1763,7 @@ if get_option('kernel') == 'ish'
         'fs/adhoc.c',
         'fs/sock.c',
         'fs/netlink.c',
+        'fs/xnet.c',
         'fs/pipe.c',
         'fs/sockrestart.c',
         'fs/lock.c',

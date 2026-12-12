@@ -5,6 +5,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <net/if_dl.h>
 #include "kernel/calls.h"
 #include "fs/fd.h"
 #include "fs/inode.h"
@@ -16,6 +19,7 @@
 #define DEFAULT_CHANNEL verbose
 #include "fs/sock.h"
 #include "fs/netlink.h"
+#include "fs/xnet_internal.h"
 #include "debug.h"
 
 #define SOCKET_TYPE_MASK 0xf
@@ -325,6 +329,21 @@ static bool fd_is_netlink_stub(struct fd *fd) {
 }
 
 static lock_t peer_lock = LOCK_INITIALIZER;
+// AF_LOCAL stream peers find each other through a token connect() writes
+// ahead of the data and accept() reads back. connect() must not wait for that
+// accept(): Linux completes it on the listener's backlog alone, and a server
+// that serves one connection at a time (officecli's resident mode) deadlocked
+// with a client stuck in connect(). Tokens rather than fd pointers, so an
+// accept() after the client closed finds nothing instead of a freed fd.
+static struct list unix_pending_connects = {&unix_pending_connects, &unix_pending_connects};
+static uint64_t unix_next_token;
+
+// Wait (peer_lock held) until accept() has paired a socket whose connect()
+// is still pending, for the few users that need the peer itself.
+static void unix_wait_for_peer(struct fd *sock) {
+    while (sock->socket.unix_peer == NULL && sock->socket.unix_connect_token != 0)
+        wait_for_ignore_signals(&sock->socket.unix_got_peer, &peer_lock, NULL);
+}
 
 // [T-ish-host-fd-double-close] Owns sock_fd from here on: on any failure it is
 // already closed (f_install() closes the fd it could not install, and with it
@@ -393,6 +412,56 @@ static struct fd *sock_getfd(fd_t sock_fd) {
     if (sock == NULL || sock->ops != &socket_fdops)
         return NULL;
     return sock;
+}
+
+// Whether fs/xnet.c looks at this socket's datagrams: an IPv4/IPv6 datagram
+// socket while the switch is on, or one that already sent through the
+// entry's relay. Otherwise one flag load and the socket's own host calls.
+static inline bool sock_xudp_send(struct fd *sock) {
+    return sock->socket.type == SOCK_DGRAM_ &&
+            (sock->socket.domain == AF_INET_ || sock->socket.domain == AF_INET6_) &&
+            (atomic_load_explicit(&xnet_on, memory_order_relaxed) ||
+             __atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL);
+}
+
+// Receiving goes through fs/xnet.c only once the socket has used the relay.
+static ssize_t sock_host_recvmsg(struct fd *sock, struct msghdr *msg, int flags) {
+    if (__atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
+        ssize_t res;
+        if (xnet_udp_recvmsg(sock, msg, flags, &res))
+            return res;
+    }
+    return recvmsg(sock->real_fd, msg, flags);
+}
+
+static ssize_t sock_host_recvfrom(struct fd *sock, void *buf, size_t len, int flags,
+        void *addr, socklen_t *addr_len) {
+    if (__atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
+        struct iovec iov = {buf, len};
+        struct msghdr msg = {.msg_name = addr, .msg_namelen = addr_len != NULL ? *addr_len : 0,
+                .msg_iov = &iov, .msg_iovlen = 1};
+        ssize_t res;
+        if (xnet_udp_recvmsg(sock, &msg, flags, &res)) {
+            if (res >= 0 && addr_len != NULL)
+                *addr_len = msg.msg_namelen;
+            return res;
+        }
+    }
+    return recvfrom(sock->real_fd, buf, len, flags, addr, addr_len);
+}
+
+// Whether fs/xnet.c forwards this socket's connection (see fs/xnet.h). Only
+// then does it have a say in anything else the socket does.
+static inline bool sock_xnet(struct fd *sock) {
+    return __atomic_load_n(&sock->socket.xnet, __ATOMIC_ACQUIRE) != NULL;
+}
+
+// Before data moves on a forwarded socket: wait for its connection to be up,
+// or say why not. 0 to go on.
+static inline int sock_xnet_gate(struct fd *sock, int guest_flags) {
+    if (!sock_xnet(sock))
+        return 0;
+    return xnet_io_gate(sock, guest_flags & MSG_DONTWAIT_);
 }
 
 static uint32_t unix_socket_next_id() {
@@ -702,10 +771,41 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     struct fd *sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
+    // connect(AF_UNSPEC) dissolves a connected datagram socket. sockaddr_read
+    // refuses the family (iSH answers EINVAL, as it always has), but a peer
+    // that fs/xnet.c keeps instead of the host socket has to go.
+    if (__atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL && sockaddr_len >= 2) {
+        uint16_t family;
+        if (user_get(sockaddr_addr, family) == 0 && family == AF_UNSPEC) {
+            struct sockaddr unspec = {.sa_family = AF_UNSPEC};
+            int err = xnet_udp_connect(sock, &unspec, sizeof(unspec));
+            if (err != XNET_PASS)
+                return err;
+        }
+    }
     struct sockaddr_max_ sockaddr;
     int err = sockaddr_read(sockaddr_addr, &sockaddr, &sockaddr_len);
     if (err < 0)
         return err;
+
+    // Transparent forwarding (fs/xnet.h). Off by default; then this is one
+    // load of a flag and one of a NULL pointer.
+    if (sock_xnet(sock)) {
+        err = xnet_reconnect(sock);
+        if (err != XNET_PASS)
+            return err;
+    }
+    if (atomic_load_explicit(&xnet_on, memory_order_relaxed) && sock->socket.type == SOCK_STREAM_ &&
+            (sock->socket.domain == AF_INET_ || sock->socket.domain == AF_INET6_)) {
+        err = xnet_connect(sock, (void *) &sockaddr, sockaddr_len);
+        if (err != XNET_PASS)
+            return err;
+    }
+    if (sock_xudp_send(sock)) {
+        err = xnet_udp_connect(sock, (void *) &sockaddr, sockaddr_len);
+        if (err != XNET_PASS)
+            return err;
+    }
 
     err = connect(sock->real_fd, (void *) &sockaddr, sockaddr_len);
     if (err < 0) {
@@ -723,15 +823,16 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     if (sock->socket.domain == AF_LOCAL_) {
         fill_cred(&sock->socket.unix_cred);
         assert(sock->socket.unix_peer == NULL);
-        // Send a pointer to ourselves to the other end so they can set up the peer pointers.
-        ssize_t res = write(sock->real_fd, &sock, sizeof(struct fd *));
-        if (res == sizeof(struct fd *)) {
-            // Wait for acknowledgement that it happened.
-            lock(&peer_lock);
-            while (sock->socket.unix_peer == NULL)
-                wait_for_ignore_signals(&sock->socket.unix_got_peer, &peer_lock, NULL);
-            unlock(&peer_lock);
+        // Send our token to the other end so accept() can set up the peer
+        // pointers; do not wait for it.
+        lock(&peer_lock);
+        uint64_t token = ++unix_next_token;
+        ssize_t res = write(sock->real_fd, &token, sizeof(token));
+        if (res == sizeof(token)) {
+            sock->socket.unix_connect_token = token;
+            list_add_tail(&unix_pending_connects, &sock->socket.unix_pending);
         }
+        unlock(&peer_lock);
     }
 
     return err;
@@ -797,12 +898,20 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
         lock(&peer_lock);
         struct fd *client_fd = f_get(client_f);
         fill_cred(&client_fd->socket.unix_cred);
+        uint64_t token;
+        ssize_t res = read(client, &token, sizeof(token));
         struct fd *peer;
-        ssize_t res = read(client, &peer, sizeof(peer));
-        if (res == sizeof(peer)) {
-            client_fd->socket.unix_peer = peer;
-            peer->socket.unix_peer = client_fd;
-            notify(&peer->socket.unix_got_peer);
+        if (res == sizeof(token)) {
+            list_for_each_entry(&unix_pending_connects, peer, socket.unix_pending) {
+                if (peer->socket.unix_connect_token != token)
+                    continue;
+                list_remove(&peer->socket.unix_pending);
+                peer->socket.unix_connect_token = 0;
+                client_fd->socket.unix_peer = peer;
+                peer->socket.unix_peer = client_fd;
+                notify(&peer->socket.unix_got_peer);
+                break;
+            }
         }
         unlock(&peer_lock);
     }
@@ -828,6 +937,19 @@ int_t sys_accept4(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr, 
         }
     }
     return client_f;
+}
+
+// getsockname/getpeername's answer for a forwarded socket, written the way
+// the host's answer is.
+static int sock_xnet_write_addr(addr_t sockaddr_addr, addr_t sockaddr_len_addr, dword_t buffer_len,
+        struct sockaddr_storage *addr, socklen_t len) {
+    uint_t out_len = len;
+    int err = sockaddr_write(sockaddr_addr, addr, buffer_len, &out_len);
+    if (err < 0)
+        return err;
+    if (user_put(sockaddr_len_addr, out_len))
+        return _EFAULT;
+    return 0;
 }
 
 static void copy_unix_name(char *sockaddr, dword_t *sockaddr_len, struct fd *sock) {
@@ -882,6 +1004,14 @@ int_t sys_getsockname(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
         return 0;
     }
 
+    if (sock_xnet(sock)) {
+        struct sockaddr_storage xaddr;
+        socklen_t xlen;
+        int xres = xnet_getsockname(sock, &xaddr, &xlen);
+        if (xres != XNET_PASS)
+            return sock_xnet_write_addr(sockaddr_addr, sockaddr_len_addr, sockaddr_len, &xaddr, xlen);
+    }
+
     int res = getsockname(sock->real_fd, (void *) sockaddr, &sockaddr_len);
     if (res < 0)
         return errno_map();
@@ -905,6 +1035,22 @@ int_t sys_getpeername(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
 
     // TODO if this is a unix socket, return the same string the peer passed to
     // bind once the peer pointer is available
+
+    if (sock_xnet(sock)) {
+        struct sockaddr_storage xaddr;
+        socklen_t xlen;
+        int xres = xnet_getpeername(sock, &xaddr, &xlen);
+        if (xres < 0)
+            return xres;
+        if (xres != XNET_PASS)
+            return sock_xnet_write_addr(sockaddr_addr, sockaddr_len_addr, sockaddr_len, &xaddr, xlen);
+    }
+    if (__atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
+        struct sockaddr_storage xaddr;
+        socklen_t xlen;
+        if (xnet_udp_getpeername(sock, &xaddr, &xlen) != XNET_PASS)
+            return sock_xnet_write_addr(sockaddr_addr, sockaddr_len_addr, sockaddr_len, &xaddr, xlen);
+    }
 
     char sockaddr[sockaddr_len];
     int res = getpeername(sock->real_fd, (void *) sockaddr, &sockaddr_len);
@@ -981,6 +1127,9 @@ int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, a
     struct fd *sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
+    int gate = sock_xnet_gate(sock, flags);
+    if (gate < 0)
+        return gate;
     char *buffer = malloc(len + 1);
     if (user_read(buffer_addr, buffer, len))
         return _EFAULT;
@@ -1004,6 +1153,20 @@ int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, a
             goto error;
     }
 
+    if (sock_xudp_send(sock)) {
+        struct iovec iov = {buffer, len};
+        struct msghdr msg = {.msg_name = sockaddr_addr ? (void *) &sockaddr : NULL,
+                .msg_namelen = sockaddr_addr ? sockaddr_len : 0, .msg_iov = &iov, .msg_iovlen = 1};
+        ssize_t xres;
+        if (xnet_udp_sendmsg(sock, &msg, real_flags, &xres)) {
+            int saved = errno;
+            free(buffer);
+            errno = saved;
+            if (xres < 0)
+                return errno_map();
+            return xres;
+        }
+    }
     ssize_t res = sendto(sock->real_fd, buffer, len, real_flags,
             sockaddr_addr ? (void *) &sockaddr : NULL, sockaddr_len);
     free(buffer);
@@ -1099,6 +1262,9 @@ int_t sys_recvfrom(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags,
     struct fd *sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
+    int gate = sock_xnet_gate(sock, flags);
+    if (gate < 0)
+        return gate;
     int real_flags = sock_flags_to_real(flags);
     if (real_flags < 0)
         return _EINVAL;
@@ -1163,7 +1329,7 @@ int_t sys_recvfrom(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags,
                (unsigned)len, (unsigned)flags,
                host_flags, sock->flags);
         for (;;) {
-            res = recvfrom(sock->real_fd, buffer, len, real_flags | MSG_DONTWAIT,
+            res = sock_host_recvfrom(sock, buffer, len, real_flags | MSG_DONTWAIT,
                     sockaddr_addr != 0 ? (void *) sockaddr : NULL,
                     sockaddr_len_addr != 0 ? &sockaddr_len : NULL);
             if (res >= 0)
@@ -1183,7 +1349,7 @@ int_t sys_recvfrom(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags,
             }
         }
     } else {
-        res = recvfrom(sock->real_fd, buffer, len, real_flags,
+        res = sock_host_recvfrom(sock, buffer, len, real_flags,
                 sockaddr_addr != 0 ? (void *) sockaddr : NULL,
                 sockaddr_len_addr != 0 ? &sockaddr_len : NULL);
         if (res < 0) {
@@ -1229,6 +1395,85 @@ int_t sys_shutdown(fd_t sock_fd, dword_t how) {
 
 #define DEFAULT_TCP_CONGESTION "cubic"
 
+// SO_BINDTODEVICE names an interface; Darwin binds by index and per family
+// (IP_BOUND_IF, IPV6_BOUND_IF). The guest's interface names and indexes are
+// the host's (fs/netlink.c), except the loopback, which it calls "lo". An
+// empty name unbinds, an unknown one is ENODEV, as on Linux.
+static int sock_bind_to_device(struct fd *sock, const char *value, dword_t value_len) {
+    char name[IF_NAMESIZE] = {};
+    memcpy(name, value, value_len < sizeof(name) - 1 ? value_len : sizeof(name) - 1);
+#if defined(__APPLE__)
+    unsigned index = 0;
+    if (name[0] != '\0') {
+        index = if_nametoindex(strcmp(name, "lo") == 0 ? "lo0" : name);
+        if (index == 0)
+            return _ENODEV;
+    }
+    int err = 0;
+    if (sock->socket.domain == AF_INET_)
+        err = setsockopt(sock->real_fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index));
+    else if (sock->socket.domain == AF_INET6_)
+        err = setsockopt(sock->real_fd, IPPROTO_IPV6, IPV6_BOUND_IF, &index, sizeof(index));
+#else
+    int err = setsockopt(sock->real_fd, SOL_SOCKET, SO_BINDTODEVICE, name, strlen(name));
+#endif
+    if (err < 0)
+        return errno_map();
+    return 0;
+}
+
+// Linux takes three shapes for these: a bare interface address
+// (IP_MULTICAST_IF only), struct ip_mreq {group, interface address} and
+// struct ip_mreqn {group, interface address, interface index}, whose index
+// wins over the address. Darwin reads an 8-byte IP_MULTICAST_IF as a bare
+// address - the group's, not the interface's - and does not promise to look
+// at the index of an ip_mreqn, so each is restated in the host's terms: the
+// index through IP_MULTICAST_IFINDEX and MCAST_JOIN_GROUP, an address
+// through the plain options.
+static int sock_set_ip_multicast(int real_fd, dword_t option, const char *value, dword_t value_len) {
+#if defined(__APPLE__)
+    struct {
+        struct in_addr group;
+        struct in_addr address;
+        int32_t index;
+    } req = {};
+    if (value_len >= sizeof(req))
+        memcpy(&req, value, sizeof(req));
+    else if (value_len >= 8)
+        memcpy(&req, value, 8);
+    else if (option == IP_MULTICAST_IF_ && value_len >= sizeof(struct in_addr))
+        memcpy(&req.address, value, sizeof(req.address));
+    else
+        return _EINVAL;
+
+    int err;
+    if (option == IP_MULTICAST_IF_) {
+        if (req.index != 0)
+            err = setsockopt(real_fd, IPPROTO_IP, IP_MULTICAST_IFINDEX, &req.index, sizeof(req.index));
+        else
+            err = setsockopt(real_fd, IPPROTO_IP, IP_MULTICAST_IF, &req.address, sizeof(req.address));
+    } else if (req.index != 0) {
+        struct group_req gr = {.gr_interface = req.index};
+        struct sockaddr_in *group = (struct sockaddr_in *) &gr.gr_group;
+        group->sin_len = sizeof(*group);
+        group->sin_family = AF_INET;
+        group->sin_addr = req.group;
+        err = setsockopt(real_fd, IPPROTO_IP,
+                option == IP_ADD_MEMBERSHIP_ ? MCAST_JOIN_GROUP : MCAST_LEAVE_GROUP, &gr, sizeof(gr));
+    } else {
+        struct ip_mreq mreq = {.imr_multiaddr = req.group, .imr_interface = req.address};
+        err = setsockopt(real_fd, IPPROTO_IP,
+                option == IP_ADD_MEMBERSHIP_ ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, &mreq, sizeof(mreq));
+    }
+#else
+    // same numbers and structures as the guest
+    int err = setsockopt(real_fd, IPPROTO_IP, option, value, value_len);
+#endif
+    if (err < 0)
+        return errno_map();
+    return 0;
+}
+
 int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_addr, dword_t value_len) {
     STRACE("setsockopt(%d, %d, %d, 0x%x, %d)", sock_fd, level, option, value_addr, value_len);
     struct fd *sock = sock_getfd(sock_fd);
@@ -1265,22 +1510,30 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     // IP_MTU_DISCOVER has no equivalent on Darwin
     if (level == IPPROTO_IP && option == IP_MTU_DISCOVER_)
         return 0;
-    // [STAGE-0 PROBE] SO_BINDTODEVICE: bind this socket to a named interface.
-    // iSH has no interface model at all (/proc/net/dev is hardcoded dummy
-    // data), and Darwin's nearest equivalent is IP_BOUND_IF, which takes an
-    // ifindex rather than a name. Go's netns code sets this on every outbound
-    // dial, so rejecting it makes ALL dials fail with EINVAL. Accept and
-    // ignore: with a single host network path there is nothing to choose
-    // between, so unbound behaviour is what the caller wanted anyway.
-    if (level == SOL_SOCKET_ && option == SO_BINDTODEVICE_) {
-        // Prefix is deliberately NOT "NETLINK_STUB": this has nothing to do
-        // with netlink and is NOT covered by ISH_NETLINK_STUB, so the old
-        // name implied that disabling the stub would disable this too.
-        // TRACE, not printk: Go sets this on EVERY outbound dial, and the
-        // unconditional form produced ~512KB of log in a single proxy test.
-        TRACE("SOCKOPT SO_BINDTODEVICE ignored (no iface model)\n");
+    if (level == SOL_SOCKET_ && option == SO_BINDTODEVICE_)
+        return sock_bind_to_device(sock, value, value_len);
+    if (level == IPPROTO_IP && (option == IP_MULTICAST_IF_ ||
+                option == IP_ADD_MEMBERSHIP_ || option == IP_DROP_MEMBERSHIP_))
+        return sock_set_ip_multicast(sock->real_fd, option, value, value_len);
+#if defined(__APPLE__)
+    // TCP_USER_TIMEOUT (milliseconds, 0 = the default) bounds how long sent
+    // data, or a SYN, may go unacknowledged. Darwin splits that in two, both
+    // in seconds. BIND's dig and nslookup set it on every TCP query socket
+    // and abort if it fails.
+    if (level == IPPROTO_TCP && option == TCP_USER_TIMEOUT_) {
+        if (value_len < sizeof(uint32_t))
+            return _EINVAL;
+        uint32_t ms;
+        memcpy(&ms, value, sizeof(ms));
+        if ((int32_t) ms < 0)
+            return _EINVAL;
+        int secs = (int) ((ms + 999) / 1000);
+        if (setsockopt(sock->real_fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &secs, sizeof(secs)) < 0 ||
+                setsockopt(sock->real_fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &secs, sizeof(secs)) < 0)
+            return errno_map();
         return 0;
     }
+#endif
     // TCP_CONGESTION also has no equivalent on Darwin
 #if defined(__APPLE__)
     if (level == IPPROTO_TCP && option == TCP_CONGESTION_) {
@@ -1290,9 +1543,13 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     }
 #endif
 
+    // An option we do not know is ENOPROTOOPT, as on Linux: callers probe
+    // with it (the JDK opens every datagram socket by setting
+    // IP_MULTICAST_ALL and tolerates only ENOPROTOOPT; EINVAL broke
+    // java.net.DatagramSocket).
     int real_opt = sock_opt_to_real(option, level);
     if (real_opt < 0)
-        return _EINVAL;
+        return _ENOPROTOOPT;
     int real_level = sock_level_to_real(level);
     if (real_level < 0)
         return _EINVAL;
@@ -1303,8 +1560,28 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
         return 0;
 
     int err = setsockopt(sock->real_fd, real_level, real_opt, value, value_len);
+#if defined(__APPLE__)
+    // Darwin takes a TCP_MAXSEG only up to the current MSS, 512 before
+    // connect(); Linux takes 88..32767 at any time and clamps later. A value
+    // Linux would take is accepted and the host keeps its own MSS.
+    if (err < 0 && errno == EINVAL && level == IPPROTO_TCP && option == TCP_MAXSEG_ &&
+            value_len >= sizeof(int32_t)) {
+        int32_t mss;
+        memcpy(&mss, value, sizeof(mss));
+        if (mss >= 88 && mss <= 32767)
+            err = 0;
+    }
+#endif
     if (err < 0)
         return errno_map();
+#if defined(__APPLE__)
+    // On Linux, datagram sockets that all set SO_REUSEADDR share a port; BSD
+    // wants SO_REUSEPORT for that. Without it a guest mDNS responder cannot
+    // bind 5353 next to mDNSResponder (EADDRINUSE).
+    if (level == SOL_SOCKET_ && option == SO_REUSEADDR_ && sock->socket.type == SOCK_DGRAM_ &&
+            setsockopt(sock->real_fd, SOL_SOCKET, SO_REUSEPORT, value, value_len) < 0)
+        return errno_map();
+#endif
     return 0;
 }
 
@@ -1335,6 +1612,7 @@ int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
         if (value_len != sizeof(*cred))
             return _EINVAL;
         lock(&peer_lock);
+        unix_wait_for_peer(sock);
         if (sock->socket.domain != AF_LOCAL_ || sock->socket.unix_peer == NULL) {
             cred->pid = 0;
             cred->uid = cred->gid = -1;
@@ -1345,12 +1623,29 @@ int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     } else if (level == SOL_SOCKET_ && option == SO_ERROR_) {
         if (value_len != sizeof(dword_t))
             return _EINVAL;
-        int real_error;
-        socklen_t real_error_len = sizeof(real_error);
-        int err = getsockopt(sock->real_fd, SOL_SOCKET, SO_ERROR, &real_error, &real_error_len);
-        if (err < 0)
+        int xnet_error;
+        if (sock_xnet(sock) && xnet_so_error(sock, &xnet_error)) {
+            *(dword_t *) value = -xnet_error;
+        } else {
+            int real_error;
+            socklen_t real_error_len = sizeof(real_error);
+            int err = getsockopt(sock->real_fd, SOL_SOCKET, SO_ERROR, &real_error, &real_error_len);
+            if (err < 0)
+                return errno_map();
+            *(dword_t *) value = real_error == 0 ? 0 : -err_map(real_error);
+        }
+#if defined(__APPLE__)
+    } else if (level == IPPROTO_TCP && option == TCP_USER_TIMEOUT_) {
+        if (value_len < sizeof(uint32_t))
+            return _EINVAL;
+        int secs;
+        socklen_t secs_len = sizeof(secs);
+        if (getsockopt(sock->real_fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &secs, &secs_len) < 0)
             return errno_map();
-        *(dword_t *) value = real_error == 0 ? 0 : -err_map(real_error);
+        uint32_t ms = secs > 0 ? (uint32_t) secs * 1000 : 0;
+        memcpy(value, &ms, sizeof(ms));
+        value_len = sizeof(ms);
+#endif
     } else if (level == IPPROTO_TCP && option == TCP_CONGESTION_) {
         value_len = strlen(DEFAULT_TCP_CONGESTION);
         memcpy(value, DEFAULT_TCP_CONGESTION, value_len);
@@ -1404,7 +1699,7 @@ int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     } else {
         int real_opt = sock_opt_to_real(option, level);
         if (real_opt < 0)
-            return _EINVAL;
+            return _ENOPROTOOPT;
         int real_level = sock_level_to_real(level);
         if (real_level < 0)
             return _EINVAL;
@@ -1435,6 +1730,9 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
         return _EBADF;
     if (fd_is_netlink_stub(sock))
         return netlink_stub_sendmsg(sock, msghdr_addr);
+    err = sock_xnet_gate(sock, flags);
+    if (err < 0)
+        return err;
 
     // Read the guest msghdr struct into our internal 32-bit representation
     struct msghdr msg;
@@ -1563,6 +1861,7 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
                 }
             }
             lock(&peer_lock);
+            unix_wait_for_peer(sock);
             struct fd *peer = sock->socket.unix_peer;
             if (peer == NULL) {
                 unlock(&peer_lock);
@@ -1584,6 +1883,15 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     if (real_flags < 0)
         goto out_free_scm;
 
+    ssize_t xres;
+    if (sock_xudp_send(sock) && xnet_udp_sendmsg(sock, &msg, real_flags, &xres)) {
+        if (xres < 0) {
+            err = errno_map();
+            goto out_free_scm;
+        }
+        err = (int) xres;
+        goto out_free_iov;
+    }
     err = sendmsg(sock->real_fd, &msg, real_flags);
     if (err < 0) {
         err = errno_map();
@@ -1609,6 +1917,51 @@ out_free_iov:
     return err;
 }
 
+// The control messages a datagram socket asks for with IP_PKTINFO or
+// IPV6_RECVPKTINFO, restated with Linux's numbers in the guest's cmsghdr:
+// the length is as wide as a pointer (a size_t on 64-bit Linux, which musl
+// pads a socklen_t up to) and every message is aligned to it. The payloads,
+// struct in_pktinfo and struct in6_pktinfo, are laid out alike on both
+// sides. Any other host message is dropped. One that does not fit in what is
+// left of the guest's buffer ends the list with MSG_CTRUNC, as on Linux.
+static int sock_cmsgs_to_guest(struct msghdr *msg, addr_t control, uint_t *control_len, int *flags) {
+    const size_t align = sizeof(addr_t);
+#define GUEST_CMSG_ALIGN(len) (((len) + align - 1) & ~(align - 1))
+    const size_t header = GUEST_CMSG_ALIGN(sizeof(addr_t) + 2 * sizeof(int32_t));
+    size_t used = 0;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(msg); c != NULL; c = CMSG_NXTHDR(msg, c)) {
+        int32_t type;
+        if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO_HOST)
+            type = IP_PKTINFO_;
+        else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO_HOST)
+            type = IPV6_PKTINFO_;
+        else
+            continue;
+        size_t data_len = c->cmsg_len - CMSG_LEN(0);
+        size_t len = header + data_len;
+        if (used + len > *control_len) {
+            *flags |= MSG_CTRUNC_;
+            break;
+        }
+        uint8_t out[len];
+        memset(out, 0, header);
+        addr_t out_len = len;
+        int32_t level = c->cmsg_level;
+        memcpy(out, &out_len, sizeof(out_len));
+        memcpy(out + sizeof(addr_t), &level, sizeof(level));
+        memcpy(out + sizeof(addr_t) + sizeof(level), &type, sizeof(type));
+        memcpy(out + header, CMSG_DATA(c), data_len);
+        if (user_write(control + used, out, len))
+            return _EFAULT;
+        used += GUEST_CMSG_ALIGN(len);
+    }
+#undef GUEST_CMSG_ALIGN
+    if (used > *control_len)
+        used = *control_len;
+    *control_len = used;
+    return 0;
+}
+
 int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     STRACE("recvmsg(%d, %#x, %d)", sock_fd, msghdr_addr, flags);
     struct fd *sock = sock_getfd(sock_fd);
@@ -1616,6 +1969,9 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
         return _EBADF;
     if (fd_is_netlink_stub(sock))
         return netlink_stub_recvmsg(sock, msghdr_addr, flags);
+    int gate = sock_xnet_gate(sock, flags);
+    if (gate < 0)
+        return gate;
 
     // Read the guest msghdr struct into our internal 32-bit representation
     struct msghdr_ msg_fake;
@@ -1647,9 +2003,10 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
         msg.msg_namelen = 0;
     }
 
-    char real_msg_control[CMSG_SPACE(sizeof(int))] = {}; // only used if needed
+    // only used if needed: room for one (1) fd, or for the control messages
+    // of a datagram socket (sock_cmsgs_to_guest)
+    char real_msg_control[256] __attribute__((aligned(8))) = {};
     if (msg_fake.msg_controllen != 0) {
-        // msg_control, include room for one (1) fd
         msg.msg_control = real_msg_control;
         msg.msg_controllen = sizeof(real_msg_control);
     } else {
@@ -1709,7 +2066,7 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
                current->pid, current->comm, sock_fd, sock->real_fd,
                (unsigned)flags, host_flags_rm, sock->flags);
         for (;;) {
-            res = recvmsg(sock->real_fd, &msg, real_flags | MSG_DONTWAIT);
+            res = sock_host_recvmsg(sock, &msg, real_flags | MSG_DONTWAIT);
             if (res >= 0)
                 break;
             if (errno == EINTR)
@@ -1725,7 +2082,7 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
             }
         }
     } else {
-        res = recvmsg(sock->real_fd, &msg, real_flags);
+        res = sock_host_recvmsg(sock, &msg, real_flags);
         if (res < 0)
             err = errno_map();
     }
@@ -1753,7 +2110,15 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     }
 
     // msg_control (changed)
+    uint_t guest_controllen = msg_fake.msg_controllen;
     msg_fake.msg_controllen = 0;
+    int cmsg_flags = 0;
+    if (sock->socket.domain != AF_LOCAL_ && res >= 0 && msg_fake.msg_control != 0) {
+        msg_fake.msg_controllen = guest_controllen;
+        int err = sock_cmsgs_to_guest(&msg, msg_fake.msg_control, &msg_fake.msg_controllen, &cmsg_flags);
+        if (err < 0)
+            return err;
+    }
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
     if (sock->socket.domain == AF_LOCAL_ && cmsg != NULL &&
             cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
@@ -1799,7 +2164,7 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     msg_fake.msg_namelen = msg.msg_namelen;
 
     // msg_flags (changed)
-    msg_fake.msg_flags = sock_flags_from_real(msg.msg_flags);
+    msg_fake.msg_flags = sock_flags_from_real(msg.msg_flags) | cmsg_flags;
 
     // Write back the updated msghdr to guest memory
 #ifdef GUEST_ARM64
@@ -1936,21 +2301,35 @@ static ssize_t sock_read(struct fd *fd, void *buf, size_t size) {
         memcpy(buf, nlbuf, copy);
         return (ssize_t) copy;
     }
-    int err;
+    int err = sock_xnet_gate(fd, 0);
+    if (err < 0)
+        return err;
     int eintr_count = 0;
     for (;;) {
-        ssize_t res = read(fd->real_fd, buf, size);
+        ssize_t res;
+        if (__atomic_load_n(&fd->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
+            struct iovec iov = {buf, size};
+            struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+            res = sock_host_recvmsg(fd, &msg, 0);
+        } else {
+            res = read(fd->real_fd, buf, size);
+        }
         if (res >= 0) { err = (int)res; break; }
         if (errno != EINTR) { err = errno_map(); break; }
         eintr_count++;
         // EINTR: only surface to guest if there is actually a pending signal
         // that the guest wants to handle. Otherwise retry (matches the
-        // original realfs_read behavior for spurious EINTR).
+        // original realfs_read behavior for spurious EINTR). Data that is
+        // already there still wins, as on Linux (realfs_read_ready).
         if (current->sighand != NULL) {
             lock(&current->sighand->lock);
             bool pending = !!(current->pending & ~current->blocked);
             unlock(&current->sighand->lock);
-            if (pending) { err = _EINTR; break; }
+            if (pending) {
+                ssize_t ready = realfs_read_ready(fd->real_fd, buf, size);
+                err = ready >= 0 ? (int) ready : _EINTR;
+                break;
+            }
         }
         // no guest signal — retry the host read
     }
@@ -1968,10 +2347,16 @@ static ssize_t sock_write(struct fd *fd, const void *buf, size_t size) {
     // bytes into the socketpair where nobody reads them.
     if (fd_is_netlink_stub(fd))
         return netlink_stub_reply(fd, buf, size);
-    int err;
+    int err = sock_xnet_gate(fd, 0);
+    if (err < 0)
+        return err;
     int eintr_count = 0;
     for (;;) {
-        ssize_t res = write(fd->real_fd, buf, size);
+        ssize_t res;
+        struct iovec iov = {(void *) buf, size};
+        struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+        if (!sock_xudp_send(fd) || !xnet_udp_sendmsg(fd, &msg, 0, &res))
+            res = write(fd->real_fd, buf, size);
         if (res >= 0) { err = (int)res; break; }
         if (errno != EINTR) { err = errno_map(); break; }
         eintr_count++;
@@ -1997,6 +2382,10 @@ static int sock_close(struct fd *fd) {
         fd->socket.netlink_peer_fd = -1;
     }
     sockrestart_end_listen(fd);
+    if (fd->socket.xnet != NULL)
+        xnet_release(fd);
+    if (fd->socket.xudp != NULL)
+        xnet_udp_release(fd);
     // FIXME next 3 lines should go in a function like release_unix_names
     inode_release_if_exist(fd->socket.unix_name_inode);
     if (fd->socket.unix_name_abstract != NULL)
@@ -2005,6 +2394,8 @@ static int sock_close(struct fd *fd) {
     struct fd *peer = fd->socket.unix_peer;
     if (peer != NULL)
         peer->socket.unix_peer = NULL;
+    if (fd->socket.unix_connect_token != 0)
+        list_remove(&fd->socket.unix_pending);
     unlock(&peer_lock);
     if (fd->socket.domain == AF_LOCAL_) {
         lock(&fd->lock);
@@ -2018,6 +2409,166 @@ static int sock_close(struct fd *fd) {
     return realfs_close(fd);
 }
 
+// Interface ioctls (SIOCGIF*), answered from the host's getifaddrs(). Java's
+// NetworkInterface enumerates IPv4 interfaces with SIOCGIFCONF and then asks
+// for each one's flags, netmask, broadcast and index; failing them made Gradle
+// stop at "Could not determine a usable wildcard IP for this machine".
+#define SIOCGIFCONF_ 0x8912
+#define SIOCGIFFLAGS_ 0x8913
+#define SIOCGIFADDR_ 0x8915
+#define SIOCGIFBRDADDR_ 0x8919
+#define SIOCGIFNETMASK_ 0x891b
+#define SIOCGIFMTU_ 0x8921
+#define SIOCGIFHWADDR_ 0x8927
+#define SIOCGIFINDEX_ 0x8933
+#define SIOCGIFTXQLEN_ 0x8942
+struct ifreq_ {
+    char name[16];
+    union {
+        struct sockaddr_ addr;
+        int16_t flags;
+        int32_t ivalue;
+        struct { addr_t mem_start, mem_end; uint16_t base_addr; uint8_t irq, dma, port; } map;
+    };
+};
+struct ifconf_ {
+    int32_t len;
+    addr_t buf;
+};
+
+static int ifflags_from_host(unsigned host) {
+    static const struct { unsigned host; int linux_; } map[] = {
+        {IFF_UP, 0x1}, {IFF_BROADCAST, 0x2}, {IFF_DEBUG, 0x4}, {IFF_LOOPBACK, 0x8},
+        {IFF_POINTOPOINT, 0x10}, {IFF_NOTRAILERS, 0x20}, {IFF_RUNNING, 0x40}, {IFF_NOARP, 0x80},
+        {IFF_PROMISC, 0x100}, {IFF_ALLMULTI, 0x200}, {IFF_MULTICAST, 0x1000},
+    };
+    int flags = 0;
+    for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++)
+        if (host & map[i].host)
+            flags |= map[i].linux_;
+    return flags;
+}
+
+static void sockaddr_in_to_guest(struct sockaddr_ *out, const struct sockaddr *in) {
+    memset(out, 0, sizeof(*out));
+    out->family = AF_INET_;
+    if (in != NULL && in->sa_family == AF_INET)
+        memcpy(out->data, in->sa_data, sizeof(out->data));   // port, then address
+}
+
+static int sock_ifconf(struct ifconf_ *ifc) {
+    struct ifaddrs *ifas;
+    if (getifaddrs(&ifas) < 0)
+        return errno_map();
+    int32_t used = 0;
+    int err = 0;
+    for (struct ifaddrs *ifa = ifas; ifa != NULL; ifa = ifa->ifa_next) {
+        if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET)
+            continue;
+        if (ifc->buf != 0) {
+            if (used + (int32_t) sizeof(struct ifreq_) > ifc->len)
+                break;
+            struct ifreq_ req = {};
+            // the loopback is "lo" to the guest, as in netlink and /proc/net
+            strncpy(req.name, strcmp(ifa->ifa_name, "lo0") == 0 ? "lo" : ifa->ifa_name, sizeof(req.name) - 1);
+            sockaddr_in_to_guest(&req.addr, ifa->ifa_addr);
+            if (user_write(ifc->buf + used, &req, sizeof(req))) {
+                err = _EFAULT;
+                break;
+            }
+        }
+        used += sizeof(struct ifreq_);
+    }
+    freeifaddrs(ifas);
+    if (err < 0)
+        return err;
+    ifc->len = used;
+    return 0;
+}
+
+static int sock_ifreq(int cmd, struct ifreq_ *req) {
+    char name[sizeof(req->name) + 1] = {};
+    memcpy(name, req->name, sizeof(req->name));
+    if (strcmp(name, "lo") == 0)
+        strcpy(name, "lo0");
+    if (cmd == SIOCGIFINDEX_) {
+        unsigned index = if_nametoindex(name);
+        if (index == 0)
+            return _ENODEV;
+        req->ivalue = index;
+        return 0;
+    }
+    struct ifaddrs *ifas;
+    if (getifaddrs(&ifas) < 0)
+        return errno_map();
+    int err = _ENODEV;
+    for (struct ifaddrs *ifa = ifas; ifa != NULL; ifa = ifa->ifa_next) {
+        if (strcmp(ifa->ifa_name, name) != 0 || ifa->ifa_addr == NULL)
+            continue;
+        int family = ifa->ifa_addr->sa_family;
+        if (cmd == SIOCGIFFLAGS_) {   // on every entry; not every interface has an AF_LINK one
+            req->flags = ifflags_from_host(ifa->ifa_flags);
+            err = 0;
+        } else if (family == AF_LINK) {
+            struct sockaddr_dl *dl = (struct sockaddr_dl *) ifa->ifa_addr;
+            struct if_data *data = ifa->ifa_data;
+            if (cmd == SIOCGIFMTU_ && data != NULL) {
+                req->ivalue = data->ifi_mtu;
+                err = 0;
+            } else if (cmd == SIOCGIFTXQLEN_) {
+                req->ivalue = 1000;
+                err = 0;
+            } else if (cmd == SIOCGIFHWADDR_) {
+                memset(&req->addr, 0, sizeof(req->addr));
+                req->addr.family = (ifa->ifa_flags & IFF_LOOPBACK) ? 772 : 1;   // ARPHRD_LOOPBACK, ARPHRD_ETHER
+                if (dl->sdl_alen == 6)
+                    memcpy(req->addr.data, LLADDR(dl), 6);
+                err = 0;
+            }
+        } else if (family == AF_INET) {
+            const struct sockaddr *sa = NULL;
+            if (cmd == SIOCGIFADDR_)
+                sa = ifa->ifa_addr;
+            else if (cmd == SIOCGIFNETMASK_)
+                sa = ifa->ifa_netmask;
+            else if (cmd == SIOCGIFBRDADDR_ && (ifa->ifa_flags & IFF_BROADCAST))
+                sa = ifa->ifa_broadaddr;
+            if (sa != NULL) {
+                sockaddr_in_to_guest(&req->addr, sa);
+                err = 0;
+            } else if (cmd == SIOCGIFADDR_ || cmd == SIOCGIFNETMASK_ || cmd == SIOCGIFBRDADDR_) {
+                err = _EADDRNOTAVAIL;
+            }
+        }
+        if (err == 0)
+            break;
+    }
+    freeifaddrs(ifas);
+    return err;
+}
+
+static ssize_t sock_ioctl_size(int cmd) {
+    switch (cmd) {
+        case SIOCGIFCONF_:
+            return sizeof(struct ifconf_);
+        case SIOCGIFFLAGS_: case SIOCGIFADDR_: case SIOCGIFBRDADDR_: case SIOCGIFNETMASK_:
+        case SIOCGIFMTU_: case SIOCGIFHWADDR_: case SIOCGIFINDEX_: case SIOCGIFTXQLEN_:
+            return sizeof(struct ifreq_);
+    }
+    return realfs_ioctl_size(cmd);
+}
+
+static int sock_ioctl(struct fd *fd, int cmd, void *arg) {
+    switch (cmd) {
+        case SIOCGIFCONF_:
+            return sock_ifconf(arg);
+        case SIOCGIFFLAGS_: case SIOCGIFADDR_: case SIOCGIFBRDADDR_: case SIOCGIFNETMASK_:
+        case SIOCGIFMTU_: case SIOCGIFHWADDR_: case SIOCGIFINDEX_: case SIOCGIFTXQLEN_:
+            return sock_ifreq(cmd, arg);
+    }
+    return realfs_ioctl(fd, cmd, arg);
+}
+
 const struct fd_ops socket_fdops = {
     .read = sock_read,
     .write = sock_write,
@@ -2025,8 +2576,8 @@ const struct fd_ops socket_fdops = {
     .poll = realfs_poll,
     .getflags = realfs_getflags,
     .setflags = realfs_setflags,
-    .ioctl_size = realfs_ioctl_size,
-    .ioctl = realfs_ioctl,
+    .ioctl_size = sock_ioctl_size,
+    .ioctl = sock_ioctl,
 };
 
 #if defined(__GNUC__) && __GNUC__ >= 8

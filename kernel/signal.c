@@ -1,3 +1,4 @@
+#include "fs/netfs.h"
 #include "debug.h"
 #include <string.h>
 #include <signal.h>
@@ -7,6 +8,7 @@
 #include "kernel/task.h"
 #include "kernel/native_offload.h"
 #include "kernel/vdso.h"
+#include "kernel/diag.h"
 #include "emu/interrupt.h"
 
 #if is_gcc(9)
@@ -32,6 +34,12 @@ static int signal_is_blockable(int sig) {
 #define SIGNAL_STOP 3
 
 static int signal_action(struct sighand *sighand, int sig) {
+    // [FIX-261031-04] action[] has NUM_SIGS entries: a number outside it would
+    // index past the array (the 10-31 SIGBUS read action[0x40814800]).
+    // send_signal refuses such numbers first; this keeps any other caller
+    // from reading out of bounds.
+    if (sig < 1 || sig >= NUM_SIGS)
+        return SIGNAL_IGNORE;
     if (signal_is_blockable(sig)) {
         struct sigaction_ *action = &sighand->action[sig];
         if (action->handler == SIG_IGN_)
@@ -72,12 +80,24 @@ static void deliver_signal_unlocked(struct task *task, int sig, struct siginfo_ 
         return;
 
     if (task != current) {
+        // [T-netfs-host-call] A thread blocked in a netfs host callback is in
+        // host code and never looks at the guest signal queue, like an
+        // in-process offload handler. On a FATAL signal — SIGKILL, or an
+        // unblocked one whose action is the default "terminate" — ask the host
+        // to return. Decided here, under sighand->lock, which signal_action
+        // needs; the call is made below, with the lock released. A signal the
+        // program handles itself does not interrupt stat/open/getdents, which
+        // the kernel would not restart (design §2-②, Q11).
+        bool netfs_cancel = atomic_load_explicit(&task->netfs_call, memory_order_acquire) != 0 &&
+            (sig == SIGKILL_ || signal_action(task->sighand, sig) == SIGNAL_KILL);
         pthread_kill(task->thread, SIGUSR1);
 
         // wake up any pthread condition waiters
         // actual madness, I hope to god it's correct
         // must release the sighand lock while going insane, to avoid a deadlock
         unlock(&task->sighand->lock);
+        if (netfs_cancel)
+            netfs_cancel_task_call(task);
         // Wake up the target thread's condvar wait.
         // We don't acquire waiting_lock (the associated mutex) because:
         // 1. It may be held by the target thread inside pthread_cond_wait,
@@ -90,6 +110,25 @@ static void deliver_signal_unlocked(struct task *task, int sig, struct siginfo_ 
         unlock(&task->waiting_cond_lock);
         lock(&task->sighand->lock);
     }
+}
+
+// [T-netfs-host-call] Whether `task` has a signal pending that will end it:
+// SIGKILL, or an unblocked signal whose action is the default "terminate".
+// netfs checks this before every host call, under sighand->lock, after it has
+// published the call id - so a fatal signal either is seen here or sees the id
+// and cancels the call (deliver_signal_unlocked), never neither.
+bool task_fatal_signal_pending(struct task *task) {
+    if (task->sighand == NULL || (task->group != NULL && task->group->doing_group_exit))
+        return true;
+    lock(&task->sighand->lock);
+    bool fatal = sigset_has(task->pending, SIGKILL_);
+    sigset_t_ deliverable = task->pending & ~task->blocked;
+    for (int sig = 1; !fatal && sig < NUM_SIGS; sig++) {
+        if (sigset_has(deliverable, sig) && signal_action(task->sighand, sig) == SIGNAL_KILL)
+            fatal = true;
+    }
+    unlock(&task->sighand->lock);
+    return fatal;
 }
 
 void deliver_signal(struct task *task, int sig, struct siginfo_ info) {
@@ -105,6 +144,13 @@ void send_signal(struct task *task, int sig, struct siginfo_ info) {
     // signal zero is for testing whether a process exists
     if (sig == 0)
         return;
+    // [FIX-261031-04] Not a signal number iSH has: dropped like signal zero,
+    // and recorded (a POSIX timer's stored signal was the 10-31 source).
+    if (sig < 0 || sig >= NUM_SIGS) {
+        ish_diag_add(DIAG_SEND_SIGNAL_OOB, 1);
+        ish_diag_event(DIAG_EV_SEND_SIGNAL_OOB, sig, task ? (int64_t) task->pid : -1);
+        return;
+    }
     if (task->zombie || task->exiting)
         return;
 #ifdef GUEST_ARM64
@@ -155,6 +201,8 @@ bool try_self_signal(int sig) {
     return can_send;
 }
 
+static struct task *process_signal_target(struct task *task, int sig);
+
 int send_group_signal(dword_t pgid, int sig, struct siginfo_ info) {
     lock(&pids_lock);
     struct pid *pid = pid_get(pgid);
@@ -164,7 +212,7 @@ int send_group_signal(dword_t pgid, int sig, struct siginfo_ info) {
     }
     struct tgroup *tgroup;
     list_for_each_entry(&pid->pgroup, tgroup, pgroup) {
-        send_signal(tgroup->leader, sig, info);
+        send_signal(process_signal_target(tgroup->leader, sig), sig, info);
     }
     unlock(&pids_lock);
     return 0;
@@ -491,8 +539,10 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
             current->cpu.pc == current->syscall_restart_pc) {
         current->cpu.pc -= 4;
         current->cpu.regs[0] = current->syscall_restart_arg0;
-        current->syscall_restartable = false;
     }
+    // Either way a handler ran: without SA_RESTART it sees EINTR, and the
+    // no-handler restart in receive_signals() must not fire as well.
+    current->syscall_restartable = false;
 #endif
 
     // setup the frame
@@ -644,12 +694,14 @@ void receive_signals() {
     }
 
     struct sigqueue *sigqueue, *tmp;
+    bool received = false;
     list_for_each_entry_safe(&current->queue, sigqueue, tmp, queue) {
         int sig = sigqueue->info.sig;
         if (sigset_has(blocked, sig))
             continue;
         list_remove(&sigqueue->queue);
         sigset_del(&current->pending, sig);
+        received = true;
 
         if (current->ptrace.traced && sig != SIGKILL_) {
             // This notifies the parent, goes to sleep, and waits for the
@@ -662,6 +714,20 @@ void receive_signals() {
         }
         free(sigqueue);
     }
+
+#if defined(GUEST_ARM64)
+    // The signals that interrupted a restartable syscall ran no handler (they
+    // were ignored, or stopped and continued us): Linux restarts the syscall
+    // transparently, so the caller never sees this EINTR. A handler, if one
+    // ran, has already settled it and cleared the flag.
+    if (received && current->syscall_restartable &&
+            current->cpu.pc == current->syscall_restart_pc &&
+            current->cpu.regs[0] == (uint64_t) (int64_t) _EINTR) {
+        current->cpu.pc -= 4;
+        current->cpu.regs[0] = current->syscall_restart_arg0;
+        current->syscall_restartable = false;
+    }
+#endif
 
     unlock(&sighand->lock);
 
@@ -1092,6 +1158,34 @@ int_t sys_rt_sigtimedwait(addr_t set_addr, addr_t info_addr, addr_t timeout_addr
     return info.sig;
 }
 
+// A signal sent to a process goes to one of its threads that does not block
+// it, the leader when it can take it (Linux's complete_signal()); with every
+// thread blocking it, it stays pending on the leader. It used to always go
+// to the leader, so a process whose main thread blocks a signal that another
+// thread waits for (the usual signal-handling-thread pattern) never ran the
+// handler. Called with pids_lock held.
+static struct task *process_signal_target(struct task *task, int sig) {
+    struct tgroup *group = task->group;
+    struct task *leader = group->leader;
+    if (sig == SIGKILL_ || sig == SIGSTOP_)
+        return leader;
+    lock(&group->lock);
+    struct task *target = leader;
+    if (leader->exiting || leader->zombie || leader->sighand == NULL ||
+            sigset_has(leader->blocked & ~leader->waiting, sig)) {
+        struct task *t;
+        list_for_each_entry(&group->threads, t, group_links) {
+            if (!t->exiting && !t->zombie && t->sighand != NULL &&
+                    !sigset_has(t->blocked & ~t->waiting, sig)) {
+                target = t;
+                break;
+            }
+        }
+    }
+    unlock(&group->lock);
+    return target;
+}
+
 static int kill_task(struct task *task, dword_t sig) {
     if (!superuser() &&
             current->uid != task->uid &&
@@ -1108,6 +1202,11 @@ static int kill_task(struct task *task, dword_t sig) {
     return 0;
 }
 
+// kill() and friends address the process the task belongs to.
+static int kill_process(struct task *task, dword_t sig) {
+    return kill_task(sig == 0 ? task : process_signal_target(task, sig), sig);
+}
+
 static int kill_group(pid_t_ pgid, dword_t sig) {
     struct pid *pid = pid_get(pgid);
     if (pid == NULL) {
@@ -1117,7 +1216,7 @@ static int kill_group(pid_t_ pgid, dword_t sig) {
     struct tgroup *tgroup;
     int err = _EPERM;
     list_for_each_entry(&pid->pgroup, tgroup, pgroup) {
-        int kill_err = kill_task(tgroup->leader, sig);
+        int kill_err = kill_process(tgroup->leader, sig);
         // killing a group should return an error only if no process can be signaled
         if (err == _EPERM)
             err = kill_err;
@@ -1131,14 +1230,14 @@ static int kill_everything(dword_t sig) {
         struct task *task = pid_get_task(i);
         if (task == NULL || task == current || !task_is_leader(task))
             continue;
-        int kill_err = kill_task(task, sig);
+        int kill_err = kill_process(task, sig);
         if (err == _EPERM)
             err = kill_err;
     }
     return err;
 }
 
-static int do_kill(pid_t_ pid, dword_t sig, pid_t_ tgid) {
+static int do_kill(pid_t_ pid, dword_t sig, pid_t_ tgid, bool thread) {
     STRACE("kill(%d, %d)", pid, sig);
     if (sig >= NUM_SIGS)
         return _EINVAL;
@@ -1165,7 +1264,7 @@ static int do_kill(pid_t_ pid, dword_t sig, pid_t_ tgid) {
             return _ESRCH;
         }
 
-        err = kill_task(task, sig);
+        err = thread ? kill_task(task, sig) : kill_process(task, sig);
     }
 
     unlock(&pids_lock);
@@ -1173,15 +1272,15 @@ static int do_kill(pid_t_ pid, dword_t sig, pid_t_ tgid) {
 }
 
 dword_t sys_kill(pid_t_ pid, dword_t sig) {
-    return do_kill(pid, sig, 0);
+    return do_kill(pid, sig, 0, false);
 }
 dword_t sys_tgkill(pid_t_ tgid, pid_t_ tid, dword_t sig) {
     if (tid <= 0 || tgid <= 0)
         return _EINVAL;
-    return do_kill(tid, sig, tgid);
+    return do_kill(tid, sig, tgid, true);
 }
 dword_t sys_tkill(pid_t_ tid, dword_t sig) {
     if (tid <= 0)
         return _EINVAL;
-    return do_kill(tid, sig, 0);
+    return do_kill(tid, sig, 0, true);
 }

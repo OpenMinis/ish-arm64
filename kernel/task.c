@@ -1,11 +1,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "kernel/calls.h"
 #include "kernel/task.h"
+#include "kernel/diag.h"
 #include "kernel/memory.h"
 #include "emu/tlb.h"
 
@@ -192,6 +194,8 @@ static void task_run_tlb_cleanup(void *arg) {
         // finds — a value other than 1 here means a second holder.
         printk("[iSH][DEFERRED-RELEASE] pid=%d mm_release from cleanup handler, mm=%p refcount_before=%u\n",
                self->pid, (void *) mm, (unsigned) mm->refcount);
+        ish_diag_add(DIAG_DEFERRED_RELEASED, 1);   // [FEAT-261027-15]
+        ish_diag_event(DIAG_EV_DEFERRED_RELEASE, (int64_t) mm->refcount, 0);
         mm_release_from(mm, "cleanup_handler");
     }
 }
@@ -225,7 +229,7 @@ void task_run_current() {
         if (self->mem == NULL) {
             pthread_exit(NULL);
         }
-        read_wrlock(&self->mem->lock);
+        read_wrlock_behind_writer(&self->mem->lock);
 #ifdef GUEST_ARM64
         tlb_attach(tlb, &self->mem->mmu);
 #endif
@@ -245,6 +249,19 @@ void task_run_current() {
 
 static void *task_thread(void *vtask) {
     current = vtask;
+    // A new thread inherits the signal mask of the thread that created it.
+    // An app that starts guest processes from a GCD worker (Minis does) hands
+    // every guest thread a mask with SIGUSR1 blocked - Darwin workqueue
+    // threads block all asynchronous signals - and fork() passes it on. Then
+    // the SIGUSR1 that delivers a guest signal never interrupts a blocking
+    // host read, write, accept or flock: such a thread ignores SIGKILL and
+    // the exit safety valve leaks it, with its whole address space. Unblock
+    // it here so every guest thread can be woken, whoever started it.
+    sigset_t wake;
+    sigemptyset(&wake);
+    sigaddset(&wake, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &wake, NULL);
+    ish_diag_thread_own(current->pid);   // [FEAT-261027-15]
     update_thread_name();
     task_run_current();
     die("task_thread returned"); // above function call should never return
@@ -285,5 +302,8 @@ void update_thread_name() {
 #else
     pthread_setname_np(pthread_self(), name);
 #endif
+    // [FEAT-261027-15] On an app thread (exec from a GCD worker) the name
+    // stays after the kernel gives the thread back.
+    ish_diag_thread_renamed(current->pid);
 }
 

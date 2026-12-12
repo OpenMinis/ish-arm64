@@ -17,6 +17,12 @@
 #include "fs/dev.h"
 #include "fs/real.h"
 
+// Linux never maps below vm.mmap_min_addr (64KB by default), so a read there
+// always faults natively. The read-fault recoveries below emulate reads that
+// land on a neighbouring mapping; they must not swallow null-page reads, which
+// runtimes like HotSpot rely on to raise SIGSEGV (implicit null checks).
+#define NULL_GUARD_END 0x10000
+
 dword_t syscall_stub(void) {
     return _ENOSYS;
 }
@@ -65,6 +71,17 @@ static void gpf_use_precise_pc(struct cpu_state *cpu) {
         cpu->pc = cpu->segfault_precise_pc;
     cpu->segfault_precise_pc = 0;
 }
+#endif
+
+#ifdef GUEST_ARM64
+// Per-thread state of the "stuck at the same fault" guard in the INT_GPF
+// branch of handle_interrupt. File scope (not block scope) because the
+// SIGSEGV delivery at the end of that branch resets the count.
+static _Thread_local uint64_t last_stuck_pc_task = 0;
+static _Thread_local uint64_t last_stuck_pc = 0;
+static _Thread_local uint64_t last_stuck_fault = 0;
+static _Thread_local int last_stuck_write = 0;
+static _Thread_local int stuck_pc_count = 0;
 #endif
 
 void handle_interrupt(int interrupt) {
@@ -166,23 +183,31 @@ void handle_interrupt(int interrupt) {
                             (unsigned long long)_a0,(unsigned long long)_a1,(unsigned long long)_a2,
                             (unsigned long long)_a3,(unsigned long long)_a4,(unsigned long long)_a5,
                             (unsigned long long)result);
-                // SA_RESTART: mark this syscall restartable if it was
-                // interrupted (EINTR). receive_signals will rewind PC if the
-                // delivered signal's handler has SA_RESTART. Restricted to
-                // syscalls that re-execute correctly by simply re-running with
-                // the same args (futex, poll/epoll, read/write, recv/send,
-                // accept, connect, wait). Timer syscalls (nanosleep,
-                // clock_nanosleep, ppoll/pselect with timeout) must NOT use
-                // naive PC-rewind restart: it would restart the FULL duration
-                // rather than the remaining time, so a `timeout N` wrapper's
-                // sleep would never end. Those keep returning EINTR (userspace
-                // handles their own restart with an adjusted timeout).
+                // Mark an interrupted (EINTR) syscall restartable when Linux
+                // would return -ERESTARTSYS from it: receive_signals() then
+                // re-executes it if the signal ran a SA_RESTART handler or ran
+                // no handler at all (ignored, stop/continue). The rest are
+                // -ERESTARTNOHAND or timed on Linux and surface EINTR to any
+                // handler: poll/select/epoll_wait, nanosleep, sigsuspend, and
+                // a futex wait with a timeout. (Re-running those would also
+                // restart their full timeout: a `timeout N` sleep never ends.)
                 if ((int32_t)(uint32_t)result == -EINTR) {
                     switch (syscall_num) {
-                        case 98:  // futex
-                        case 22:  // epoll_pwait
+                        case 98:  // futex: only an untimed wait
+                            current->syscall_restartable = _a3 == 0;
+                            break;
                         case 63:  // read
                         case 64:  // write
+                        case 65:  // readv
+                        case 66:  // writev
+                        case 95:  // waitid
+                        case 260: // wait4
+                        case 202: // accept
+                        case 242: // accept4
+                        case 206: // sendto
+                        case 207: // recvfrom
+                        case 211: // sendmsg
+                        case 212: // recvmsg
                             current->syscall_restartable = true;
                             break;
                         default:
@@ -303,11 +328,6 @@ void handle_interrupt(int interrupt) {
         // is stuck on an un-recoverable fault. Legitimate recovery
         // cycles (stack growsdown, V8 heap demand-map) change the
         // fault address each iteration so the counter resets.
-        static _Thread_local uint64_t last_stuck_pc_task = 0;
-        static _Thread_local uint64_t last_stuck_pc = 0;
-        static _Thread_local uint64_t last_stuck_fault = 0;
-        static _Thread_local int last_stuck_write = 0;
-        static _Thread_local int stuck_pc_count = 0;
         if (last_stuck_pc == cpu->pc &&
             last_stuck_pc_task == (uint64_t)current->pid &&
             last_stuck_fault == cpu->segfault_addr &&
@@ -394,7 +414,7 @@ void handle_interrupt(int interrupt) {
                 cpu->segfault_addr >= 0x100000000ULL)
                 in_v8_cage = true;
 #endif
-            bool allow_demand_map = !cpu->segfault_was_write;
+            bool allow_demand_map = !cpu->segfault_was_write && cpu->segfault_addr >= NULL_GUARD_END;
             if (cpu->segfault_was_write && in_v8_cage)
                 allow_demand_map = true;
 
@@ -1008,7 +1028,7 @@ void handle_interrupt(int interrupt) {
             // mapped) but crash in iSH (because we have unmapped gaps).
             // Rate-limited to prevent infinite loops on true null-pointer derefs.
 #ifdef GUEST_ARM64
-            if (!cpu->segfault_was_write) {
+            if (!cpu->segfault_was_write && cpu->segfault_addr >= NULL_GUARD_END) {
                 static _Thread_local int read_recovery_count = 0;
                 static _Thread_local addr_t last_recovery_addr = 0;
                 // Reset counter when faulting address changes (scanner moving through memory)
@@ -1019,10 +1039,13 @@ void handle_interrupt(int interrupt) {
                 }
                 if (read_recovery_count < 8) {
                     read_recovery_count++;
-                    // The JIT reports cpu->pc as the block start, not the faulting
-                    // insn. Scan forward up to 8 insns to find the first load —
-                    // intermediate non-memory ops (SUB/ADD/MOV) can't fault, so
-                    // the first load is the culprit.
+                    // Start at the faulting instruction when the JIT recorded it:
+                    // from the block start, the first load found can be one that
+                    // already succeeded, and zeroing that skips the wrong insn.
+                    gpf_use_precise_pc(cpu);
+                    // Otherwise cpu->pc is the block start. Scan forward up to 8
+                    // insns to find the first load — intermediate non-memory ops
+                    // (SUB/ADD/MOV) can't fault, so the first load is the culprit.
                     for (int scan = 0; scan < 8; scan++) {
                         addr_t insn_pc = cpu->pc + scan * 4;
                         uint32_t insn = 0;
@@ -1107,6 +1130,26 @@ void handle_interrupt(int interrupt) {
             }
 #ifdef GUEST_ARM64
             gpf_use_precise_pc(cpu);
+            // [T-ish-stuck-pc-guest-handler] This fault is going to a SIGSEGV
+            // handler the guest installed: the guest decides what happens
+            // next, as on Linux, so it is not "stuck" from the kernel's point
+            // of view. Runtimes depend on faulting at the same place over and
+            // over: HotSpot's interpreter and C1 implement null checks as a
+            // read of [null + offset] whose SIGSEGV becomes a
+            // NullPointerException, so a hot site throwing NPEs faults at the
+            // same pc and address every time. Counted, the 257th such NPE
+            // killed the JVM with SIGSEGV (found running Java 21 on the
+            // compat/suite-more build). The guard keeps covering what it is
+            // for: a fault that loops without ever reaching a guest handler
+            // (SIG_DFL, ignored or blocked SIGSEGV, or a kernel-side recovery
+            // that keeps re-faulting).
+            if (current->sighand != NULL) {
+                lock(&current->sighand->lock);
+                addr_t handler = current->sighand->action[SIGSEGV_].handler;
+                unlock(&current->sighand->lock);
+                if (handler != SIG_DFL_ && handler != SIG_IGN_ && !sigset_has(current->blocked, SIGSEGV_))
+                    stuck_pc_count = 0;
+            }
 #endif
             deliver_signal(current, SIGSEGV_, info);
         }
@@ -1386,12 +1429,16 @@ static inline int fast_read(struct cpu_state *cpu) {
     if (fd == NULL || fd->ops != &realfs_fdops)
         return -1;
 
-    // Direct host read (with EINTR retry)
+    // Direct host read (EINTR retried unless a guest signal is pending)
     char buf[4096];
     ssize_t res;
     do {
         res = read(fd->real_fd, buf, size);
-    } while (res < 0 && errno == EINTR);
+    } while (res < 0 && errno == EINTR && realfs_eintr_retry());
+    if (res < 0 && errno == EINTR)
+        res = realfs_read_ready(fd->real_fd, buf, size);
+    if (res < 0 && errno == EINTR)
+        current->syscall_restartable = true;
 
     if (res < 0)
         return errno_map();
@@ -1422,11 +1469,13 @@ static inline int fast_write(struct cpu_state *cpu) {
     if (user_read(buf_addr, buf, size))
         return _EFAULT;
 
-    // Direct host write (with EINTR retry)
+    // Direct host write (EINTR retried unless a guest signal is pending)
     ssize_t res;
     do {
         res = write(fd->real_fd, buf, size);
-    } while (res < 0 && errno == EINTR);
+    } while (res < 0 && errno == EINTR && realfs_eintr_retry());
+    if (res < 0 && errno == EINTR)
+        current->syscall_restartable = true;
 
     if (res < 0)
         return errno_map();

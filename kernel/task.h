@@ -152,6 +152,12 @@ struct task {
     cond_t *waiting_cond;
     lock_t *waiting_lock;
     lock_t waiting_cond_lock;
+
+    // [T-netfs-host-call] Id of the netfs host call this task is blocked in,
+    // 0 when none. Written by the task's own thread around the call (fs/netfs.c),
+    // read by the signalling thread to cancel it on a fatal signal. Last in the
+    // struct so no existing field moves.
+    _Atomic uint64_t netfs_call;
 };
 
 // current will always give the process that is currently executing
@@ -183,11 +189,17 @@ struct posix_timer {
     pid_t_ thread_pid;
     int_t signal;
     union sigval_ sig_value;
+    // [FIX-261031-04] Diagnostics only (kernel/diag.h): DIAG_TIMER_MAGIC from
+    // timer_create until timer_delete or the group's death, and the order of
+    // creation, so a fire on a timer that is gone can be told apart.
+    uint32_t magic;
+    uint32_t seq;
 };
 
 // struct thread_group is way too long to type comfortably
 struct tgroup {
     struct list threads; // locked by pids_lock, by majority vote
+    bool diag_node; // [FEAT-261027-15] runs node (kernel/diag.c keeps the live count)
     struct task *leader; // immutable
     struct rusage_ rusage;
 
