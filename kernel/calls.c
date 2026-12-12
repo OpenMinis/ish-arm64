@@ -268,6 +268,11 @@ void handle_interrupt(int interrupt) {
                                       memory_order_relaxed);
             }
         }
+        // See the arm64 branch.
+        if (current->idle_exit) {
+            current->idle_exit = false;
+            do_exit_group(0);
+        }
         if (current->group->doing_group_exit)
             do_exit(current->group->group_exit_code);
 #elif defined(GUEST_X86) || !defined(GUEST_ARM64)
@@ -328,6 +333,11 @@ void handle_interrupt(int interrupt) {
                 atomic_store_explicit(&current->group->last_progress_ns, now,
                                       memory_order_relaxed);
             }
+        }
+        // See the arm64 branch.
+        if (current->idle_exit) {
+            current->idle_exit = false;
+            do_exit_group(0);
         }
         if (current->group->doing_group_exit)
             do_exit(current->group->group_exit_code);
@@ -516,6 +526,13 @@ void handle_interrupt(int interrupt) {
         // all threads, a thread stuck in a retrying syscall (e.g., musl's
         // futex_wait loops on EINTR) would never return to the JIT dispatch
         // loop where receive_signals() handles SIGKILL. Catch it here.
+        // poll_wait's idle safety valve ends the group here, now that the
+        // wait has released poll->lock and the syscall its fd references
+        // (FIX-261212-19).
+        if (current->idle_exit) {
+            current->idle_exit = false;
+            do_exit_group(0);
+        }
         if (current->group->doing_group_exit)
             do_exit(current->group->group_exit_code);
 #endif

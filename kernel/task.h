@@ -60,6 +60,11 @@ struct task {
     // Set when thread is in a blocking syscall (futex_wait, poll_wait, etc.)
     // Used for deadlock detection: if all threads are blocking, it's a hang.
     bool blocking;
+    // Set by poll_wait's idle safety valve: the group exits with status 0
+    // when this syscall returns, after poll_wait has released poll->lock and
+    // the syscall its fd references (exiting from inside the wait closed the
+    // fds while poll->lock was held: a self-deadlock).
+    bool idle_exit;
     // Per-thread pipe for futex_wait wakeup (reused across calls to avoid
     // pipe creation overhead in Go runtime spin loops)
     int futex_pipe[2]; // [0]=read, [1]=write; -1 if not yet created
