@@ -18,6 +18,10 @@
 #include "kernel/vdso.h"
 #include "emu/interrupt.h"
 
+// the guest's page, not the host's: a system header that redefines it breaks
+// every page computation here (FIX-261212-14: cache maintenance ran over 16K)
+_Static_assert(PAGE_SIZE == (1 << PAGE_BITS), "PAGE_SIZE must be the guest page size");
+
 // ---- Hypervisor.framework, looked up at run time: nothing to link
 #define HV_FUNCS(X) X(hv_vm_create) X(hv_vm_map) X(hv_vm_unmap) X(hv_vcpu_create) X(hv_vcpu_destroy) \
     X(hv_vcpu_run) X(hv_vcpus_exit) X(hv_vcpu_get_reg) X(hv_vcpu_set_reg) X(hv_vcpu_get_sys_reg) \

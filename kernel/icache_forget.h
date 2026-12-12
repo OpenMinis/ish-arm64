@@ -1,6 +1,6 @@
 #ifndef KERNEL_ICACHE_FORGET_H
 #define KERNEL_ICACHE_FORGET_H
-// The instruction caches forget [p, p + len) (within one host page), through
+// The instruction caches forget [p, p + len), through
 // the host's own mapping of it (macOS). kernel/hvf.c, and
 // tests/regress/host_icache_forget.c, which runs it on the host.
 //
@@ -15,12 +15,17 @@
 // write lock, so what is put back is still right. 1 if it was opened, 0 if
 // not (readable already, or nothing mapped there: nothing cached through it
 // either), -1 if it could not be opened (then nothing was done).
+// The mach headers define PAGE_SIZE as the host's page size (16K); ish's own
+// (emu/mmu.h, 4K) must survive them in whoever includes this.
+#pragma push_macro("PAGE_SIZE")
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#pragma pop_macro("PAGE_SIZE")
 #include <stdint.h>
 
-static inline int icache_forget(char *p, size_t len) {
+// One host page's part of the range: [p, p + len) lies in a single host page.
+static inline int icache_forget_host_page(char *p, size_t len) {
     mach_vm_size_t host_page = vm_page_size;
     mach_vm_address_t hp = (mach_vm_address_t) (uintptr_t) p & ~(host_page - 1);
     mach_vm_address_t at = hp;
@@ -41,6 +46,25 @@ static inline int icache_forget(char *p, size_t len) {
     sys_icache_invalidate(p, len);
     mach_vm_protect(mach_task_self(), hp, host_page, FALSE, info.protection);
     return 1;
+}
+
+// [p, p + len), host page by host page: each is open or closed on its own.
+// 1 if any was opened, -1 if any could not be, else 0.
+static inline int icache_forget(char *p, size_t len) {
+    int ret = 0;
+    uintptr_t host_page = vm_page_size;
+    while (len > 0) {
+        uintptr_t end = ((uintptr_t) p & ~(host_page - 1)) + host_page;
+        size_t n = end - (uintptr_t) p < len ? end - (uintptr_t) p : len;
+        int r = icache_forget_host_page(p, n);
+        if (r < 0)
+            ret = -1;
+        else if (r > 0 && ret == 0)
+            ret = 1;
+        p += n;
+        len -= n;
+    }
+    return ret;
 }
 
 #endif

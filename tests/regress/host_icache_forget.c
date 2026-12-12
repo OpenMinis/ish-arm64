@@ -54,6 +54,16 @@ int main(void) {
     CHECK(icache_forget(open_page, 4096) == 0, "a readable page is invalidated as it is");
     CHECK(prot_of(open_page) == (VM_PROT_READ | VM_PROT_WRITE), "and keeps its protection");
 
+    // the second crash: a range starting in a readable host page and running
+    // into a closed one (16K from a 4K-aligned address)
+    char *two = mmap(NULL, 2 * vm_page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    memset(two, 0, vm_page_size);
+    mprotect(two + vm_page_size, vm_page_size, PROT_NONE);
+    CHECK(icache_forget(two + vm_page_size - 4096, vm_page_size) == 1,
+          "a range running into a closed host page opens only that one");
+    CHECK(prot_of(two) == (VM_PROT_READ | VM_PROT_WRITE) && prot_of(two + vm_page_size) == VM_PROT_NONE,
+          "and both keep their protection");
+
     munmap(res, size);
     CHECK(icache_forget(p, 4096) == 0, "an unmapped page is skipped");
 
