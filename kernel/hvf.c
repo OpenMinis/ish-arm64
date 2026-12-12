@@ -78,7 +78,7 @@ static unsigned asid_nfree;
 static uint64_t ttbr1, mm_ids;
 
 static _Atomic uint64_t st_runs, st_sys, st_faults, st_fault_slow, st_s2, st_flush, st_kick, st_mrs, st_blocks, st_datamaps,
-    st_copies, st_sync, st_icache_opened;
+    st_copies, st_sync, st_icache_opened, st_code_writes;
 // for hvf_describe()
 static hv_return_t vm_error;
 static _Atomic int64_t vcpus_live, mms_live;
@@ -332,10 +332,11 @@ size_t hvf_describe(char *buf, size_t size) {
                   "address spaces: %lld in use, %llu made, %llu refused (those run in the JIT)\n"
                   "exits: %llu runs, %llu syscalls, %llu faults (%llu to the kernel), %llu kicks, %llu stage-2\n"
                   "tlb: %llu flushes on entry, %llu synchronous\n"
-                  "memory: %llu 2MB window blocks mapped, %llu data objects (%llu copied), %llu closed pages opened for cache maintenance\n",
+                  "memory: %llu 2MB window blocks mapped, %llu data objects (%llu copied), %llu closed pages opened for cache maintenance\n"
+                  "code: %llu stores to pages threads in the JIT compiled\n",
                   (long long) vcpus_live, vcpus_made, vcpus_refused, (long long) mms_live, mms_made, mms_refused,
                   st_runs, st_sys, st_faults, st_fault_slow, st_kick, st_s2, st_flush, st_sync, st_blocks, st_datamaps,
-                  st_copies, st_icache_opened);
+                  st_copies, st_icache_opened, st_code_writes);
     return (size_t) n < size ? (size_t) n : size - 1;
 }
 
@@ -344,7 +345,14 @@ static struct hvf_thread *thread_get(void) {
         return self_t;
     if (no_vcpu)
         return NULL;
-    struct hvf_thread *t = calloc(1, sizeof(*t));
+    // ISH_HVF_VCPUS=n: at most n vCPUs, so threads beyond them run in the JIT
+    // alongside the VM (tests the mixed case without 64 threads)
+    static int cap = -1;
+    if (cap < 0) {
+        const char *c = getenv("ISH_HVF_VCPUS");
+        cap = c != NULL && atoi(c) > 0 ? atoi(c) : 0;
+    }
+    struct hvf_thread *t = cap && vcpus_live >= cap ? NULL : calloc(1, sizeof(*t));
     hv_return_t r = t == NULL ? HV_NO_RESOURCES : HV(hv_vcpu_create)(&t->vcpu, &t->exit, NULL);
     if (r != HV_SUCCESS) {
         // at most so many per VM: this thread runs guest code the other way
@@ -713,7 +721,10 @@ static bool put_page(struct hvf_mm *m, struct mem *mem, page_t page, struct pt_e
     if (pte == NULL)
         return false;
     exec = exec || (e->flags & P_EXEC) || (*pte != 0 && !(*pte & D_UXN));
-    uint64_t d = (ipa & D_ADDR) | USER_PAGE | (P_WRITABLE(e->flags) ? 0 : D_RO) | (exec ? 0 : D_UXN);
+    // a page threads in the JIT compiled code from (P_CODE) is read-only
+    // here too: a store comes to fault_in, which drops the compiled blocks
+    bool rw = P_WRITABLE(e->flags) && !(e->flags & P_CODE);
+    uint64_t d = (ipa & D_ADDR) | USER_PAGE | (rw ? 0 : D_RO) | (exec ? 0 : D_UXN);
     if (*pte == d)
         return true;
     if (exec && (*pte == 0 || (*pte & D_UXN)) && e->data->data != vdso_data)
@@ -734,6 +745,13 @@ static int fault_in(struct hvf_mm *m, struct mem *mem, uint64_t va, bool write, 
     int ok = 0;
     read_wrlock(&mem->lock);
     struct pt_entry *e = mem_pt(mem, page);
+    if (e != NULL && write && P_WRITABLE(e->flags) && (e->flags & P_CODE)) {
+        // a store to code threads in the JIT compiled (more threads than
+        // vCPUs): as theirs would, through mem_ptr(), which drops the blocks
+        // and the page's P_CODE (FIX-261212-14)
+        mem_ptr(mem, (addr_t) page << PAGE_BITS, MEM_WRITE);
+        st_code_writes++;
+    }
     if (e != NULL && (!write || P_WRITABLE(e->flags))) {
         pthread_mutex_lock(&m->lock);
         pthread_mutex_lock(&g_lock);

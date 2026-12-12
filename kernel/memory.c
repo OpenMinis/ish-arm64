@@ -2639,6 +2639,11 @@ int mmu_mark_code_page(struct mmu *mmu, page_t page) {
 #if ISH_SBA
     sba_invalidate(mem, page, 1);
 #endif
+#if ISH_HVF
+    // threads in the VM (when there are more threads than vCPUs) map it
+    // again, read-only (hvf.c put_page): their stores come to mem_ptr too
+    hvf_invalidate(mem, page, 1);
+#endif
     mem_changed_range(mem, page, 1);
     return 1;
 }
