@@ -19,6 +19,15 @@ void sockrestart_begin_listen(struct fd *sock) {
     unlock(&sockrestart_lock);
 }
 
+bool sockrestart_is_listening(struct fd *sock) {
+    if (sock->ops != &socket_fdops)
+        return false;
+    lock(&sockrestart_lock);
+    bool listening = !list_null(&sock->sockrestart.listen);
+    unlock(&sockrestart_lock);
+    return listening;
+}
+
 void sockrestart_end_listen(struct fd *sock) {
     if (sock->ops != &socket_fdops)
         return;

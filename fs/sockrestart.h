@@ -18,6 +18,8 @@ struct fd;
 
 void sockrestart_begin_listen(struct fd *sock);
 void sockrestart_end_listen(struct fd *sock);
+// Whether the socket has listen()ed (and is still open as a listener).
+bool sockrestart_is_listening(struct fd *sock);
 void sockrestart_begin_listen_wait(struct fd *sock);
 void sockrestart_end_listen_wait(struct fd *sock);
 bool sockrestart_should_restart_listen_wait(void);

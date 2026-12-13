@@ -20,6 +20,7 @@
 #include "fs/netfs.h"
 #include "fs/poll.h"
 #include "fs/proc.h"
+#include "fs/real.h"
 #include "fs/stat.h"
 #include "util/list.h"
 #include "util/sync.h"
@@ -548,7 +549,18 @@ struct netfs_file {
     // result). Held from open because the descriptor table may be locked by
     // the time a dying process closes this file.
     struct fd *err_fd;
+
+    // [FIX-261212-18] Open for writing: on staged_files, so a chmod of its
+    // path before the first upload (the server has no such file yet) can
+    // be kept here and applied after the upload instead of failing ENOENT.
+    struct list staged_link;
+    bool staged_listed;
+    uint64_t handle;    // the mount's, for matching a path to this file
+    int pending_mode;   // -1: none
 };
+
+static lock_t staged_lock = LOCK_INITIALIZER;
+static struct list staged_files = LIST_INITIALIZER(staged_files);
 
 extern const struct fd_ops netfs_fdops;
 
@@ -604,6 +616,15 @@ static int stage_flush(struct mount *mount, struct netfs_file *file) {
     file->expect = (struct netfs_host_expect) {
         .check = 1, .exists = 1, .size = out.size, .mtime_sec = out.mtime_sec, .mtime_nsec = out.mtime_nsec,
     };
+    // [FIX-261212-18] A mode set while the file existed only here.
+    lock(&staged_lock);
+    int mode = file->pending_mode;
+    file->pending_mode = -1;
+    unlock(&staged_lock);
+    if (mode >= 0 && ops.set_mode != NULL) {
+        int merr = from_host(ops.set_mode(mount_data(mount)->handle, file->path, budget_key(), (uint32_t) mode));
+        NETFS_TRACE("put %s: pending mode %o -> %d", file->path, mode, merr);
+    }
     return 0;
 }
 
@@ -712,6 +733,7 @@ static struct fd *netfs_open_for_write(struct mount *mount, const char *path, in
     if (file == NULL)
         return ERR_PTR(_ENOMEM);
     file->stage_fd = -1;
+    file->pending_mode = -1;
     file->writable = true;
     file->accmode = flags & O_ACCMODE_;
     strncpy(file->path, path, sizeof(file->path) - 1);
@@ -783,6 +805,11 @@ static struct fd *netfs_open_for_write(struct mount *mount, const char *path, in
         goto fail;
     }
     fd->fs_data = file;
+    file->handle = mount_data(mount)->handle;
+    lock(&staged_lock);
+    list_add_tail(&staged_files, &file->staged_link);
+    file->staged_listed = true;
+    unlock(&staged_lock);
     fd->inode = inode_get(mount, path_ino(path));
     if (fd->inode == NULL) {
         fd_close(fd);
@@ -800,10 +827,35 @@ fail:
     return ERR_PTR(err);
 }
 
+// [FIX-261212-18] A file created and still open here (not uploaded yet):
+// its attributes as the open file has them. False when there is none.
+static bool staged_attr(struct mount *mount, const char *path, struct netfs_host_attr *attr) {
+    bool found = false;
+    uint64_t handle = mount_data(mount)->handle;
+    lock(&staged_lock);
+    struct netfs_file *f;
+    list_for_each_entry(&staged_files, f, staged_link) {
+        if (f->handle == handle && f->stage_fd >= 0 && strcmp(f->path, path) == 0) {
+            *attr = f->attr;
+            int64_t size = stage_size(f);
+            if (size >= 0)
+                attr->size = (uint64_t) size;
+            found = true;
+            break;
+        }
+    }
+    unlock(&staged_lock);
+    return found;
+}
+
 static int netfs_fs_stat(struct mount *mount, const char *path, struct statbuf *stat) {
     settle_path(mount, path);
     struct netfs_host_attr attr;
     int err = host_stat(mount, path, &attr);
+    // [FIX-261212-18] stat (chmod's first step, ls) of a new file another
+    // descriptor is still writing: it exists for this guest already.
+    if (err == _ENOENT && staged_attr(mount, path, &attr))
+        err = 0;
     if (err < 0)
         return err;
     fill_stat(mount, path, &attr, mount_writable(mount), stat);
@@ -982,6 +1034,23 @@ static int netfs_set_mode(struct mount *mount, const char *path, mode_t_ mode) {
         return 0;
     struct netfs_host_attr attr;
     int err = host_stat(mount, path, &attr);
+    if (err == _ENOENT) {
+        // [FIX-261212-18] Created and still open, not uploaded yet: keep
+        // the mode on the open file; stage_flush applies it after the put.
+        bool kept = false;
+        uint64_t handle = mount_data(mount)->handle;
+        lock(&staged_lock);
+        struct netfs_file *f;
+        list_for_each_entry(&staged_files, f, staged_link) {
+            if (f->handle == handle && f->stage_fd >= 0 && strcmp(f->path, path) == 0) {
+                f->pending_mode = (int) (mode & 07777);
+                kept = true;
+            }
+        }
+        unlock(&staged_lock);
+        if (kept)
+            return 0;
+    }
     if (err < 0)
         return err;
     if (attr.is_dir)
@@ -1041,6 +1110,21 @@ static int netfs_fs_mknod(struct mount *mount, const char *UNUSED(p), mode_t_ UN
     return mount_writable(mount) ? _EPERM : _EROFS;
 }
 
+// [FIX-261212-18] flock: there is no host file to lock, so a proxy file on
+// this host stands for mount source + path (realfs_flock_keyed). Processes
+// of this guest (and other ish processes on this computer) exclude each
+// other; a lock does not reach the phone or another computer - WebDAV has
+// no locks this mount uses. Before this, flock answered EBADF (the kernel's
+// answer for a file system without .flock), which broke tools that lock.
+static int netfs_fs_flock(struct fd *fd, int operation) {
+    struct netfs_file *file = fd->fs_data;
+    if (file == NULL || fd->mount == NULL)
+        return _EBADF;
+    char key[MAX_PATH * 2 + 16];
+    snprintf(key, sizeof(key), "netfs\n%s\n%s", fd->mount->source ? fd->mount->source : "", file->path);
+    return realfs_flock_keyed(fd, key, operation);
+}
+
 const struct fs_ops netfs = {
     .name = "netfs", .magic = NETFS_MAGIC,
     .mount = netfs_fs_mount,
@@ -1062,6 +1146,7 @@ const struct fs_ops netfs = {
     .fsetattr = netfs_fs_fsetattr,
     .utime = netfs_fs_utime,
     .getpath = netfs_fs_getpath,
+    .flock = netfs_fs_flock,
 };
 
 // MARK: - fd_ops
@@ -1252,6 +1337,13 @@ static int netfs_close(struct fd *fd) {
     if (file->err_fd != NULL)
         fd_close(file->err_fd);
     file->err_fd = NULL;
+    if (file->staged_listed) {
+        lock(&staged_lock);
+        list_remove(&file->staged_link);
+        file->staged_listed = false;
+        unlock(&staged_lock);
+    }
+    realfs_flock_proxy_close(fd);
     stage_close(file);
     if (file->entries != NULL) {
         struct netfs_host_ops ops;

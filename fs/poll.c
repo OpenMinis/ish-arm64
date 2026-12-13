@@ -660,7 +660,18 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
             //   - pid 1 (init): legitimately idles, killing halts the system
             //   - processes with a controlling TTY: interactive shells idle
             //     waiting for user input and must not be killed
-            if (current->pid != 1 && current->group->tty == NULL) {
+            //   - a wait on a listening socket: a server idles until a
+            //     client comes (adb's server, `python3 -m http.server`).
+            //     Ending it left a port nobody answers, and every later
+            //     client hung on it (MinisApp FIX-261212-19).
+            bool serving = false;
+            list_for_each_entry(&poll_->poll_fds, poll_fd, fds) {
+                if (sockrestart_is_listening(poll_fd->fd)) {
+                    serving = true;
+                    break;
+                }
+            }
+            if (!serving && current->pid != 1 && current->group->tty == NULL) {
                 // the clock the progress marks are taken with
                 uint64_t now_ns = coarse_now_ns();
                 uint64_t last = atomic_load_explicit(
@@ -686,7 +697,14 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
                         if (ish_exec_trace())
                             printk("SAFETY-VALVE[poll]: pid=%d idle %llds, %d threads → exit_group\n",
                                    current->pid, (long long)idle_s, thread_count);
-                        do_exit_group(0);
+                        // Not from here: poll->lock is held, and the exit
+                        // closes this set's member fds, whose cleanup takes
+                        // poll->lock - the thread waited on itself forever,
+                        // its fds (a listening port) never closed. The
+                        // syscall return does it (kernel/calls.c).
+                        current->idle_exit = true;
+                        res = _EINTR;
+                        break;
                     }
                 }
             }
