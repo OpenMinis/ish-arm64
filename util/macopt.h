@@ -26,8 +26,9 @@
 // ISH_JIT_FLUSH: the JIT code region starts over once it is full (asbestos.c
 // world_enter/leave, jit_region_reset()) -- wherever ISH_OPT is, and on iOS,
 // whose 120 MB region otherwise fills in a long session and leaves everything
-// compiled after that to the gadgets until the app is restarted.
-#if ISH_OPT || (defined(__APPLE__) && TARGET_OS_IPHONE)
+// compiled after that to the gadgets until the app is restarted. Not in an
+// AOT-only build (ISH_JIT_NO_EMIT): it has no region to fill.
+#if ISH_OPT || (defined(__APPLE__) && TARGET_OS_IPHONE && !defined(ISH_JIT_NO_EMIT))
 #define ISH_JIT_FLUSH 1
 #else
 #define ISH_JIT_FLUSH 0
