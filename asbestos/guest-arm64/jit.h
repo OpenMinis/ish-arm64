@@ -108,6 +108,18 @@ bool jit_enabled(void);
 // running guest code.
 void jit_exec_ready(void);
 
+// [FEAT-261213-04] iOS 26+ with a debugger attached at launch: have it
+// prepare the code region now (StikDebug universal protocol), before the
+// translator starts. Defined only in iOS builds with the runtime JIT. Call it
+// early, with CS_DEBUGGED and P_TRACED set, once.
+bool jit_prepare_debugger_region(void);
+const char *jit_prepare_note(void);
+
+// -1: the translator has not started yet; 0: it runs without a code region
+// (jit_exec_note() says why); 1: it translates into a code region.
+int jit_code_region_state(void);
+const char *jit_exec_note(void);
+
 // The code region filled up: once no thread runs guest code, every block
 // of every address space goes (asbestos.c) and jit_region_reset() starts the
 // region and the translation registry over.

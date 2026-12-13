@@ -390,7 +390,7 @@ static void fiber_block_free(struct asbestos *asbestos, struct fiber_block *bloc
 static void fiber_free_jetsam(struct asbestos *asbestos);
 static void fiber_resize_hash(struct asbestos *asbestos, size_t new_size);
 
-#if defined(ISH_JIT) && ISH_OPT
+#if defined(ISH_JIT) && ISH_JIT_FLUSH
 #include <pthread.h>
 #include <unistd.h>
 // ---- flushing the JIT code region (jit_flush_pending())
@@ -457,7 +457,7 @@ static void world_leave(void) {
 struct asbestos *asbestos_new(struct mmu *mmu) {
     struct asbestos *asbestos = calloc(1, sizeof(struct asbestos));
     asbestos->mmu = mmu;
-#if defined(ISH_JIT) && ISH_OPT
+#if defined(ISH_JIT) && ISH_JIT_FLUSH
     pthread_mutex_lock(&all_asbestos_lock);
     list_add(&all_asbestos, &asbestos->all_link);
     pthread_mutex_unlock(&all_asbestos_lock);
@@ -477,7 +477,7 @@ static void vm_mmu_gone(struct mmu *mmu);   // guest-x86_64/vm.c
 #endif
 
 void asbestos_free(struct asbestos *asbestos) {
-#if defined(ISH_JIT) && ISH_OPT
+#if defined(ISH_JIT) && ISH_JIT_FLUSH
     pthread_mutex_lock(&all_asbestos_lock);
     list_remove(&asbestos->all_link);
     pthread_mutex_unlock(&all_asbestos_lock);
@@ -1683,7 +1683,7 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     // and by context switches / signal delivery.
 #endif
     struct asbestos *asbestos = cpu->mmu->asbestos;
-#if defined(ISH_JIT) && ISH_OPT
+#if defined(ISH_JIT) && ISH_JIT_FLUSH
     world_enter();
 #endif
     __atomic_add_fetch(&asbestos->active_threads, 1, __ATOMIC_RELAXED);
@@ -1706,7 +1706,7 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
 #endif
     cpu->trapno = interrupt;
     __atomic_sub_fetch(&asbestos->active_threads, 1, __ATOMIC_RELAXED);
-#if defined(ISH_JIT) && ISH_OPT
+#if defined(ISH_JIT) && ISH_JIT_FLUSH
     world_leave();
 #endif
 

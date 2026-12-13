@@ -23,6 +23,15 @@
 #else
 #define ISH_OPT 0
 #endif
+// ISH_JIT_FLUSH: the JIT code region starts over once it is full (asbestos.c
+// world_enter/leave, jit_region_reset()) -- wherever ISH_OPT is, and on iOS,
+// whose 120 MB region otherwise fills in a long session and leaves everything
+// compiled after that to the gadgets until the app is restarted.
+#if ISH_OPT || (defined(__APPLE__) && TARGET_OS_IPHONE)
+#define ISH_JIT_FLUSH 1
+#else
+#define ISH_JIT_FLUSH 0
+#endif
 // the shadow window (kernel/sba.h) is for the ARM64 guest, on macOS and on
 // Linux arm64 hosts
 #if ISH_OPT && defined(GUEST_ARM64)

@@ -13,7 +13,7 @@
 struct asbestos {
     // there is one asbestos per address space
     struct mmu *mmu;
-#if defined(ISH_JIT) && ISH_OPT
+#if defined(ISH_JIT) && ISH_JIT_FLUSH
     struct list all_link;   // every asbestos, for a flush of the JIT code region
 #endif
     size_t mem_used;

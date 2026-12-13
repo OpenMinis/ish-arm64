@@ -88,7 +88,9 @@ static bool fastmem;      // ISH_FASTMEM=0 turns off: the window's alias faults 
 // there (code faulted in through two views, a system call per icache flush).
 // Linux too: 300 fork+exec of /bin/true take 357 ms instead of 530, with
 // CoreMark unchanged (15.1k against 15.0k).
-#if defined(_WIN32) || defined(__linux__)
+// iOS too: with 1 the 120 MB region filled in one round of shell tests, with
+// 16 that round used about 60 MB (OpenMinis group report, iOS 27.3).
+#if defined(_WIN32) || defined(__linux__) || (defined(__APPLE__) && !TARGET_OS_OSX)
 static unsigned hot_after = 16;
 #else
 static unsigned hot_after = 1;
@@ -142,6 +144,148 @@ static bool dual_map;
 static _Atomic size_t region_used;
 static _Atomic bool region_full;   // an allocation failed: what came after runs as gadgets
 
+#if defined(__APPLE__) && !TARGET_OS_OSX && !defined(ISH_JIT_NO_EMIT)
+// ---------------------------------------------------------------- iOS 26+: a region the debugger prepares
+//
+// [FEAT-261213-04] On devices with TXM (A15 and later, iOS 26 and later) a
+// debugger attached at launch is no longer enough: an executable mapping the
+// app makes itself is killed the first time it runs. The executable view
+// must be the original mapping and be prepared by the debugger, and only then
+// may the writable alias be made. The handshake is the StikDebug "universal"
+// protocol (StikJIT INTEGRATION.md): brk #0xf00d with x16 = 1 prepares
+// x0/x1 (the address comes back in x0), x16 = 0 detaches. It must happen
+// early in the launch (jit_prepare_debugger_region(), from the app), before
+// the other runtimes start sending signals: every signal stops a traced
+// process and the enabler's script gives up. map_dual() then takes this
+// region instead of making one. The same order SwiptermKit uses
+// (VMM/cpu/cpu_jit_memory.c); verified on an iPhone 17 Pro, iOS 27.3, by a
+// patched 1.17 build (OpenMinis group, 2026-12-12).
+#include <setjmp.h>
+#include <signal.h>
+
+#define JIT26_BRK 0xD43E01A0u   // brk #0xf00d
+static uint8_t *prep_rx, *prep_rw;
+static const char *prep_note = "not tried";
+
+__attribute__((naked, noinline)) static void *jit26_prepare(__attribute__((unused)) void *address,
+                                                          __attribute__((unused)) size_t length) {
+    __asm__("mov x16, #1\n"
+            "brk #0xf00d\n"
+            "ret\n");
+}
+
+__attribute__((naked, noinline)) static void jit26_detach(void) {
+    __asm__("mov x16, #0\n"
+            "brk #0xf00d\n"
+            "ret\n");
+}
+
+// No debugger took the trap (it detached already, or none was there): step
+// over it with x0 = 0, which reads as "not prepared". Any other SIGTRAP is
+// not ours: the default action again, and the trap repeats into it.
+static void jit26_trap(int sig, siginfo_t *info, void *uc) {
+    (void) info;
+    arm_thread_state64_t *st = &((ucontext_t *) uc)->uc_mcontext->__ss;
+    uintptr_t pc = (uintptr_t) arm_thread_state64_get_pc(*st);
+    if (*(const uint32_t *) pc != JIT26_BRK) {
+        struct sigaction dfl = {.sa_handler = SIG_DFL};
+        sigaction(sig, &dfl, NULL);
+        return;
+    }
+    st->__x[0] = 0;
+    arm_thread_state64_set_pc_fptr(*st, (void *) (pc + 4));
+}
+
+static sigjmp_buf probe_jmp;
+static void probe_fault(int sig) {
+    siglongjmp(probe_jmp, sig);
+}
+
+// Write `mov w0, #0x5a17; ret` through the writable view and run it from the
+// executable one. A spot check of the first and last page, not of every page.
+static bool probe_page(uint8_t *rx, uint8_t *rw) {
+    static const uint32_t stub[2] = {0x52800000u | (0x5A17u << 5), 0xD65F03C0u};
+    memcpy(rw, stub, sizeof(stub));
+    sys_icache_invalidate(rx, sizeof(stub));
+    if (sigsetjmp(probe_jmp, 1))
+        return false;
+    return ((uint32_t (*)(void)) (void *) rx)() == 0x5A17;
+}
+
+static bool probe_region(uint8_t *rx, uint8_t *rw, size_t size) {
+    static const int sigs[] = {SIGBUS, SIGSEGV, SIGILL, SIGTRAP};
+    struct sigaction saved[4], act = {.sa_handler = probe_fault, .sa_flags = SA_NODEFER};
+    for (int i = 0; i < 4; i++)
+        sigaction(sigs[i], &act, &saved[i]);
+    size_t last = size - 16384;
+    bool ok = probe_page(rx, rw) && probe_page(rx + last, rw + last);
+    for (int i = 0; i < 4; i++)
+        sigaction(sigs[i], &saved[i], NULL);
+    memset(rw, 0, 16);
+    memset(rw + last, 0, 16);
+    return ok;
+}
+
+// Call only with a debugger attached (CS_DEBUGGED and P_TRACED): a brk with
+// nothing to take it is skipped by the handler, but a debugger that does not
+// run a script for the protocol stops the app at it. Once, before the first
+// guest block. Returns whether the region is ready; jit_prepare_note() says
+// why not.
+bool jit_prepare_debugger_region(void) {
+    if (prep_rx)
+        return true;
+    mach_port_t task = mach_task_self();
+    vm_address_t rx = 0, rw = 0;
+    if (vm_allocate(task, &rx, REGION_SIZE, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+        prep_note = "the code region could not be allocated";
+        return false;
+    }
+    if (mprotect((void *) rx, REGION_SIZE, PROT_READ | PROT_EXEC) != 0) {
+        prep_note = "the code region could not be made executable";
+        vm_deallocate(task, rx, REGION_SIZE);
+        return false;
+    }
+    struct sigaction saved, act = {.sa_sigaction = jit26_trap, .sa_flags = SA_SIGINFO};
+    sigaction(SIGTRAP, &act, &saved);
+    bool prepared = jit26_prepare((void *) rx, REGION_SIZE) == (void *) rx;
+    bool aliased = false;
+    if (prepared) {
+        // The writable alias, before the detach (the protocol's order).
+        vm_prot_t cur, max;
+        aliased = vm_remap(task, &rw, REGION_SIZE, 0, VM_FLAGS_ANYWHERE, task, rx, false, &cur, &max,
+                           VM_INHERIT_NONE) == KERN_SUCCESS
+            && mprotect((void *) rw, REGION_SIZE, PROT_READ | PROT_WRITE) == 0;
+    }
+    jit26_detach();
+    sigaction(SIGTRAP, &saved, NULL);
+    if (!prepared || !aliased) {
+        prep_note = !prepared ? "the JIT enabler did not prepare the code region (no script for the iOS 26 protocol)"
+                              : "the writable view of the prepared region could not be made";
+        if (rw)
+            vm_deallocate(task, rw, REGION_SIZE);
+        vm_deallocate(task, rx, REGION_SIZE);
+        return false;
+    }
+    // Keep the pages resident, as the run verified on iOS 27.3 did.
+    (void) mlock((void *) rw, REGION_SIZE);
+    if (!probe_region((uint8_t *) rx, (uint8_t *) rw, REGION_SIZE)) {
+        prep_note = "the prepared region did not run the test code";
+        munlock((void *) rw, REGION_SIZE);
+        vm_deallocate(task, rw, REGION_SIZE);
+        vm_deallocate(task, rx, REGION_SIZE);
+        return false;
+    }
+    prep_rx = (uint8_t *) rx;
+    prep_rw = (uint8_t *) rw;
+    prep_note = "prepared by the debugger";
+    return true;
+}
+
+const char *jit_prepare_note(void) {
+    return prep_note;
+}
+#endif
+
 #ifndef ISH_JIT_NO_EMIT   // AOT-only builds never map executable memory
 static bool map_dual(void) {
 #ifdef _WIN32
@@ -176,6 +320,14 @@ static bool map_dual(void) {
     dual_map = true;
     return true;
 #else
+#if !TARGET_OS_OSX
+    if (prep_rx) {   // iOS 26+: the debugger prepared it at launch
+        region = prep_rx;
+        rw_delta = prep_rw - prep_rx;
+        dual_map = true;
+        return true;
+    }
+#endif
     void *rw = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (rw == MAP_FAILED)
         return false;
@@ -275,6 +427,10 @@ static bool jit_exec_permitted(void) {
         emit_note = "not requested by the app (ISH_JIT_EMIT)";
         return false;
     }
+    if (prep_rx) {
+        emit_note = "debugger attached, code region prepared at launch (iOS 26 protocol)";
+        return true;
+    }
     if (has_true_entitlement(JIT_CS_OPS_DER_ENTITLEMENTS_BLOB, "dynamic-codesigning")
         || has_true_entitlement(JIT_CS_OPS_ENTITLEMENTS_BLOB, "dynamic-codesigning")) {
         emit_note = "dynamic-codesigning entitlement";
@@ -326,7 +482,7 @@ static bool region_commit(size_t end) {
 }
 #endif
 
-#if ISH_OPT
+#if ISH_JIT_FLUSH
 static size_t region_start;           // what the stubs take, kept by a flush
 static _Atomic bool flush_wanted;       // full: start over once no guest code runs
 static _Atomic unsigned region_flushes;
@@ -3043,7 +3199,7 @@ static uint64_t *mod_blocks, *mod_hits, *mod_moved;   // per module: blocks tran
                                                      // of which from an image of another version
 static unsigned mod_next_cap;
 
-#if ISH_OPT
+#if ISH_JIT_FLUSH
 // Every block is gone (asbestos.c, no thread in guest code): forget every
 // translation and start the region over.
 void jit_region_reset(void) {
@@ -3066,8 +3222,10 @@ void jit_region_reset(void) {
     pthread_mutex_unlock(&loopmap_lock);
     region_used = region_start;
     region_full = false;
+#if ISH_OPT
     if (fm_shadow)
         mmap(fm_shadow, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+#endif
     atomic_fetch_add(&region_flushes, 1);
     atomic_store_explicit(&flush_wanted, false, memory_order_release);
 }
@@ -4295,7 +4453,7 @@ size_t jit_describe(char *buf, size_t size) {
     OUT("executable memory: %s\n", emit_note);
 #endif
     if (jit_on && !aot_only)
-#if ISH_OPT
+#if ISH_JIT_FLUSH
         OUT("code region: %.1f of %u MB used%s, started over %u times\n",
             (region_full ? REGION_SIZE : (size_t) region_used) / 1048576.0, REGION_SIZE >> 20,
             region_full ? " (full: blocks compiled since run as gadgets)" : "", region_flushes);
@@ -4389,7 +4547,24 @@ void jit_report(void) {
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 
+static _Atomic bool init_ran;
+
+// -1: the translator has not started (no guest code ran yet); 0: no code
+// region, jit_exec_note() says why; 1: translating into a code region.
+int jit_code_region_state(void) {
+    return !atomic_load(&init_ran) ? -1 : region != NULL;
+}
+
+const char *jit_exec_note(void) {
+#ifndef ISH_JIT_NO_EMIT
+    return emit_note;
+#else
+    return "a build without the runtime JIT";
+#endif
+}
+
 static void jit_init(void) {
+    atomic_store(&init_ran, true);
     if (env_off("ISH_JIT"))
         return;
     // Without a code region (-Djit_emit=false, or no executable memory at
@@ -4469,7 +4644,7 @@ static void jit_init(void) {
         if (pic_on && n_pinned && !env_off("ISH_JIT_STUBS"))
             make_stubs();
         jit_exec_ready();
-#if ISH_OPT
+#if ISH_JIT_FLUSH
         region_start = region_used;
         const char *mb = getenv("ISH_JIT_REGION_MB");
         if (mb && atoi(mb) > 0 && ((size_t) atoi(mb) << 20) < REGION_SIZE)
