@@ -188,6 +188,22 @@ else
         status=1
     fi
 
+    # A thread in epoll_wait while another changes the set: the sockrestart
+    # listen-wait count stayed above 0 and left a freed task on a global list
+    # (codex on a Linux host: SIGSEGV; before the fix this hangs at exit).
+    echo
+    echo "########## epoll set changed under a waiter ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_poll_set_change" \
+            tests/regress/regress_poll_set_change.c; then
+        out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_poll_set_change 2>/dev/null; echo "rc=$?")
+        echo "$out" | grep -v '^rc='
+        echo "$out" | grep -q '^PASS' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+        rm -f "$GUEST_ROOT/tmp/regress_poll_set_change"
+    else
+        echo "failed to build regress_poll_set_change" >&2
+        status=1
+    fi
+
     # The 60 s idle safety valve leaves a listening server alone and ends
     # other idle waiters without wedging (FIX-261212-19: it exited with
     # poll->lock held). Takes over a minute.
