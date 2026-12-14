@@ -970,11 +970,18 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
         return client_f;
 
     if (sock->socket.domain == AF_LOCAL_) {
+        // [T-ish-unix-accept-token-deadlock] Read the token before taking
+        // peer_lock: the connecting side writes it with peer_lock held, so
+        // waiting for it under the lock deadlocked whenever accept() got to
+        // the read first (on Windows, where connect() only finishes once the
+        // server accepts, about a third of the time). The client writes the
+        // token and joins unix_pending_connects under one hold of the lock,
+        // so once the token is here the lock finds it listed.
+        uint64_t token;
+        ssize_t res = read(client, &token, sizeof(token));
         lock(&peer_lock);
         struct fd *client_fd = f_get(client_f);
         fill_cred(&client_fd->socket.unix_cred);
-        uint64_t token;
-        ssize_t res = read(client, &token, sizeof(token));
         struct fd *peer;
         if (res == sizeof(token)) {
             list_for_each_entry(&unix_pending_connects, peer, socket.unix_pending) {

@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -850,6 +851,68 @@ static void test_kill_gone_group(void) {
           "fork and wait still work after it");
 }
 
+// A nonblocking AF_UNIX connect: done when it returns, and every byte the
+// client sends reaches the server. Windows' said EINPROGRESS and then the
+// server's accept() ate the first 8 bytes; and accept() waited for the
+// client's pairing token holding the lock the client needs to send it.
+static void test_unix_nonblock_connect(void) {
+    section("nonblocking AF_UNIX connect and accept");
+    const char *path = "/tmp/regress_unix.sock";
+    unlink(path);
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    strcpy(a.sun_path, path);
+    check(s >= 0 && bind(s, (void *) &a, sizeof(a)) == 0 && listen(s, 8) == 0, "bind and listen");
+    char msg[148];
+    for (unsigned i = 0; i < sizeof(msg); i++)
+        msg[i] = (char) ('A' + i % 26);
+    int all_ok = 1, connected = 1;
+    for (int round = 0; round < 8; round++) {
+        pid_t c = fork();
+        if (c == 0) {
+            int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+            if (connect(fd, (void *) &a, sizeof(a)) != 0)
+                _exit(2);
+            fd_set w;
+            FD_ZERO(&w);
+            FD_SET(fd, &w);
+            select(fd + 1, NULL, &w, NULL, NULL);
+            _exit(send(fd, msg, sizeof(msg), MSG_NOSIGNAL) == (ssize_t) sizeof(msg) ? 0 : 3);
+        }
+        fd_set r;
+        FD_ZERO(&r);
+        FD_SET(s, &r);
+        struct timeval tv = {5, 0};
+        select(s + 1, &r, NULL, NULL, &tv);
+        int fd = accept4(s, NULL, NULL, SOCK_NONBLOCK);
+        char buf[512];
+        size_t got = 0;
+        for (int k = 0; fd >= 0 && k < 50 && got < sizeof(msg); k++) {
+            FD_ZERO(&r);
+            FD_SET(fd, &r);
+            struct timeval t2 = {0, 100000};
+            select(fd + 1, &r, NULL, NULL, &t2);
+            ssize_t n = recv(fd, buf + got, sizeof(buf) - got, 0);
+            if (n > 0)
+                got += (size_t) n;
+            else if (n == 0)
+                break;
+        }
+        int st = -1;
+        waitpid(c, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) == 2)
+            connected = 0;
+        if (got != sizeof(msg) || memcmp(buf, msg, sizeof(msg)) != 0)
+            all_ok = 0;
+        if (fd >= 0)
+            close(fd);
+    }
+    check(connected, "connect() on a nonblocking unix socket succeeds at once");
+    check(all_ok, "the server gets every byte, 8 rounds");
+    close(s);
+    unlink(path);
+}
+
 int main(int argc, char **argv) {
     // Optional extra path to check stat/fstat on, e.g. a fakefs mount point.
     const char *extra_path = argc > 1 ? argv[1] : NULL;
@@ -889,6 +952,7 @@ int main(int argc, char **argv) {
     test_pdeathsig();
     test_flock_layout();
     test_kill_gone_group();
+    test_unix_nonblock_connect();
 
     printf("\n================ RESULT ================\n");
     printf("  PASS: %d    FAIL: %d\n", pass, fail);

@@ -496,7 +496,13 @@ int px_connect(int fd, const void *addr, px_socklen_t len) {
     }
     if (d->type == SOCK_DGRAM)
         goto out;
-    if (d->flags & PX_O_NONBLOCK) {
+    // [T-ish-win-unix-connect-sync] A Linux AF_UNIX stream connect never
+    // says EINPROGRESS: it is done when it returns. Winsock's says it when
+    // the socket is nonblocking, and then fs/sock.c's sys_connect() did not
+    // send the token its accept() reads first: accept() ate the first 8
+    // bytes the client sent (codex's app-server daemon lost the start of
+    // its WebSocket upgrade, "Handshake not finished"). Wait for it here.
+    if ((d->flags & PX_O_NONBLOCK) && d->domain != 1 /* AF_UNIX */) {
         res = px_fail(EINPROGRESS);
         goto out;
     }
