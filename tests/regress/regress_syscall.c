@@ -23,6 +23,8 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -650,6 +652,62 @@ static void test_fdinfo_mountinfo(const char *file) {
     check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "no_new_privs is inherited by fork");
 }
 
+// Bun (claude) writes stdout with pwritev2(fd, iov, n, -1, RWF_NOWAIT):
+// offset -1 means "at the current position" and works on a pipe. On a 64-bit
+// guest iSH took the offset register as 32 bits, saw 0xffffffff, and
+// answered ESPIPE: `claude -p ... | cat` printed nothing. The same cut made
+// preadv/pwritev past 4 GiB land at the wrong place.
+// Raw calls the way Bun makes them: on a 64-bit kernel the offset is one
+// register and the "high" one is ignored (pass 0). musl's wrappers split the
+// offset into two halves, which happened to add up again under the bug.
+static long raw_pwritev2(int fd, const struct iovec *v, int n, long off, int flags) {
+    return syscall(SYS_pwritev2, fd, v, n, off, 0L, flags);
+}
+static long raw_preadv2(int fd, const struct iovec *v, int n, long off, int flags) {
+    return syscall(SYS_preadv2, fd, v, n, off, 0L, flags);
+}
+
+static void test_rw_v2_offsets(void) {
+    section("preadv2/pwritev2 at offset -1, preadv/pwritev past 4 GiB");
+    int p[2];
+    if (pipe(p) < 0) {
+        check(0, "setup: pipe");
+        return;
+    }
+    char out[] = "pong\n";
+    struct iovec wv = {out, 5};
+    check(raw_pwritev2(p[1], &wv, 1, -1, 0) == 5, "pwritev2(pipe, offset -1) writes");
+    check(raw_pwritev2(p[1], &wv, 1, -1, RWF_NOWAIT) == 5, "pwritev2(pipe, offset -1, RWF_NOWAIT) writes");
+    char in[16] = "";
+    struct iovec rv = {in, 10};
+    check(raw_preadv2(p[0], &rv, 1, -1, 0) == 10 && memcmp(in, "pong\npong\n", 10) == 0,
+          "preadv2(pipe, offset -1) reads both");
+    errno = 0;
+    check(syscall(SYS_pwritev, p[1], &wv, 1, 0L, 0L) < 0 && errno == ESPIPE,
+          "pwritev(pipe, offset 0) is still ESPIPE");
+    close(p[0]);
+    close(p[1]);
+
+    const char *f = "/tmp/regress_bigoff";
+    int fd = open(f, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) {
+        check(0, "setup: create the sparse file");
+        return;
+    }
+    long big = 5L << 30; // 5 GiB: above what 32 bits hold
+    struct iovec bw = {"far", 3};
+    check(syscall(SYS_pwritev, fd, &bw, 1, big, 0L) == 3, "pwritev at 5 GiB");
+    struct stat st;
+    fstat(fd, &st);
+    check(st.st_size == big + 3, "the file ends right after 5 GiB + 3");
+    char got[4] = "";
+    struct iovec br = {got, 3};
+    check(syscall(SYS_preadv, fd, &br, 1, big, 0L) == 3 && memcmp(got, "far", 3) == 0,
+          "preadv at 5 GiB reads it back");
+    close(fd);
+    unlink(f);
+}
+
 int main(int argc, char **argv) {
     // Optional extra path to check stat/fstat on, e.g. a fakefs mount point.
     const char *extra_path = argc > 1 ? argv[1] : NULL;
@@ -685,6 +743,7 @@ int main(int argc, char **argv) {
     test_unlink_directory();
     test_tcp_query_socket_options();
     test_fdinfo_mountinfo(file);
+    test_rw_v2_offsets();
 
     printf("\n================ RESULT ================\n");
     printf("  PASS: %d    FAIL: %d\n", pass, fail);
