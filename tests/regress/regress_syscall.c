@@ -823,6 +823,33 @@ static void test_flock_layout(void) {
     unlink(path);
 }
 
+// kill(-pgid) for a process group that is gone: iSH released pids_lock twice
+// on the way out. Linux and macOS got away with it; on Windows the lock was
+// left held by nobody and the next fork, exit or kill hung the whole guest
+// (codex kills its finished code-mode host's group).
+static void test_kill_gone_group(void) {
+    section("kill() of a process group that is gone");
+    pid_t c = fork();
+    if (c == 0) {
+        setpgid(0, 0);
+        _exit(0);
+    }
+    waitpid(c, NULL, 0);
+    int all_esrch = 1;
+    for (int i = 0; i < 3; i++) {
+        errno = 0;
+        if (kill(-c, SIGTERM) != -1 || errno != ESRCH)
+            all_esrch = 0;
+    }
+    check(all_esrch, "kill(-pgid) of a group that exited fails with ESRCH");
+    pid_t d = fork();
+    if (d == 0)
+        _exit(7);
+    int st = -1;
+    check(d > 0 && waitpid(d, &st, 0) == d && WIFEXITED(st) && WEXITSTATUS(st) == 7,
+          "fork and wait still work after it");
+}
+
 int main(int argc, char **argv) {
     // Optional extra path to check stat/fstat on, e.g. a fakefs mount point.
     const char *extra_path = argc > 1 ? argv[1] : NULL;
@@ -861,6 +888,7 @@ int main(int argc, char **argv) {
     test_rw_v2_offsets();
     test_pdeathsig();
     test_flock_layout();
+    test_kill_gone_group();
 
     printf("\n================ RESULT ================\n");
     printf("  PASS: %d    FAIL: %d\n", pass, fail);

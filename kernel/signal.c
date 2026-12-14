@@ -1577,12 +1577,16 @@ static int kill_process(struct task *task, dword_t sig) {
     return kill_task(sig == 0 ? task : process_signal_target(task, sig), sig);
 }
 
+// pids_lock is held, and do_kill releases it.
+// [T-ish-kill-group-double-unlock] A process group that no longer exists
+// used to unlock it here too, so do_kill unlocked it twice: harmless by luck
+// with pthread mutexes, but on Windows an SRW lock released twice stays
+// locked with no owner, and every fork, exit, kill and /proc read waited
+// forever (codex killing its finished code-mode host's group).
 static int kill_group(pid_t_ pgid, dword_t sig) {
     struct pid *pid = pid_get(pgid);
-    if (pid == NULL) {
-        unlock(&pids_lock);
+    if (pid == NULL)
         return _ESRCH;
-    }
     struct tgroup *tgroup;
     int err = _EPERM;
     list_for_each_entry(&pid->pgroup, tgroup, pgroup) {
