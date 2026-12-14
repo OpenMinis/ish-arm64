@@ -326,6 +326,7 @@ void task_run_current() {
         if (self->mem->mmu.fm_want && self->mem->mmu.fm_base == NULL)
             mem_window_migrate(self->mem);
 #endif
+        cpu_world_enter();   // [T-ish-jit-flush-deadlock] outside mem->lock
         read_wrlock_behind_writer(&self->mem->lock);
 #ifdef GUEST_64BIT
         tlb_attach(tlb, &self->mem->mmu);
@@ -336,6 +337,7 @@ void task_run_current() {
         tlb_detach(tlb);
 #endif
         read_wrunlock(&self->mem->lock);
+        cpu_world_leave();
         handle_interrupt(interrupt);
     }
 

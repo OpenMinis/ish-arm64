@@ -454,6 +454,30 @@ static void world_leave(void) {
 }
 #endif
 
+// [T-ish-jit-flush-deadlock] Run guest code "in the world" from outside the
+// address space's lock. task_run_current() enters before it read-locks
+// mem->lock and leaves after it unlocks it. Waiting at the door (a flush
+// pending) or for flush_lock while holding the read lock deadlocked: the
+// flusher waits for every thread in the world to leave, one of those waits
+// in mem_ptr() for the write lock, and the read lock is held by the threads
+// waiting for the flush. T3 Code's server filled the code region during
+// startup and hung there 3 times in 4.
+static __thread bool world_in;
+
+void cpu_world_enter(void) {
+#if defined(ISH_JIT) && ISH_JIT_FLUSH
+    world_enter();
+#endif
+    world_in = true;
+}
+
+void cpu_world_leave(void) {
+    world_in = false;
+#if defined(ISH_JIT) && ISH_JIT_FLUSH
+    world_leave();
+#endif
+}
+
 struct asbestos *asbestos_new(struct mmu *mmu) {
     struct asbestos *asbestos = calloc(1, sizeof(struct asbestos));
     asbestos->mmu = mmu;
@@ -1683,8 +1707,11 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     // and by context switches / signal delivery.
 #endif
     struct asbestos *asbestos = cpu->mmu->asbestos;
+    // the caller may have entered already, outside its lock (cpu_world_enter())
+    bool enter = !world_in;
 #if defined(ISH_JIT) && ISH_JIT_FLUSH
-    world_enter();
+    if (enter)
+        world_enter();
 #endif
     __atomic_add_fetch(&asbestos->active_threads, 1, __ATOMIC_RELAXED);
 #ifdef GUEST_X86_64
@@ -1707,7 +1734,10 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     cpu->trapno = interrupt;
     __atomic_sub_fetch(&asbestos->active_threads, 1, __ATOMIC_RELAXED);
 #if defined(ISH_JIT) && ISH_JIT_FLUSH
-    world_leave();
+    if (enter)
+        world_leave();
+#else
+    (void) enter;
 #endif
 
     lock(&asbestos->lock);

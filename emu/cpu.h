@@ -24,6 +24,12 @@
 struct cpu_state;
 struct tlb;
 int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb);
+// Count this thread in as running guest code before taking the address
+// space's lock, and out after letting go of it (the JIT code region's flush
+// waits for everyone out; asbestos/asbestos.c). cpu_run_to_interrupt() does
+// it itself when the caller didn't.
+void cpu_world_enter(void);
+void cpu_world_leave(void);
 void cpu_poke(struct cpu_state *cpu);
 
 #define CPU_OFFSET(field) offsetof(struct cpu_state, field)
