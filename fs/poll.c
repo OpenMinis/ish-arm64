@@ -967,18 +967,40 @@ static int rpe_events(struct real_poll_event *rpe) {
 
 // No epoll or kqueue: keep the interest set here and hand it to poll() (the
 // px layer's, which waits on sockets, pipes and stdin alike) on every wait.
-// Level-triggered only, so an edge-triggered real fd that stays ready is
-// reported again on the next wait instead of once.
+// poll() is level-triggered; edge-triggered registrations are emulated here.
+// [T-ish-px-poll-edge] Reported as is, a socket that stays writable (the
+// common case: tokio registers every socket EPOLLET for read and write)
+// woke every wait at once, and since a host event re-arms the guest-side
+// edge (poll_wait), the guest saw the same event again on every
+// epoll_wait: codex spun two threads at 100% CPU and never got anywhere.
+// So a bit is reported once and left out of the wait while it stays set,
+// and armed again when a check finds it clear. Linux also fires again when
+// more data arrives on an fd still readable, and a reader that got EAGAIN
+// just before new data came would otherwise wait forever (codex's code-mode
+// runtime did): a bit left out is armed again after PX_EDGE_SLICE_MS even if
+// still set. So a missed edge costs at most that long, and an fd nobody
+// reads wakes a waiter at most that often instead of on every wait.
 struct real_poll_set {
     pthread_mutex_t lock;
     struct real_poll_entry {
         int fd;
         int types;
         void *data;
+        bool edge;
+        int fired; // edge: bits reported and not yet seen clear
+        long long fired_ms; // when fired last grew
     } *entries;
     int count, capacity;
     int start; // round-robin start, so one busy fd cannot starve the rest
 };
+
+#define PX_EDGE_SLICE_MS 50
+
+static long long px_now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long) now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
 
 static int real_poll_init(struct real_poll *real) {
     real->fd = -1;
@@ -991,6 +1013,7 @@ static int real_poll_init(struct real_poll *real) {
 
 static int real_poll_update(struct real_poll *real, int fd, int types, void *data) {
     struct real_poll_set *set = real->set;
+    bool edge = (types & POLL_EDGETRIGGERED) != 0;
     types &= POLL_READ | POLL_PRI | POLL_WRITE | POLL_ERR | POLL_HUP;
     pthread_mutex_lock(&set->lock);
     int i;
@@ -1008,7 +1031,8 @@ static int real_poll_update(struct real_poll *real, int fd, int types, void *dat
             }
             set->count++;
         }
-        set->entries[i] = (struct real_poll_entry) {fd, types, data};
+        // a new or changed registration is armed again, as EPOLL_CTL_MOD is
+        set->entries[i] = (struct real_poll_entry) {fd, types, data, edge, 0, 0};
     }
     pthread_mutex_unlock(&set->lock);
     return 0;
@@ -1016,35 +1040,116 @@ static int real_poll_update(struct real_poll *real, int fd, int types, void *dat
 
 static int real_poll_wait(struct real_poll *real, struct real_poll_event *events, int max, struct timespec *timeout) {
     struct real_poll_set *set = real->set;
-    pthread_mutex_lock(&set->lock);
-    int n = set->count;
-    struct pollfd *pfds = malloc((n ? n : 1) * sizeof(*pfds));
-    void **datas = malloc((n ? n : 1) * sizeof(*datas));
-    for (int i = 0; i < n; i++) {
-        pfds[i] = (struct pollfd) {.fd = set->entries[i].fd, .events = set->entries[i].types};
-        datas[i] = set->entries[i].data;
-    }
-    int start = n ? set->start++ % n : 0;
-    pthread_mutex_unlock(&set->lock);
-
     int millis = -1;
     if (timeout != NULL)
         millis = timeout->tv_sec * 1000 + (timeout->tv_nsec + 999999) / 1000000;
-    int res = poll(pfds, n, millis);
-    if (res > 0) {
-        int out = 0;
-        for (int j = 0; j < n && out < max; j++) {
-            int i = (start + j) % n;
-            if (pfds[i].revents == 0)
-                continue;
-            events[out].data = datas[i];
-            events[out].events = pfds[i].revents;
-            out++;
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
+    struct pollfd *pfds = NULL;
+    void **datas = NULL;
+    int *idx = NULL;
+    int res;
+    while (true) {
+        pthread_mutex_lock(&set->lock);
+        int n = set->count;
+        pfds = realloc(pfds, (n ? n : 1) * sizeof(*pfds));
+        datas = realloc(datas, (n ? n : 1) * sizeof(*datas));
+        idx = realloc(idx, (n ? n : 1) * sizeof(*idx));
+        bool any_fired = false;
+        for (int i = 0; i < n; i++) {
+            pfds[i] = (struct pollfd) {.fd = set->entries[i].fd, .events = set->entries[i].types};
+            datas[i] = set->entries[i].data;
+            idx[i] = i;
+            any_fired |= set->entries[i].edge && set->entries[i].fired != 0;
         }
-        res = out;
+        int start = n ? set->start++ % n : 0;
+        pthread_mutex_unlock(&set->lock);
+
+        // Where a bit is held back, look at the state first: what has gone
+        // clear is armed again, and what is still set stays out of the wait.
+        int m = n;
+        if (any_fired) {
+            if (poll(pfds, n, 0) < 0) {
+                res = -1;
+                break;
+            }
+            m = 0;
+            long long now = px_now_ms();
+            pthread_mutex_lock(&set->lock);
+            for (int i = 0; i < n; i++) {
+                struct real_poll_entry *ent = i < set->count && set->entries[i].fd == pfds[i].fd ?
+                    &set->entries[i] : NULL;
+                short events = pfds[i].events;
+                if (ent != NULL && ent->edge) {
+                    ent->fired &= pfds[i].revents;
+                    if (now - ent->fired_ms >= PX_EDGE_SLICE_MS)
+                        ent->fired = 0;
+                    events &= ~ent->fired;
+                    // poll() always reports HUP and ERR: leave an fd whose
+                    // only news is a hangup already reported out entirely
+                    if (events == 0 || (ent->fired & (POLL_HUP | POLL_ERR)))
+                        continue;
+                }
+                pfds[m] = (struct pollfd) {.fd = pfds[i].fd, .events = events};
+                datas[m] = datas[i];
+                idx[m] = i;
+                m++;
+            }
+            pthread_mutex_unlock(&set->lock);
+            if (m > 0)
+                start %= m;
+        }
+
+        int wait = millis;
+        if (any_fired && (wait < 0 || wait > PX_EDGE_SLICE_MS))
+            wait = PX_EDGE_SLICE_MS;
+        res = poll(pfds, m, wait);
+        if (res < 0)
+            break;
+        if (res > 0) {
+            int out = 0;
+            long long now = px_now_ms();
+            pthread_mutex_lock(&set->lock);
+            for (int j = 0; j < m && out < max; j++) {
+                int i = (start + j) % m;
+                short revents = pfds[i].revents;
+                if (revents == 0)
+                    continue;
+                int k = idx[i];
+                if (k < set->count && set->entries[k].fd == pfds[i].fd && set->entries[k].edge) {
+                    revents &= ~set->entries[k].fired;
+                    if (revents == 0)
+                        continue;
+                    set->entries[k].fired |= revents;
+                    set->entries[k].fired_ms = now;
+                }
+                events[out].data = datas[i];
+                events[out].events = revents;
+                out++;
+            }
+            pthread_mutex_unlock(&set->lock);
+            res = out;
+            if (res > 0)
+                break;
+        }
+        if (millis >= 0) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long elapsed = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
+            if (elapsed >= millis) {
+                res = 0;
+                break;
+            }
+            millis -= elapsed;
+            t0 = now;
+        }
+        if (!any_fired && res == 0)
+            break; // a plain wait that timed out
     }
     free(pfds);
     free(datas);
+    free(idx);
     return res;
 }
 
