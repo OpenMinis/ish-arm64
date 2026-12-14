@@ -76,6 +76,11 @@ void sba_region_put(struct sba_region *r);
 // [start, start + pages) was unmapped: give back the host pages of the
 // shadow that hold no mapped page any more. mem write-locked.
 void sba_release(struct mem *mem, page_t start, pages_t pages);
+// MADV_DONTNEED on private anonymous pages of the window [start, start +
+// pages): they read as zero again and the whole host pages among them go
+// back to the system, instead of being zeroed in place (which keeps them,
+// and dirties pages never touched). mem write-locked.
+void sba_discard(struct mem *mem, page_t start, pages_t pages);
 // Native code must not use the window for these pages any more.
 void sba_invalidate(struct mem *mem, page_t start, pages_t pages);
 // fork: the child gets its own copy of each shadow page (host copy-on-write,

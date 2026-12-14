@@ -1442,6 +1442,90 @@ int pt_map_window(struct mem *mem, page_t start, pages_t pages, unsigned flags,
 }
 #endif
 
+// [T-ish-madvise-release] What MADV_DONTNEED can do without a memset.
+enum discard_kind { DISCARD_NONE, DISCARD_SBA, DISCARD_WINDOW, DISCARD_HOST };
+
+static enum discard_kind discard_kind(struct mem *mem, struct pt_entry *pt) {
+    // private anonymous memory only; a page with compiled code takes the
+    // memset way, whose store invalidates its blocks
+    if (pt == NULL || pt->data == NULL || !(pt->flags & P_ANONYMOUS) ||
+            (pt->flags & (P_SHARED | P_COW | P_CODE)) || !(pt->flags & P_RWX))
+        return DISCARD_NONE;
+#if ISH_SBA
+    if (pt->data->sba != NULL)
+        return pt->data->sba == mem->sba ? DISCARD_SBA : DISCARD_NONE;
+#endif
+#ifdef FASTMEM
+    if (pt->data->window)
+        return DISCARD_WINDOW;
+#endif
+    (void) mem;
+#ifdef _WIN32
+    return DISCARD_NONE;   // px mmap can't put fresh pages inside an allocation
+#else
+    return pt->data->data == vdso_data ? DISCARD_NONE : DISCARD_HOST;
+#endif
+}
+
+bool pt_discardable(struct mem *mem, page_t page) {
+    return discard_kind(mem, mem_pt(mem, page)) != DISCARD_NONE;
+}
+
+pages_t pt_discard_anon(struct mem *mem, page_t start, pages_t pages) {
+    struct pt_entry *first = mem_pt(mem, start);
+    enum discard_kind kind = discard_kind(mem, first);
+    if (kind == DISCARD_NONE || pages == 0)
+        return 0;
+    // the run: same kind, and for the window the same protection, and for
+    // host memory the same data object, contiguous in it
+    pages_t n = 1;
+    while (n < pages) {
+        struct pt_entry *pt = mem_pt(mem, start + n);
+        if (discard_kind(mem, pt) != kind)
+            break;
+        if (kind == DISCARD_WINDOW && pt->flags != first->flags)
+            break;
+        if (kind == DISCARD_HOST && (pt->data != first->data ||
+                    pt->offset != first->offset + ((size_t) n << PAGE_BITS)))
+            break;
+        n++;
+    }
+    switch (kind) {
+#if ISH_SBA
+    case DISCARD_SBA:
+        sba_discard(mem, start, n);
+        break;
+#endif
+#ifdef FASTMEM
+    case DISCARD_WINDOW: {
+        char *at = mem->mmu.fm_base + ((size_t) start << PAGE_BITS);
+        if (px_fm_commit(at, (size_t) n << PAGE_BITS, fm_prot(first->flags)) < 0)
+            return 0;
+        break;
+    }
+#endif
+#ifndef _WIN32
+    case DISCARD_HOST: {
+        // whole host pages get fresh ones, the partial ones at the ends a memset
+        char *a = (char *) first->data->data + first->offset, *b = a + ((size_t) n << PAGE_BITS);
+        char *lo = (char *) (((uintptr_t) a + real_page_size - 1) & ~(uintptr_t) (real_page_size - 1));
+        char *hi = (char *) ((uintptr_t) b & ~(uintptr_t) (real_page_size - 1));
+        if (lo < hi && mmap(lo, hi - lo, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED) {
+            memset(a, 0, lo - a);
+            memset(hi, 0, b - hi);
+        } else {
+            memset(a, 0, b - a);
+        }
+        break;
+    }
+#endif
+    default:
+        return 0;
+    }
+    return n;
+}
+
 int pt_map_nothing(struct mem *mem, page_t start, pages_t pages, unsigned flags) {
     if (pages == 0) return 0;
     int err;

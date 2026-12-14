@@ -458,6 +458,15 @@ void *sba_anon(struct mem *mem, page_t start, pages_t pages, struct sba_region *
     return mem->sba->base + a;
 }
 
+void sba_discard(struct mem *mem, page_t start, pages_t pages) {
+    if (mem->sba == NULL || pages == 0)
+        return;
+    uint64_t a = (uint64_t) start << PAGE_BITS, b = ((uint64_t) start + pages) << PAGE_BITS;
+    if (b > SBA_SPAN || b < a)
+        return;
+    zero_range(mem->sba, a, b);
+}
+
 void sba_release(struct mem *mem, page_t start, pages_t pages) {
     if (mem->sba == NULL)
         return;

@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -889,6 +890,65 @@ static void test_statfs_block_size(const char *file) {
           "f_bsize is the same as f_frsize, so f_blocks * f_bsize is the size");
 }
 
+// MADV_DONTNEED of private anonymous memory: the range reads as zero, the
+// rest keeps its bytes, a forked child's DONTNEED leaves the parent's copy
+// alone. ish now gives the host pages back instead of a memset, which works
+// on whole host pages (16KB on macOS) and memsets the ends.
+static void test_madvise_dontneed(void) {
+    section("madvise(MADV_DONTNEED) of private anonymous memory");
+    size_t pg = 4096, n = 64 * pg;
+    unsigned char *m = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) {
+        check(0, "mmap");
+        return;
+    }
+    for (size_t i = 0; i < n; i++)
+        m[i] = (unsigned char) (i * 7 + 1) | 1;
+    // 1 page in, 21 pages long: partial host pages at both ends on 16KB hosts
+    size_t a = 1 * pg, b = 22 * pg;
+    check(madvise(m + a, b - a, MADV_DONTNEED) == 0, "madvise succeeds");
+    int zero = 1, kept = 1;
+    for (size_t i = 0; i < n; i++) {
+        if (i >= a && i < b) {
+            if (m[i] != 0) zero = 0;
+        } else if (m[i] != ((unsigned char) (i * 7 + 1) | 1)) {
+            kept = 0;
+        }
+    }
+    check(zero, "the range reads as zero");
+    check(kept, "the pages around it keep their bytes");
+    m[a] = 5;
+    m[b - 1] = 6;
+    check(m[a] == 5 && m[b - 1] == 6, "and can be written again");
+
+    // a forked child's DONTNEED must not reach the parent's pages
+    for (size_t i = 0; i < n; i++)
+        m[i] = 0x5a;
+    pid_t c = fork();
+    if (c == 0) {
+        madvise(m, n, MADV_DONTNEED);
+        _exit(m[0] == 0 && m[n - 1] == 0 ? 0 : 1);
+    }
+    int st = -1;
+    waitpid(c, &st, 0);
+    int intact = 1;
+    for (size_t i = 0; i < n; i++)
+        if (m[i] != 0x5a) intact = 0;
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "a forked child sees its own range zeroed");
+    check(intact, "while the parent's copy is untouched");
+
+    // read-only pages are zeroed too
+    for (size_t i = 0; i < n; i++)
+        m[i] = 0x33;
+    mprotect(m, n, PROT_READ);
+    madvise(m, n, MADV_DONTNEED);
+    int ro_zero = 1;
+    for (size_t i = 0; i < n; i++)
+        if (m[i] != 0) ro_zero = 0;
+    check(ro_zero, "read-only pages read as zero after it");
+    munmap(m, n);
+}
+
 // T3 Code's server reads /proc/sys/kernel/random/boot_id at startup.
 static void test_proc_random_uuid(void) {
     section("/proc/sys/kernel/random/{boot_id,uuid}");
@@ -1008,6 +1068,7 @@ int main(int argc, char **argv) {
     test_fstatat_empty_path(file);
     test_proc_random_uuid();
     test_statfs_block_size(file);
+    test_madvise_dontneed();
 
     printf("\n================ RESULT ================\n");
     printf("  PASS: %d    FAIL: %d\n", pass, fail);

@@ -687,6 +687,7 @@ int_t sys_mprotect(addr_t addr, addr_t len, int_t prot) {
     return err;
 }
 
+
 dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice) {
     STRACE("madvise(0x%llx, 0x%x, %d)", (unsigned long long)addr, len, advice);
     if (advice == 4 && vma_trace_hits_file(addr, len))
@@ -771,6 +772,36 @@ dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice) {
         bool any = false;
         for (addr_t p = addr; p < end; p += PAGE_SIZE) {
             read_wrlock(&current->mem->lock);
+            // [T-ish-madvise-release] Private anonymous pages get fresh zero
+            // pages instead of a memset, so the host gets them back
+            // (pt_discard_anon()). The memset kept every page and dirtied
+            // the ones never touched; V8 and glibc's malloc DONTNEED big
+            // ranges, so T3 Code's server sat at 2.4-3.4GB of footprint
+            // (6.3GB committed on Windows) where it uses ~0.5GB natively.
+            // The run is found under the read lock and done under the write
+            // lock, which pt_discard_anon() checks again.
+            if (pt_discardable(current->mem, PAGE(p))) {
+                page_t s = PAGE(p), e = s + 1;
+                while (((addr_t) e << PAGE_BITS) < end && pt_discardable(current->mem, e))
+                    e++;
+                read_wrunlock(&current->mem->lock);
+                write_wrlock(&current->mem->lock);
+                pages_t done = 0;
+                while (done < e - s) {
+                    pages_t n = pt_discard_anon(current->mem, s + done, e - s - done);
+                    if (n == 0)
+                        break;
+                    done += n;
+                }
+                if (done > 0)
+                    any = true;
+                write_wrunlock(&current->mem->lock);
+                if (done > 0) {
+                    p = ((addr_t) (s + done) << PAGE_BITS) - PAGE_SIZE;   // the loop steps past them
+                    continue;
+                }
+                read_wrlock(&current->mem->lock);   // it changed: the page the slow way
+            }
             struct pt_entry *pt = mem_pt(current->mem, PAGE(p));
             bool skip = pt == NULL ||
                         (!(pt->flags & P_ANONYMOUS) &&

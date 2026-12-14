@@ -234,6 +234,13 @@ struct pt_entry {
 // FASTMEM: a window page of a file mapping not read in yet (mem_ptr does it)
 #define P_LAZY (1 << 9)
 
+// MADV_DONTNEED of the private anonymous pages from start (at most pages):
+// they read as zero again and the host gets its pages back, where the
+// backing allows. How many pages it did, 0 if start must take the memset way.
+// mem write-locked.
+pages_t pt_discard_anon(struct mem *mem, page_t start, pages_t pages);
+// Whether pt_discard_anon() can do page. mem locked.
+bool pt_discardable(struct mem *mem, page_t page);
 bool pt_is_hole(struct mem *mem, page_t start, pages_t pages);
 page_t pt_find_hole(struct mem *mem, pages_t size);
 
