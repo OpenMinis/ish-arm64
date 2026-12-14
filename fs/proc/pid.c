@@ -66,7 +66,10 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     proc_printf(buf, "%ld ", 0l); // nice (also not adjustable)
     proc_printf(buf, "%ld ", list_size(&task->group->threads));
     proc_printf(buf, "%ld ", 0l); // itimer value (deprecated, always 0)
-    proc_printf(buf, "%lld ", 0ll); // jiffies on process start
+    // codex keeps (pid, starttime) to know its background server again, and
+    // refused to start with 0 ("failed to read start time for pid-managed
+    // app-server"). In clock ticks (100 a second) since boot.
+    proc_printf(buf, "%llu ", task->start_ticks);
 
     proc_printf(buf, "%lu ", 0l); // vsize
     proc_printf(buf, "%ld ", 0l); // rss
@@ -97,7 +100,10 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     proc_printf(buf, "%lu ", 0l); // cnswap
     proc_printf(buf, "%d ", task->exit_signal);
     proc_printf(buf, "%d", 0); // processor
-    // that's enough for now
+    // rt_priority .. exit_code: all 52 fields, as parsers that index from
+    // the end or check the count expect
+    for (int i = 40; i <= 52; i++)
+        proc_printf(buf, " %d", 0);
     proc_printf(buf, "\n");
 
     unlock(&task->sighand->lock);

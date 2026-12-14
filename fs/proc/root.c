@@ -13,20 +13,44 @@ static int proc_show_version(struct proc_entry *UNUSED(entry), struct proc_data 
     return 0;
 }
 
+static unsigned proc_cpu_count(void) {
+    unsigned cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    const char *e = getenv("ISH_FAKE_NCPU");
+    if (e) { int n = atoi(e); if (n > 0) cpus = n; }
+    return cpus > 0 ? cpus : 1;
+}
+
+// In Linux's layout: a "cpu" line of 10 fields, a line per cpu, then intr,
+// ctxt, btime, processes, procs_running, procs_blocked and softirq.
+// procps-ng's libproc2 rejects a /proc/stat without the per-cpu lines, so
+// `ps -o lstart` failed with "Unable to get system boot time" and codex,
+// which runs `ps -o lstart= -p PID` to know its background server again,
+// would not start its TUI. The host gives totals only: they are shared out
+// evenly over the cpus.
 static int proc_show_stat(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
     struct cpu_usage usage = get_cpu_usage();
-    proc_printf(buf, "cpu  %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64"\n", usage.user_ticks, usage.nice_ticks, usage.system_ticks, usage.idle_ticks);
+    unsigned cpus = proc_cpu_count();
+    proc_printf(buf, "cpu  %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" 0 0 0 0 0 0\n",
+            usage.user_ticks, usage.nice_ticks, usage.system_ticks, usage.idle_ticks);
+    for (unsigned i = 0; i < cpus; i++)
+        proc_printf(buf, "cpu%u %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" 0 0 0 0 0 0\n", i,
+                usage.user_ticks / cpus, usage.nice_ticks / cpus,
+                usage.system_ticks / cpus, usage.idle_ticks / cpus);
+    proc_printf(buf, "intr 0\n");
+    proc_printf(buf, "ctxt 0\n");
 
     // calculate btime (boot time in seconds since epoch) by subtracting uptime from current time
     struct timespec boot_time = timespec_subtract(timespec_now(CLOCK_REALTIME), timespec_now(CLOCK_MONOTONIC));
     proc_printf(buf, "btime %ld\n", boot_time.tv_sec);
-
+    proc_printf(buf, "processes 0\n");
+    proc_printf(buf, "procs_running 1\n");
+    proc_printf(buf, "procs_blocked 0\n");
+    proc_printf(buf, "softirq 0 0 0 0 0 0 0 0 0 0 0\n");
     return 0;
 }
 
 static int proc_show_cpuinfo(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    unsigned cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    { const char *e = getenv("ISH_FAKE_NCPU"); if (e) { int n = atoi(e); if (n > 0) cpus = n; } }
+    unsigned cpus = proc_cpu_count();
     for (unsigned i = 0; i < cpus; i++) {
         proc_printf(buf, "processor\t: %u\n", i);
 #ifdef GUEST_ARM64

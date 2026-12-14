@@ -86,6 +86,9 @@ struct task *task_create_(struct task *parent) {
     atomic_store(&task->exit_started, false);
     // A new child does not inherit PR_SET_PDEATHSIG (fork(2)).
     task->pdeath_signal = 0;
+    // Same clock as /proc/uptime: starttime / 100 <= uptime, as on Linux.
+    struct timespec born = timespec_now(CLOCK_MONOTONIC);
+    task->start_ticks = (unsigned long long) born.tv_sec * 100 + born.tv_nsec / 10000000;
 
 #ifdef GUEST_ARM64
     // Invalidate exclusive monitor after copying parent state.
