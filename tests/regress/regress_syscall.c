@@ -851,6 +851,48 @@ static void test_kill_gone_group(void) {
           "fork and wait still work after it");
 }
 
+// glibc's ld.so stats every library it opens with fstatat(fd, "", buf,
+// AT_EMPTY_PATH); ish said ENOENT, so no glibc program could start.
+static void test_fstatat_empty_path(const char *file) {
+    section("fstatat(fd, \"\", AT_EMPTY_PATH)");
+#ifdef SYS_newfstatat
+    long nr = SYS_newfstatat;
+#else
+    long nr = SYS_fstatat64;
+#endif
+    int fd = open(file, O_RDONLY);
+    struct stat by_fd;
+    unsigned char raw[256];
+    memset(raw, 0, sizeof(raw));
+    long r = syscall(nr, fd, "", raw, AT_EMPTY_PATH);
+    check(fd >= 0 && r == 0, "a raw fstatat of an open file with an empty path succeeds");
+#if defined(__aarch64__) || defined(__x86_64__)
+    // There the kernel's struct stat is libc's.
+    struct stat st;
+    memcpy(&st, raw, sizeof(st));
+    check(fstat(fd, &by_fd) == 0 && st.st_ino == by_fd.st_ino && st.st_size == by_fd.st_size,
+          "and it describes the same file as fstat");
+#endif
+    errno = 0;
+    r = syscall(nr, fd, "", raw, 0);
+    check(r == -1 && errno == ENOENT, "without AT_EMPTY_PATH an empty path is still ENOENT");
+    close(fd);
+}
+
+// T3 Code's server reads /proc/sys/kernel/random/boot_id at startup.
+static void test_proc_random_uuid(void) {
+    section("/proc/sys/kernel/random/{boot_id,uuid}");
+    char a[64] = "", b[64] = "", c[64] = "", d[64] = "";
+    FILE *f;
+    if ((f = fopen("/proc/sys/kernel/random/boot_id", "r"))) { fgets(a, sizeof(a), f); fclose(f); }
+    if ((f = fopen("/proc/sys/kernel/random/boot_id", "r"))) { fgets(b, sizeof(b), f); fclose(f); }
+    if ((f = fopen("/proc/sys/kernel/random/uuid", "r"))) { fgets(c, sizeof(c), f); fclose(f); }
+    if ((f = fopen("/proc/sys/kernel/random/uuid", "r"))) { fgets(d, sizeof(d), f); fclose(f); }
+    check(strlen(a) == 37 && a[8] == '-' && a[14] == '4' && a[36] == '\n', "boot_id is a v4 UUID line");
+    check(strcmp(a, b) == 0, "boot_id stays the same");
+    check(strlen(c) == 37 && strcmp(c, d) != 0, "uuid is new on every read");
+}
+
 // A nonblocking AF_UNIX connect: done when it returns, and every byte the
 // client sends reaches the server. Windows' said EINPROGRESS and then the
 // server's accept() ate the first 8 bytes; and accept() waited for the
@@ -953,6 +995,8 @@ int main(int argc, char **argv) {
     test_flock_layout();
     test_kill_gone_group();
     test_unix_nonblock_connect();
+    test_fstatat_empty_path(file);
+    test_proc_random_uuid();
 
     printf("\n================ RESULT ================\n");
     printf("  PASS: %d    FAIL: %d\n", pass, fail);

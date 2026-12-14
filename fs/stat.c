@@ -132,7 +132,19 @@ dword_t sys_lstat64(addr_t path_addr, addr_t statbuf_addr) {
     return sys_stat_path(AT_FDCWD_, path_addr, statbuf_addr, false);
 }
 
+dword_t sys_fstat64(fd_t fd_no, addr_t statbuf_addr);
+
 dword_t sys_fstatat64(fd_t at, addr_t path_addr, addr_t statbuf_addr, dword_t flags) {
+    // [T-ish-fstatat-empty-path] glibc's ld.so stats each library it opens
+    // with newfstatat(fd, "", buf, AT_EMPTY_PATH); without this every glibc
+    // binary dies with "cannot stat shared object".
+    if (flags & AT_EMPTY_PATH_) {
+        char first;
+        if (user_get(path_addr, first))
+            return _EFAULT;
+        if (first == '\0' && at != AT_FDCWD_)
+            return sys_fstat64(at, statbuf_addr);
+    }
     return sys_stat_path(at, path_addr, statbuf_addr, !(flags & AT_SYMLINK_NOFOLLOW_));
 }
 

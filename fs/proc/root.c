@@ -5,6 +5,8 @@
 #include "fs/proc.h"
 #include "fs/dev.h"
 #include "platform/platform.h"
+#include "kernel/random.h"
+#include "util/sync.h"
 
 static int proc_show_version(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
     struct uname uts;
@@ -235,9 +237,54 @@ static int proc_show_overflowid(struct proc_entry *UNUSED(entry), struct proc_da
     return 0;
 }
 
+// [T-ish-proc-random-uuid] /proc/sys/kernel/random/{boot_id,uuid}: random
+// v4 UUIDs, boot_id fixed for the life of this ish. T3 Code's server reads
+// boot_id at startup and exits when it is missing; systemd tools and others
+// read it too.
+static void proc_print_uuid(struct proc_data *buf, const unsigned char u[16]) {
+    proc_printf(buf, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
+            u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+            u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+}
+
+static void make_uuid(unsigned char u[16]) {
+    get_random((char *) u, 16);
+    u[6] = (u[6] & 0x0f) | 0x40;
+    u[8] = (u[8] & 0x3f) | 0x80;
+}
+
+static int proc_show_boot_id(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    static lock_t boot_id_lock = LOCK_INITIALIZER;
+    static unsigned char boot_id[16];
+    static bool have_boot_id;
+    lock(&boot_id_lock);
+    if (!have_boot_id) {
+        make_uuid(boot_id);
+        have_boot_id = true;
+    }
+    unsigned char u[16];
+    memcpy(u, boot_id, sizeof(u));
+    unlock(&boot_id_lock);
+    proc_print_uuid(buf, u);
+    return 0;
+}
+
+static int proc_show_random_uuid(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    unsigned char u[16];
+    make_uuid(u);
+    proc_print_uuid(buf, u);
+    return 0;
+}
+
+static struct proc_children proc_sys_kernel_random_children = PROC_CHILDREN({
+    {"boot_id", .show = proc_show_boot_id},
+    {"uuid", .show = proc_show_random_uuid},
+});
+
 static struct proc_children proc_sys_kernel_children = PROC_CHILDREN({
     {"overflowgid", .show = proc_show_overflowid},
     {"overflowuid", .show = proc_show_overflowid},
+    {"random", S_IFDIR, .children = &proc_sys_kernel_random_children},
 });
 
 static struct proc_children proc_sys_children = PROC_CHILDREN({
