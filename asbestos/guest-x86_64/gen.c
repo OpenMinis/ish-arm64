@@ -393,6 +393,7 @@ static inline bool gen_op(struct gen_state *state, gadget_t *gadgets, enum arg a
 #define PUSHF() g(pushf)
 #define POPF() g(popf)
 #define SAHF g(sahf)
+#define LAHF g(lahf)
 #define FXSAVE do { g_addr(); g(fxsave); } while (0)
 #define FXRSTOR do { g_addr(); g(fxrstor); } while (0)
 #define CMC g(cmc)

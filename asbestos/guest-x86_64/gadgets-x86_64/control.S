@@ -224,6 +224,20 @@
     restore_c
     gret
 
+// [T-ish-x64-lahf] AH = SF ZF 0 AF 0 PF 1 CF. Go's runtime refuses to start
+// an x86-64-v2 build without LAHF in long mode (CPUID 0x80000001 ECX bit 0).
+.gadget lahf
+    save_c
+    movq %_cpu, %rdi
+    ccall NAME(helper_collapse_flags)
+    restore_c
+    xchgb %ah, %al
+    movb CPU_eflags(%_cpu), %al
+    andb $0xd5, %al
+    orb $0x02, %al
+    xchgb %al, %ah
+    gret
+
 .gadget sahf
     xchgb %ah, %al
     movb %al, CPU_eflags(%_cpu)

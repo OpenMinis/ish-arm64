@@ -1083,6 +1083,17 @@ void vec_dpps128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint8_t i
     for (int i = 0; i < 4; i++)
         dst->f32[i] = imm & (1 << i) ? sum : 0.0f;
 }
+// pclmulqdq: the carry-less product of a qword of each (imm bit 0 picks the
+// destination's, bit 4 the source's), all 128 bits of it. Antigravity's agy
+// (x86-64-v2 + pclmul) refuses to start on a CPU without it.
+void vec_pclmulqdq128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint8_t imm) {
+    uint64_t a = dst->qw[imm & 1], b = src->qw[(imm >> 4) & 1];
+    unsigned __int128 r = 0;
+    for (int i = 0; i < 64; i++)
+        if (b & (1ull << i))
+            r ^= (unsigned __int128) a << i;
+    dst->u128 = r;
+}
 void vec_dppd128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint8_t imm) {
     union xmm_reg s = *src, d = *dst;
     double p0 = imm & 0x10 ? d.f64[0] * s.f64[0] : 0.0;

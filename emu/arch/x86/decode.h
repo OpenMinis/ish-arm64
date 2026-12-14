@@ -199,6 +199,7 @@ restart:
                                SSE4_IMM(0x40, "dpps", dpps, 128)
                                SSE4_IMM(0x41, "dppd", dppd, 128)
                                SSE4_IMM(0x42, "mpsadbw", mpsadbw, 128)
+                               SSE4_IMM(0x44, "pclmulqdq", pclmulqdq, 128)
                                SSE4_IMM(0x60, "pcmpestrm", pcmpestrm, 128)
                                SSE4_IMM(0x61, "pcmpestri", pcmpestri, 128)
                                SSE4_IMM(0x62, "pcmpistrm", pcmpistrm, 128)
@@ -1225,6 +1226,9 @@ restart:
         case 0x9c: TRACEI("pushf"); PUSHF(); break;
         case 0x9d: TRACEI("popf"); POPF(); break;
         case 0x9e: TRACEI("sahf\t\t"); SAHF; break;
+#ifdef LAHF
+        case 0x9f: TRACEI("lahf\t\t"); LAHF; break;
+#endif
 
         case 0xa0: TRACEI("mov mem, al\t");
                    READADDR; MOV(mem_addr, reg_a,8); break;

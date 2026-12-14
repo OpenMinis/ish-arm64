@@ -301,6 +301,7 @@ void vec_roundpd128(struct cpu_state *cpu, const union xmm_reg *src, union xmm_r
 void vec_roundss32(struct cpu_state *cpu, const float *src, union xmm_reg *dst, uint8_t imm);
 void vec_roundsd64(struct cpu_state *cpu, const double *src, union xmm_reg *dst, uint8_t imm);
 void vec_dpps128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint8_t imm);
+void vec_pclmulqdq128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint8_t imm);
 void vec_dppd128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint8_t imm);
 void vec_insertps128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint8_t imm);
 void vec_insertps32(NO_CPU, const uint32_t *src, union xmm_reg *dst, uint8_t imm);

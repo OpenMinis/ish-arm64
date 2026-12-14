@@ -19,7 +19,7 @@ static inline void do_cpuid(dword_t *eax, dword_t *ebx, dword_t *ecx, dword_t *e
 #ifdef GUEST_X86_64
         case 0x80000001:
             *eax = *ebx = 0;
-            *ecx = 0;
+            *ecx = (1 << 0); // lahf/sahf in long mode (Go's x86-64-v2 check)
             *edx = (1 << 11) // syscall/sysret
                 | (1 << 20) // nx
                 | (1 << 29) // long mode
@@ -51,6 +51,7 @@ static inline void do_cpuid(dword_t *eax, dword_t *ebx, dword_t *ecx, dword_t *e
             *ebx = 8 << 8; // clflush works on 64 bytes
             // x86-64-v2 (what bun and claude's native build require)
             *ecx = (1 << 0) // sse3
+                | (1 << 1) // pclmulqdq (agy requires it)
                 | (1 << 9) // ssse3
                 | (1 << 13) // cmpxchg16b
                 | (1 << 19) // sse4.1
