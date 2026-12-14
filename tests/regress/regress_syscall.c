@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -708,6 +709,69 @@ static void test_rw_v2_offsets(void) {
     unlink(f);
 }
 
+// codex runs each command through a child that sets PR_SET_PDEATHSIG
+// (SIGTERM) first; iSH answered EINVAL and codex gave up on every command
+// ("Failed to create unified exec process: Invalid argument").
+static int pdeath_pipe = -1;
+static void on_pdeath(int sig) { (void) sig; write(pdeath_pipe, "d", 1); }
+
+static void test_pdeathsig(void) {
+    section("PR_SET_PDEATHSIG (codex's command runner)");
+    int p[2];
+    if (pipe(p) < 0) {
+        check(0, "setup: pipe");
+        return;
+    }
+    pid_t middle = fork();
+    if (middle == 0) {
+        close(p[0]);
+        pid_t worker = fork();
+        if (worker == 0) {
+            pdeath_pipe = p[1];
+            signal(SIGUSR1, on_pdeath);
+            int got = -1;
+            if (prctl(PR_SET_PDEATHSIG, SIGUSR1) != 0 ||
+                    prctl(PR_GET_PDEATHSIG, &got) != 0 || got != SIGUSR1)
+                write(p[1], "E", 1);
+            pid_t grandchild = fork();
+            if (grandchild == 0) {
+                int inherited = -1;
+                prctl(PR_GET_PDEATHSIG, &inherited);
+                _exit(inherited == 0 ? 0 : 1);
+            }
+            int gst = -1;
+            waitpid(grandchild, &gst, 0);
+            write(p[1], WIFEXITED(gst) && WEXITSTATUS(gst) == 0 ? "c" : "C", 1);
+            // wait for the parent to die; the signal handler writes "d"
+            for (int i = 0; i < 300; i++)
+                usleep(10000);
+            _exit(0);
+        }
+        usleep(200000); // let the worker set it up
+        _exit(0);       // this is the parent dying
+    }
+    close(p[1]);
+    waitpid(middle, NULL, 0);
+    char buf[8] = "";
+    int n = 0;
+    for (int i = 0; i < 300 && n < 2; i++) {
+        struct timeval tv = {0, 10000};
+        fd_set rf;
+        FD_ZERO(&rf);
+        FD_SET(p[0], &rf);
+        if (select(p[0] + 1, &rf, NULL, NULL, &tv) > 0) {
+            ssize_t r = read(p[0], buf + n, sizeof(buf) - 1 - n);
+            if (r <= 0)
+                break;
+            n += r;
+        }
+    }
+    close(p[0]);
+    check(strchr(buf, 'E') == NULL && n > 0, "PR_SET_PDEATHSIG then PR_GET_PDEATHSIG reads it back");
+    check(strchr(buf, 'c') != NULL, "a child of it does not inherit the setting");
+    check(strchr(buf, 'd') != NULL, "the signal arrives when the parent exits");
+}
+
 int main(int argc, char **argv) {
     // Optional extra path to check stat/fstat on, e.g. a fakefs mount point.
     const char *extra_path = argc > 1 ? argv[1] : NULL;
@@ -744,6 +808,7 @@ int main(int argc, char **argv) {
     test_tcp_query_socket_options();
     test_fdinfo_mountinfo(file);
     test_rw_v2_offsets();
+    test_pdeathsig();
 
     printf("\n================ RESULT ================\n");
     printf("  PASS: %d    FAIL: %d\n", pass, fail);

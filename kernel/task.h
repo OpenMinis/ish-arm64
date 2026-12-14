@@ -38,6 +38,7 @@ struct task {
     bool did_exec; // for that one annoying setsid edge case
     bool undumpable; // prctl(PR_SET_DUMPABLE, 0); inherited by fork, cleared by exec
     bool no_new_privs; // prctl(PR_SET_NO_NEW_PRIVS, 1); inherited by fork and exec, never cleared
+    int pdeath_signal; // prctl(PR_SET_PDEATHSIG): sent when the parent thread exits; 0 in a new child
 
     struct fdtable *files;
     struct fs_info *fs;

@@ -1,6 +1,8 @@
 #include <string.h>
 #include "kernel/calls.h"
 
+#define PRCTL_SET_PDEATHSIG_ 1
+#define PRCTL_GET_PDEATHSIG_ 2
 #define PRCTL_GET_DUMPABLE_ 3
 #define PRCTL_SET_DUMPABLE_ 4
 #define PRCTL_SET_KEEPCAPS_ 8
@@ -10,6 +12,20 @@
 
 int_t sys_prctl(dword_t option, addr_t arg2, addr_t arg3, addr_t arg4, addr_t arg5) {
     switch (option) {
+        // codex starts every command through a child that asks for SIGTERM
+        // when codex dies, and gave up on the command when this failed
+        // ("Failed to create unified exec process: Invalid argument").
+        case PRCTL_SET_PDEATHSIG_:
+            STRACE("prctl(PR_SET_PDEATHSIG, %d)", arg2);
+            if (arg2 >= NUM_SIGS)
+                return _EINVAL;
+            current->pdeath_signal = arg2;
+            return 0;
+        case PRCTL_GET_PDEATHSIG_: {
+            STRACE("prctl(PR_GET_PDEATHSIG, %#llx)", (unsigned long long) arg2);
+            int_t sig = current->pdeath_signal;
+            return user_put(arg2, sig) ? _EFAULT : 0;
+        }
         // Nothing dumps core here, but sftp-server, sshd and other hardened
         // programs set this at startup and exit when it fails.
         case PRCTL_GET_DUMPABLE_:

@@ -235,6 +235,9 @@ noreturn void do_exit(int status) {
         child->parent = new_parent;
         list_remove(&child->siblings);
         list_add(&new_parent->children, &child->siblings);
+        // prctl(PR_SET_PDEATHSIG): the child asked to hear of this
+        if (child->pdeath_signal != 0 && !child->zombie && !child->exiting)
+            send_signal(child, child->pdeath_signal, (struct siginfo_) {.code = SI_USER_});
     }
 
     if (exit_tgroup(current)) {

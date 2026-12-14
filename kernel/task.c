@@ -84,6 +84,8 @@ struct task *task_create_(struct task *parent) {
     pid->task = task;
     // Copied from the parent above; a new task has not begun exiting.
     atomic_store(&task->exit_started, false);
+    // A new child does not inherit PR_SET_PDEATHSIG (fork(2)).
+    task->pdeath_signal = 0;
 
 #ifdef GUEST_ARM64
     // Invalidate exclusive monitor after copying parent state.
