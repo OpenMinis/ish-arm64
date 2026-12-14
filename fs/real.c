@@ -925,7 +925,12 @@ void realfs_flock_proxy_close(struct fd *fd) {
 int realfs_statfs(struct mount *mount, struct statfsbuf *stat) {
     struct statvfs vfs = {};
     fstatvfs(mount->root_fd, &vfs);
-    stat->bsize = vfs.f_bsize;
+    // [T-ish-statfs-bsize] POSIX counts f_blocks in f_frsize units; Linux's
+    // statfs counts them in f_bsize and keeps the two equal, so programs
+    // multiply blocks by f_bsize. macOS gives its I/O size (1 MiB on APFS)
+    // as f_bsize, which made a 465 GB disk read as 128 TB. Report the
+    // fragment size for both.
+    stat->bsize = vfs.f_frsize != 0 ? vfs.f_frsize : vfs.f_bsize;
     stat->blocks = vfs.f_blocks;
     stat->bfree = vfs.f_bfree;
     stat->bavail = vfs.f_bavail;

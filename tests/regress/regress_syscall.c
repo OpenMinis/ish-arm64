@@ -28,6 +28,7 @@
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -879,6 +880,15 @@ static void test_fstatat_empty_path(const char *file) {
     close(fd);
 }
 
+// Linux keeps f_bsize == f_frsize and programs size a disk as f_blocks *
+// f_bsize; macOS' 1 MiB f_bsize made a 465 GB disk read as 128 TB.
+static void test_statfs_block_size(const char *file) {
+    section("statfs block size");
+    struct statfs s;
+    check(statfs(file, &s) == 0 && s.f_bsize == s.f_frsize && s.f_bsize > 0 && s.f_bsize <= 65536,
+          "f_bsize is the same as f_frsize, so f_blocks * f_bsize is the size");
+}
+
 // T3 Code's server reads /proc/sys/kernel/random/boot_id at startup.
 static void test_proc_random_uuid(void) {
     section("/proc/sys/kernel/random/{boot_id,uuid}");
@@ -997,6 +1007,7 @@ int main(int argc, char **argv) {
     test_unix_nonblock_connect();
     test_fstatat_empty_path(file);
     test_proc_random_uuid();
+    test_statfs_block_size(file);
 
     printf("\n================ RESULT ================\n");
     printf("  PASS: %d    FAIL: %d\n", pass, fail);
