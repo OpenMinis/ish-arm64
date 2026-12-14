@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <fcntl.h>
 #if defined(__APPLE__) || defined(__GLIBC__) || defined(_WIN32)
 #include <execinfo.h>
 #define HAVE_BACKTRACE 1
@@ -270,6 +271,47 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
         uc->uc_mcontext->__ss.__x[2],
         uc->uc_mcontext->__ss.__x[7], uc->uc_mcontext->__ss.__x[28]);
     write(STDERR_FILENO, buf, len);
+#elif defined(__aarch64__) && defined(__linux__)
+    {
+        // No backtrace() on musl: the registers and the mappings that hold
+        // pc and lr are what there is to go on.
+        ucontext_t *uc = (ucontext_t *)ctx;
+        uint64_t pc = uc->uc_mcontext.pc, lr = uc->uc_mcontext.regs[30];
+        len = snprintf(buf, sizeof(buf),
+            "pc:  0x%llx\nlr:  0x%llx\nsp:  0x%llx\nfp:  0x%llx\n"
+            "x0:  0x%llx\nx1:  0x%llx\nx2:  0x%llx\nx3:  0x%llx\n",
+            (unsigned long long) pc, (unsigned long long) lr,
+            (unsigned long long) uc->uc_mcontext.sp, (unsigned long long) uc->uc_mcontext.regs[29],
+            (unsigned long long) uc->uc_mcontext.regs[0], (unsigned long long) uc->uc_mcontext.regs[1],
+            (unsigned long long) uc->uc_mcontext.regs[2], (unsigned long long) uc->uc_mcontext.regs[3]);
+        write(STDERR_FILENO, buf, len);
+        int maps = open("/proc/self/maps", O_RDONLY);
+        if (maps >= 0) {
+            static char mbuf[1 << 16];
+            char line[256];
+            size_t used = 0;
+            ssize_t got;
+            while ((got = read(maps, mbuf + used, sizeof(mbuf) - 1 - used)) > 0) {
+                used += got;
+                mbuf[used] = '\0';
+                char *start = mbuf, *nl;
+                while ((nl = strchr(start, '\n')) != NULL) {
+                    *nl = '\0';
+                    unsigned long lo, hi;
+                    if (sscanf(start, "%lx-%lx", &lo, &hi) == 2 &&
+                            ((pc >= lo && pc < hi) || (lr >= lo && lr < hi) ||
+                             ((uint64_t) info->si_addr >= lo && (uint64_t) info->si_addr < hi))) {
+                        len = snprintf(line, sizeof(line), "map: %s\n", start);
+                        write(STDERR_FILENO, line, len);
+                    }
+                    start = nl + 1;
+                }
+                used = strlen(start);
+                memmove(mbuf, start, used);
+            }
+            close(maps);
+        }
+    }
 #endif
 #if HAVE_BACKTRACE
     void *bt[20];
