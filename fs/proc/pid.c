@@ -241,7 +241,10 @@ void proc_maps_dump(struct task *task, struct proc_data *buf) {
             // region continues if data is the same or both are anonymous
             if (!(pt->data == data || (pt->flags & P_ANONYMOUS && start_pt->flags & P_ANONYMOUS)))
                 break;
-            mem_next_page(mem, &page);
+            // [T-ish-maps-holes] the next page, not the next mapped one:
+            // mem_next_page() skips the holes in between, and the region ran
+            // on across them (T3 Code's maps showed one 190TB rwx line).
+            page++;
         }
         page_t end = page;
 

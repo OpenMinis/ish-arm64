@@ -894,6 +894,59 @@ static void test_statfs_block_size(const char *file) {
 // rest keeps its bytes, a forked child's DONTNEED leaves the parent's copy
 // alone. ish now gives the host pages back instead of a memset, which works
 // on whole host pages (16KB on macOS) and memsets the ends.
+// [T-ish-maps-holes] A gap in a mapping ends its line in /proc/self/maps:
+// the line used to run on across unmapped pages to the next mapping.
+static void test_maps_hole(void) {
+    long pg = sysconf(_SC_PAGESIZE);
+    // two mappings with a whole page table block (512 pages) never used
+    // between them: that is what the walk used to skip over
+    char *m = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(m != MAP_FAILED, "mmap a page for the maps test");
+    if (m == MAP_FAILED)
+        return;
+    unsigned long block = 512 * (unsigned long) pg;
+    // below it (mmap hands out addresses top down, so what is above may be
+    // taken), on the last page of a block: the walk went on into the next
+    // block, and past it when there was none
+    char *want = (char *) (((unsigned long) m & ~(block - 1)) - block - pg);
+    char *n = mmap(want, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    check(n == want, "mmap a page a block below it");
+    if (n != want) {
+        munmap(m, pg);
+        return;
+    }
+    // read with no allocation: a stdio buffer could be mapped into the hole
+    static char buf[1 << 16];
+    int fd = open("/proc/self/maps", O_RDONLY);
+    check(fd >= 0, "/proc/self/maps opens");
+    if (fd >= 0) {
+        size_t len = 0;
+        ssize_t got;
+        while (len < sizeof(buf) - 1 && (got = read(fd, buf + len, sizeof(buf) - 1 - len)) > 0)
+            len += (size_t) got;
+        close(fd);
+        buf[len] = '\0';
+        int covers_hole = 0, first_ends = 0;
+        unsigned long hole = (unsigned long) want + pg, low_end = (unsigned long) want + pg;
+        for (char *line = buf; line != NULL && *line != '\0';) {
+            unsigned long a, b;
+            if (sscanf(line, "%lx-%lx", &a, &b) == 2) {
+                if (a <= hole && hole < b)
+                    covers_hole = 1;
+                if (a == (unsigned long) want && b == low_end)
+                    first_ends = 1;
+            }
+            line = strchr(line, '\n');
+            if (line != NULL)
+                line++;
+        }
+        check(!covers_hole, "no maps line covers the unmapped gap");
+        check(first_ends, "the lower mapping's line ends after its page");
+    }
+    munmap(m, pg);
+    munmap(n, pg);
+}
+
 static void test_madvise_dontneed(void) {
     section("madvise(MADV_DONTNEED) of private anonymous memory");
     size_t pg = 4096, n = 64 * pg;
@@ -1069,6 +1122,7 @@ int main(int argc, char **argv) {
     test_proc_random_uuid();
     test_statfs_block_size(file);
     test_madvise_dontneed();
+    test_maps_hole();
 
     printf("\n================ RESULT ================\n");
     printf("  PASS: %d    FAIL: %d\n", pass, fail);
