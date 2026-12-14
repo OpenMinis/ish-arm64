@@ -669,11 +669,38 @@ uint64_t px_uptime_ms(void) {
     return GetTickCount64();
 }
 
+// [T-ish-win-footprint-private-ws] What the memory governor weighs: the
+// private pages in RAM, as phys_footprint on macOS and resident pages on
+// Linux are. PrivateUsage (commit) also counts what was committed and never
+// touched, and Windows commits a mapping when it is made: T3 Code's server
+// sat at 6.3GB of commit with ~2.5GB in RAM and was braked on an 8GB machine
+// where it runs elsewhere. PROCESS_MEMORY_COUNTERS_EX2 (Windows 10 1809) is
+// not in MinGW's psapi.h; before it, commit is what there is.
+struct px_pmc_ex2 {
+    PROCESS_MEMORY_COUNTERS_EX ex;
+    SIZE_T PrivateWorkingSetSize;
+    ULONG64 SharedCommitUsage;
+};
+
 uint64_t px_process_footprint(void) {
-    PROCESS_MEMORY_COUNTERS_EX pmc;
-    if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *) &pmc, sizeof(pmc)))
+    struct px_pmc_ex2 pmc = {.ex.cb = sizeof(pmc)};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *) &pmc, sizeof(pmc)) &&
+            pmc.PrivateWorkingSetSize != 0)
+        return pmc.PrivateWorkingSetSize;
+    PROCESS_MEMORY_COUNTERS_EX old = {.cb = sizeof(old)};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *) &old, sizeof(old)))
         return 0;
-    return pmc.PrivateUsage;
+    return old.PrivateUsage;
+}
+
+// Commit the system can still give out (RAM + page file), for the governor:
+// guest memory is committed when mapped, and running the system out of commit
+// fails allocations everywhere, not only in ish.
+uint64_t px_commit_avail(void) {
+    MEMORYSTATUSEX ms = {.dwLength = sizeof(ms)};
+    if (!GlobalMemoryStatusEx(&ms))
+        return UINT64_MAX;
+    return ms.ullAvailPageFile;
 }
 
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {

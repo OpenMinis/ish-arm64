@@ -345,6 +345,7 @@ int px_log_netdiag(void);
 // The process's private committed memory (its footprint, for the memory
 // governor), and a last-chance handler that reports host crashes.
 uint64_t px_process_footprint(void);
+uint64_t px_commit_avail(void);
 void px_crash_init(void);
 // PX_PROF=1: sample this thread (one that runs guest code)
 void px_prof_register(void);

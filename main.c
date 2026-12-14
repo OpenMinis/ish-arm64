@@ -595,6 +595,14 @@ static void ish_cli_memory_governor_tick(void) {
     // iOS side uses for the same reason.
     uint64_t limit = (uint64_t)((double)ram * 0.8);
     uint64_t avail = limit > footprint ? limit - footprint : 0;
+#ifdef _WIN32
+    // the footprint is what is in RAM; what is mapped is committed already,
+    // so also stop short of the system's commit limit
+    uint64_t commit = px_commit_avail(), keep = 512ull << 20;
+    uint64_t commit_room = commit > keep ? commit - keep : 0;
+    if (commit_room < avail)
+        avail = commit_room;
+#endif
     ish_set_memory_status(limit, avail, false);
 }
 
