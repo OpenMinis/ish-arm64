@@ -1094,13 +1094,14 @@ static bool classify(const struct gi *g, struct cls *c) {
             case 0xa3: case 0xab: case 0xb3: case 0xbb:
                 // with a register bit offset, the memory form reaches beyond the operand
                 if (g->mod != 3) return false;
+                // bt* leave ZF as it was (the rest are undefined)
                 c->kind = K_GENERIC; c->reg_gpr = true; c->acc = op == 0xa3 ? A_R : A_RW;
-                c->msize = os; c->fw = F_ALL;
+                c->msize = os; c->fw = F_ALL & ~F_ZF;
                 return true;
             case 0xba:
                 if (g->rawreg < 4) return false;
                 c->kind = K_GENERIC; c->acc = g->rawreg == 4 ? A_R : A_RW;
-                c->msize = os; c->fw = F_ALL;
+                c->msize = os; c->fw = F_ALL & ~F_ZF;
                 return true;
             case 0xa4: case 0xac:
                 c->kind = K_GENERIC; c->reg_gpr = true; c->acc = A_RW; c->msize = os;
