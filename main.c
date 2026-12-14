@@ -1063,8 +1063,15 @@ int main(int argc, char *const argv[]) {
     }
 
 #ifndef _WIN32
-    // Redirect printk output (fd 666) to stderr
-    dup2(STDERR_FILENO, 666);
+    // printk writes to fd 666: stderr, or the file ISH_LOG_FILE names (as on
+    // Windows), so a TUI on the terminal is not drawn over by kernel lines
+    // such as NETDIAG.
+    const char *log_file = getenv("ISH_LOG_FILE");
+    int log_fd = log_file != NULL && *log_file != '\0' ?
+        open(log_file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1;
+    dup2(log_fd >= 0 ? log_fd : STDERR_FILENO, 666);
+    if (log_fd >= 0)
+        close(log_fd);
 #endif
 
     static char altstack[SIGSTKSZ];
