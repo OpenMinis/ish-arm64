@@ -72,6 +72,9 @@ void proc_entry_cleanup(struct proc_entry *entry);
 
 void free_string_array(char **array);
 
+// /proc/<pid>/mountinfo (fs/proc/root.c)
+int proc_show_mountinfo(struct proc_entry *entry, struct proc_data *buf);
+
 bool proc_dir_read(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry);
 
 void proc_buf_append(struct proc_data *buf, const void *data, size_t size);

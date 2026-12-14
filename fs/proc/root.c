@@ -3,6 +3,7 @@
 #include <string.h>
 #include "kernel/calls.h"
 #include "fs/proc.h"
+#include "fs/dev.h"
 #include "platform/platform.h"
 
 static int proc_show_version(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
@@ -141,6 +142,84 @@ static int proc_show_mounts(struct proc_entry *UNUSED(entry), struct proc_data *
     return 0;
 }
 
+// One line per mount, root first, as Linux writes it:
+// ID PARENT MAJOR:MINOR ROOT POINT OPTIONS - TYPE SOURCE SUPER-OPTIONS
+// The device numbers are what stat says of the mount's root, so a program can
+// match a file's st_dev against this table. Each fs's stat can take its own
+// locks, so the table is copied under mounts_lock and stat runs outside it.
+int proc_show_mountinfo(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    struct mount *mount;
+    lock(&mounts_lock);
+    size_t count = 0;
+    list_for_each_entry(&mounts, mount, mounts)
+        count++;
+    struct mount **table = malloc(count * sizeof(*table));
+    if (table == NULL) {
+        unlock(&mounts_lock);
+        return _ENOMEM;
+    }
+    size_t n = 0;
+    list_for_each_entry(&mounts, mount, mounts) {
+        mount->refcount++;
+        table[n++] = mount;
+    }
+    unlock(&mounts_lock);
+
+    // The list is longest mount point first: walk it backwards for root first,
+    // and a mount's parent is the next mount on from it whose point covers it.
+    for (size_t i = n; i-- > 0;) {
+        mount = table[i];
+        int parent = 1; // root's parent: an ID not in the table, as on Linux
+        for (size_t j = i + 1; j < n; j++) {
+            size_t len = strlen(table[j]->point);
+            if (strncmp(mount->point, table[j]->point, len) == 0 && mount->point[len] == '/') {
+                parent = table[j]->id;
+                break;
+            }
+        }
+        struct statbuf stat = {};
+        mount->fs->stat(mount, "", &stat);
+        const char *point = mount->point[0] == '\0' ? "/" : mount->point;
+
+        proc_printf(buf, "%d %d %d:%d / ", mount->id, parent, dev_major(stat.dev), dev_minor(stat.dev));
+        proc_print_escaped(buf, point);
+        proc_printf(buf, " %s", mount->flags & MS_READONLY_ ? "ro" : "rw");
+        if (mount->flags & MS_NOSUID_)
+            proc_printf(buf, ",nosuid");
+        if (mount->flags & MS_NODEV_)
+            proc_printf(buf, ",nodev");
+        if (mount->flags & MS_NOEXEC_)
+            proc_printf(buf, ",noexec");
+        proc_printf(buf, " - %s ", mount->fs->name);
+        proc_print_escaped(buf, mount->source);
+        proc_printf(buf, " %s", mount->flags & MS_READONLY_ ? "ro" : "rw");
+        if (strcmp(mount->info, "") != 0)
+            proc_printf(buf, ",%s", mount->info);
+        proc_printf(buf, "\n");
+    }
+    for (size_t i = 0; i < n; i++)
+        mount_release(table[i]);
+    free(table);
+    return 0;
+}
+
+// /proc/sys/kernel/overflow{uid,gid}: the IDs an unmapped user or group shows
+// as. bwrap reads them before it sets up a sandbox and stops when they are
+// missing.
+static int proc_show_overflowid(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "65534\n");
+    return 0;
+}
+
+static struct proc_children proc_sys_kernel_children = PROC_CHILDREN({
+    {"overflowgid", .show = proc_show_overflowid},
+    {"overflowuid", .show = proc_show_overflowid},
+});
+
+static struct proc_children proc_sys_children = PROC_CHILDREN({
+    {"kernel", S_IFDIR, .children = &proc_sys_kernel_children},
+});
+
 // Forward declaration for /proc/net
 extern struct proc_children proc_net_children;
 // [T-netfs-host-call] /proc/fs/netfs/<name> (fs/netfs.c)
@@ -156,6 +235,7 @@ struct proc_dir_entry proc_root_entries[] = {
     {"net", S_IFDIR, .children = &proc_net_children},
     {"self", S_IFLNK, .readlink = proc_readlink_self},
     {"stat", .show = proc_show_stat},
+    {"sys", S_IFDIR, .children = &proc_sys_children},
     {"uptime", .show = proc_show_uptime},
     {"version", .show = proc_show_version},
 };

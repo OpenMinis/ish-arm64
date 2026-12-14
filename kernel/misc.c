@@ -5,8 +5,10 @@
 #define PRCTL_SET_DUMPABLE_ 4
 #define PRCTL_SET_KEEPCAPS_ 8
 #define PRCTL_SET_NAME_ 15
+#define PRCTL_SET_NO_NEW_PRIVS_ 38
+#define PRCTL_GET_NO_NEW_PRIVS_ 39
 
-int_t sys_prctl(dword_t option, addr_t arg2, addr_t UNUSED(arg3), addr_t UNUSED(arg4), addr_t UNUSED(arg5)) {
+int_t sys_prctl(dword_t option, addr_t arg2, addr_t arg3, addr_t arg4, addr_t arg5) {
     switch (option) {
         // Nothing dumps core here, but sftp-server, sshd and other hardened
         // programs set this at startup and exit when it fails.
@@ -31,6 +33,20 @@ int_t sys_prctl(dword_t option, addr_t arg2, addr_t UNUSED(arg3), addr_t UNUSED(
             strcpy(current->comm, name);
             return 0;
         }
+        // bwrap (the sandbox of codex and flatpak), systemd and Chrome set
+        // this before anything else and give up when it fails. Once set it
+        // stays set; here it only turns off setuid/setgid on exec.
+        case PRCTL_SET_NO_NEW_PRIVS_:
+            STRACE("prctl(PR_SET_NO_NEW_PRIVS, %d)", arg2);
+            if (arg2 != 1 || arg3 != 0 || arg4 != 0 || arg5 != 0)
+                return _EINVAL;
+            current->no_new_privs = true;
+            return 0;
+        case PRCTL_GET_NO_NEW_PRIVS_:
+            STRACE("prctl(PR_GET_NO_NEW_PRIVS)");
+            if (arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0)
+                return _EINVAL;
+            return current->no_new_privs ? 1 : 0;
         default:
             STRACE("prctl(%#x)", option);
             return _EINVAL;

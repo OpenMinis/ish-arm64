@@ -763,12 +763,12 @@ int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) 
     if (err < 0)
         return err;
 
-    // setuid/setgid
-    if (stat.mode & S_ISUID) {
+    // setuid/setgid, which no_new_privs turns off
+    if ((stat.mode & S_ISUID) && !current->no_new_privs) {
         current->suid = current->euid;
         current->euid = stat.uid;
     }
-    if (stat.mode & S_ISGID) {
+    if ((stat.mode & S_ISGID) && !current->no_new_privs) {
         current->sgid = current->egid;
         current->egid = stat.gid;
     }

@@ -302,8 +302,12 @@ static ssize_t proc_pid_mem_pwrite(struct proc_entry *entry, struct proc_data *b
 
 
 static struct proc_dir_entry proc_pid_fd;
+static struct proc_dir_entry proc_pid_fdinfo_file;
 
-static bool proc_pid_fd_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+// The open descriptors of a task, as entries of the given kind: the links in
+// fd/ or the files in fdinfo/.
+static bool proc_pid_fds_readdir(struct proc_dir_entry *meta, struct proc_entry *entry,
+        unsigned long *index, struct proc_entry *next_entry) {
     struct task *task = proc_get_task(entry);
     // Task exited while its /proc/<pid>/fd dir was being iterated (e.g.
     // `find /proc` racing short-lived children). This function returns bool —
@@ -327,8 +331,16 @@ static bool proc_pid_fd_readdir(struct proc_entry *entry, unsigned long *index, 
     bool any_left = (unsigned) f < files->size;
     unlock(&files->lock);
     fdtable_release(files);
-    *next_entry = (struct proc_entry) {&proc_pid_fd, .pid = entry->pid, .fd = f};
+    *next_entry = (struct proc_entry) {meta, .pid = entry->pid, .fd = f};
     return any_left;
+}
+
+static bool proc_pid_fd_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+    return proc_pid_fds_readdir(&proc_pid_fd, entry, index, next_entry);
+}
+
+static bool proc_pid_fdinfo_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+    return proc_pid_fds_readdir(&proc_pid_fdinfo_file, entry, index, next_entry);
 }
 
 static void proc_pid_fd_getname(struct proc_entry *entry, char *buf) {
@@ -358,6 +370,44 @@ static int proc_pid_fd_readlink(struct proc_entry *entry, char *buf) {
     int err = generic_getpath(fd, buf);
     fd_close(fd);
     return err;
+}
+
+// /proc/<pid>/fdinfo/<n>: the position, the open flags (O_CLOEXEC included
+// when the descriptor has it), the mount ID that /proc/<pid>/mountinfo lists
+// and the inode, as Linux writes them.
+static int proc_pid_fdinfo_show(struct proc_entry *entry, struct proc_data *buf) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    // Same lock order as the fd/ readdir: drop pids_lock before files->lock.
+    struct fdtable *files = task->files;
+    files->refcount++;
+    proc_put_task(task);
+    lock(&files->lock);
+    struct fd *fd = fdtable_get(files, entry->fd);
+    bool cloexec = false;
+    if (fd != NULL) {
+        fd = fd_retain(fd);
+        cloexec = bit_test(entry->fd, files->cloexec);
+    }
+    unlock(&files->lock);
+    fdtable_release(files);
+    if (fd == NULL)
+        return _ENOENT;
+
+    long long pos = fd->offset;
+    if (fd->ops->lseek != NULL && (fd->type == S_IFREG || fd->type == S_IFDIR)) {
+        off_t_ off = fd->ops->lseek(fd, 0, LSEEK_CUR);
+        if (off >= 0)
+            pos = off;
+    }
+    unsigned flags = fd_getflags(fd) | (cloexec ? O_CLOEXEC_ : 0);
+    struct statbuf stat = {};
+    fd->mount->fs->fstat(fd, &stat);
+    proc_printf(buf, "pos:\t%lld\nflags:\t0%o\nmnt_id:\t%d\nino:\t%llu\n",
+            pos, flags, fd->mount->id, (unsigned long long) stat.inode);
+    fd_close(fd);
+    return 0;
 }
 
 static int proc_pid_exe_readlink(struct proc_entry *entry, char *buf) {
@@ -410,8 +460,10 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     {"cwd", S_IFLNK, .readlink = proc_pid_cwd_readlink},
     {"exe", S_IFLNK, .readlink = proc_pid_exe_readlink},
     {"fd", S_IFDIR, .readdir = proc_pid_fd_readdir},
+    {"fdinfo", S_IFDIR, .readdir = proc_pid_fdinfo_readdir},
     {"maps", .show = proc_pid_maps_show},
     {"mem", .pread = proc_pid_mem_pread, .pwrite = proc_pid_mem_pwrite},
+    {"mountinfo", .show = proc_show_mountinfo},
     {"stat", .show = proc_pid_stat_show},
     {"statm", .show = proc_pid_statm_show},
     {"task", S_IFDIR, .readdir = proc_pid_task_readdir},
@@ -422,6 +474,9 @@ struct proc_dir_entry proc_pid = {NULL, S_IFDIR,
 
 static struct proc_dir_entry proc_pid_fd = {NULL, S_IFLNK,
     .getname = proc_pid_fd_getname, .readlink = proc_pid_fd_readlink};
+
+static struct proc_dir_entry proc_pid_fdinfo_file = {NULL, S_IFREG,
+    .getname = proc_pid_fd_getname, .show = proc_pid_fdinfo_show};
 
 static struct proc_dir_entry proc_pid_task = {NULL, S_IFLNK,
     .getname = proc_pid_task_getname, .readlink = proc_pid_task_readlink};

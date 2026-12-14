@@ -19,9 +19,12 @@
 #include <netinet/tcp.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -553,6 +556,100 @@ static void test_tcp_query_socket_options(void) {
     close(s);
 }
 
+// codex's sandbox helper opens its state folder, reads /proc/self/fdinfo/<fd>
+// for the mount ID and looks that ID up in /proc/self/mountinfo; then bwrap
+// sets PR_SET_NO_NEW_PRIVS and reads /proc/sys/kernel/overflowuid. iSH had
+// none of the four, so `codex sandbox` stopped at "error building bubblewrap
+// command: No such file or directory" instead of reaching the namespace check.
+static int read_small(const char *path, char *buf, size_t size) {
+    int f = open(path, O_RDONLY | O_CLOEXEC);
+    if (f < 0)
+        return -1;
+    ssize_t n = read(f, buf, size - 1);
+    close(f);
+    if (n < 0)
+        return -1;
+    buf[n] = '\0';
+    return 0;
+}
+
+static void test_fdinfo_mountinfo(const char *file) {
+    section("/proc/self/fdinfo, /proc/self/mountinfo (codex sandbox)");
+    int f = open(file, O_RDONLY | O_CLOEXEC);
+    if (f < 0) {
+        check(0, "setup: open the file");
+        return;
+    }
+    lseek(f, 5, SEEK_SET);
+    char path[64], info[512];
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", f);
+    check(read_small(path, info, sizeof(info)) == 0, "/proc/self/fdinfo/<fd> opens");
+    long long pos = -1;
+    unsigned flags = 0;
+    int mnt_id = -1;
+    unsigned long long ino = 0;
+    char *p;
+    if ((p = strstr(info, "pos:")) != NULL) sscanf(p, "pos: %lld", &pos);
+    if ((p = strstr(info, "flags:")) != NULL) sscanf(p, "flags: %o", &flags);
+    if ((p = strstr(info, "mnt_id:")) != NULL) sscanf(p, "mnt_id: %d", &mnt_id);
+    if ((p = strstr(info, "ino:")) != NULL) sscanf(p, "ino: %llu", &ino);
+    struct stat st;
+    fstat(f, &st);
+    check(pos == 5, "fdinfo pos is the offset lseek set");
+    check((flags & O_CLOEXEC) && (flags & O_ACCMODE) == O_RDONLY, "fdinfo flags: O_RDONLY with O_CLOEXEC");
+    check(ino == (unsigned long long) st.st_ino, "fdinfo ino matches fstat");
+
+    DIR *d = opendir("/proc/self/fdinfo");
+    int listed = 0;
+    if (d != NULL) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL)
+            if (atoi(e->d_name) == f && e->d_name[0] != '.')
+                listed = 1;
+        closedir(d);
+    }
+    check(listed, "/proc/self/fdinfo lists the fd");
+    close(f);
+
+    static char mounts[65536];
+    check(read_small("/proc/self/mountinfo", mounts, sizeof(mounts)) == 0, "/proc/self/mountinfo opens");
+    int found = 0, dev_ok = 0;
+    for (char *line = strtok(mounts, "\n"); line != NULL; line = strtok(NULL, "\n")) {
+        int id, parent;
+        unsigned maj, min;
+        if (sscanf(line, "%d %d %u:%u", &id, &parent, &maj, &min) != 4 || id != mnt_id)
+            continue;
+        found = 1;
+        dev_ok = makedev(maj, min) == st.st_dev && strstr(line, " - ") != NULL;
+    }
+    check(found, "the fdinfo mnt_id is a mountinfo line");
+    check(dev_ok, "that line's major:minor is the file's st_dev");
+
+    char buf[32] = "";
+    check(read_small("/proc/sys/kernel/overflowuid", buf, sizeof(buf)) == 0 && atoi(buf) == 65534,
+          "/proc/sys/kernel/overflowuid reads 65534");
+
+    // In a child: no_new_privs cannot be cleared, and it would stay on for
+    // the rest of the test run.
+    pid_t pid = fork();
+    if (pid == 0) {
+        int ok = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0
+              && prctl(PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0) < 0 && errno == EINVAL
+              && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+              && prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1;
+        pid_t grandchild = fork();
+        if (grandchild == 0)
+            _exit(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 ? 0 : 1);
+        int gst = 1;
+        waitpid(grandchild, &gst, 0);
+        _exit(ok ? (WIFEXITED(gst) && WEXITSTATUS(gst) == 0 ? 0 : 2) : 1);
+    }
+    int status = -1;
+    waitpid(pid, &status, 0);
+    check(WIFEXITED(status) && WEXITSTATUS(status) != 1, "PR_SET/GET_NO_NEW_PRIVS (1 only, then reads 1)");
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "no_new_privs is inherited by fork");
+}
+
 int main(int argc, char **argv) {
     // Optional extra path to check stat/fstat on, e.g. a fakefs mount point.
     const char *extra_path = argc > 1 ? argv[1] : NULL;
@@ -587,6 +684,7 @@ int main(int argc, char **argv) {
     test_posix_timer_sigev_signal();
     test_unlink_directory();
     test_tcp_query_socket_options();
+    test_fdinfo_mountinfo(file);
 
     printf("\n================ RESULT ================\n");
     printf("  PASS: %d    FAIL: %d\n", pass, fail);

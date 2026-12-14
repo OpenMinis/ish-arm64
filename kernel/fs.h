@@ -78,6 +78,9 @@ struct mount {
     const struct fs_ops *fs;
     unsigned refcount;
     struct list mounts;
+    // The mount ID /proc/<pid>/mountinfo and /proc/<pid>/fdinfo/<n> show;
+    // 0 for the internal mounts that are never in the list.
+    int id;
 
     int root_fd;
     union {
