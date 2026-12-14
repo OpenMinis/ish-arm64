@@ -772,6 +772,57 @@ static void test_pdeathsig(void) {
     check(strchr(buf, 'd') != NULL, "the signal arrives when the parent exits");
 }
 
+// SQLite (WAL) locks the bytes 120..127 of its -shm file one by one with
+// F_SETLK. A 64-bit guest's struct flock was read with 32-bit offsets, so a
+// lock of byte N covered bytes 0..N-1 and they all overlapped: codex's
+// databases failed with "locking protocol" / "database is locked".
+static void test_flock_layout(void) {
+    section("fcntl F_SETLK/F_GETLK struct flock layout (SQLite WAL)");
+    char path[] = "/tmp/regress_flock_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        check(0, "setup: mkstemp");
+        return;
+    }
+    ftruncate(fd, 4096);
+    struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 120, .l_len = 1};
+    check(fcntl(fd, F_SETLK, &fl) == 0, "lock byte 120");
+    int p[2], q[2];
+    pipe(p);
+    pipe(q);
+    pid_t c = fork();
+    if (c == 0) {
+        int f = open(path, O_RDWR);
+        char res[5] = "....";
+        struct flock a = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 121, .l_len = 1};
+        res[0] = fcntl(f, F_SETLK, &a) == 0 ? 'y' : 'n';
+        struct flock b = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 120, .l_len = 1};
+        res[1] = fcntl(f, F_SETLK, &b) == -1 && (errno == EAGAIN || errno == EACCES) ? 'y' : 'n';
+        struct flock g = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 100, .l_len = 50};
+        fcntl(f, F_GETLK, &g);
+        res[2] = g.l_type == F_WRLCK && g.l_start == 120 && g.l_len == 1 && g.l_pid == getppid() ? 'y' : 'n';
+        write(q[1], "r", 1); // parent unlocks after this
+        struct flock w = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 120, .l_len = 1};
+        res[3] = fcntl(f, F_SETLKW, &w) == 0 ? 'y' : 'n';
+        write(p[1], res, 4);
+        _exit(0);
+    }
+    char r;
+    read(q[0], &r, 1);
+    usleep(100000);
+    struct flock un = {.l_type = F_UNLCK, .l_whence = SEEK_SET, .l_start = 120, .l_len = 1};
+    fcntl(fd, F_SETLK, &un);
+    char res[5] = "";
+    read(p[0], res, 4);
+    waitpid(c, NULL, 0);
+    check(res[0] == 'y', "another process locks byte 121 beside it");
+    check(res[1] == 'y', "another process cannot lock byte 120");
+    check(res[2] == 'y', "F_GETLK reports start 120, len 1 and the owner's pid");
+    check(res[3] == 'y', "F_SETLKW waits for the unlock, then gets it");
+    close(fd);
+    unlink(path);
+}
+
 int main(int argc, char **argv) {
     // Optional extra path to check stat/fstat on, e.g. a fakefs mount point.
     const char *extra_path = argc > 1 ? argv[1] : NULL;
@@ -809,6 +860,7 @@ int main(int argc, char **argv) {
     test_fdinfo_mountinfo(file);
     test_rw_v2_offsets();
     test_pdeathsig();
+    test_flock_layout();
 
     printf("\n================ RESULT ================\n");
     printf("  PASS: %d    FAIL: %d\n", pass, fail);

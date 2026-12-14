@@ -313,12 +313,62 @@ int fd_setflags(struct fd *fd, int flags) {
     return 0;
 }
 
+// [T-ish-flock-64bit-layout] The struct flock of F_GETLK/F_SETLK/F_SETLKW.
+// A 32-bit guest has 32-bit offsets, packed. A 64-bit guest (arm64, x86_64)
+// has only the one struct, laid out as C does: the 64-bit offsets start at
+// 8, after padding, and pid is at 24. It was read as the 32-bit one, so a
+// lock of byte N became one of bytes 0..N-1: SQLite's WAL locks bytes
+// 120..127 of the -shm file one by one, every one of them overlapped every
+// other, and codex's databases failed with SQLITE_BUSY and SQLITE_PROTOCOL
+// ("locking protocol"), each after a 10 s busy wait.
+#ifdef GUEST_64BIT
+struct flock_native_ {
+    word_t type;
+    word_t whence;
+    dword_t pad;
+    qword_t start;
+    qword_t len;
+    dword_t pid;
+    dword_t pad2;
+} __attribute__((packed));
+_Static_assert(sizeof(struct flock_native_) == 32, "64-bit struct flock");
+#else
+#define flock_native_ flock32_
+#endif
+
+static int flock_read_native(addr_t arg, struct flock_ *flock) {
+    struct flock_native_ native;
+    if (user_read(arg, &native, sizeof(native)))
+        return _EFAULT;
+    flock->type = native.type;
+    flock->whence = native.whence;
+    flock->start = (off_t_) native.start;
+    flock->len = (off_t_) native.len;
+    flock->pid = native.pid;
+#ifndef GUEST_64BIT
+    // 32-bit offsets are signed: SEEK_END/SEEK_CUR take negative starts
+    flock->start = (int32_t) native.start;
+    flock->len = (int32_t) native.len;
+#endif
+    return 0;
+}
+
+static int flock_write_native(addr_t arg, struct flock_ *flock) {
+    struct flock_native_ native = {
+        .type = flock->type,
+        .whence = flock->whence,
+        .start = flock->start,
+        .len = flock->len,
+        .pid = flock->pid,
+    };
+    return user_write(arg, &native, sizeof(native)) ? _EFAULT : 0;
+}
+
 dword_t sys_fcntl(fd_t f, dword_t cmd, addr_t arg) {
     struct fdtable *table = current->files;
     struct fd *fd = f_get(f);
     if (fd == NULL)
         return _EBADF;
-    struct flock32_ flock32;
     struct flock_ flock;
     fd_t new_f;
     int err;
@@ -355,23 +405,12 @@ dword_t sys_fcntl(fd_t f, dword_t cmd, addr_t arg) {
 
         case F_GETLK_:
             STRACE("fcntl(%d, F_GETLK, %#x)", f, arg);
-            if (user_read(arg, &flock32, sizeof(flock32)))
-                return _EFAULT;
-            flock.type = flock32.type;
-            flock.whence = flock32.whence;
-            flock.start = flock32.start;
-            flock.len = flock32.len;
-            flock.pid = flock32.pid;
+            err = flock_read_native(arg, &flock);
+            if (err < 0)
+                return err;
             err = fcntl_getlk(fd, &flock);
-            if (err >= 0) {
-                flock32.type = flock.type;
-                flock32.whence = flock.whence;
-                flock32.start = flock.start;
-                flock32.len = flock.len;
-                flock32.pid = flock.pid;
-                if (user_write(arg, &flock32, sizeof(flock32)))
-                    return _EFAULT;
-            }
+            if (err >= 0)
+                err = flock_write_native(arg, &flock);
             return err;
 
         case F_GETLK64_:
@@ -387,21 +426,17 @@ dword_t sys_fcntl(fd_t f, dword_t cmd, addr_t arg) {
         case F_SETLK_:
         case F_SETLKW_:
             STRACE("fcntl(%d, F_SETLK%*s, %#x)", f, cmd == F_SETLKW_, "W", arg);
-            if (user_read(arg, &flock32, sizeof(flock32)))
-                return _EFAULT;
-            flock.type = flock32.type;
-            flock.whence = flock32.whence;
-            flock.start = flock32.start;
-            flock.len = flock32.len;
-            flock.pid = flock32.pid;
-            return fcntl_setlk(fd, &flock, cmd == F_SETLKW64_);
+            err = flock_read_native(arg, &flock);
+            if (err < 0)
+                return err;
+            return fcntl_setlk(fd, &flock, cmd == F_SETLKW_);
 
         case F_SETLK64_:
         case F_SETLKW64_:
-            STRACE("fcntl(%d, F_SETLK%*s64, %#x)", f, cmd == F_SETLKW_, "W", arg);
+            STRACE("fcntl(%d, F_SETLK%*s64, %#x)", f, cmd == F_SETLKW64_, "W", arg);
             if (user_read(arg, &flock, sizeof(flock)))
                 return _EFAULT;
-            return fcntl_setlk(fd, &flock, cmd == F_SETLKW_);
+            return fcntl_setlk(fd, &flock, cmd == F_SETLKW64_);
 
         default:
             STRACE("fcntl(%d, %d)", f, cmd);
