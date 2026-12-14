@@ -1415,7 +1415,18 @@ void handle_interrupt(int interrupt) {
         addr_t ill_ip = cpu->pc;
 #endif
         enum trap_verdict verdict = trap_seen(SIGILL_, ill_ip, ill_ip);
-        if (verdict == TRAP_LOG) {
+        // A program that catches SIGILL is probing for CPU features (OpenSSL
+        // and ring try SHA3 and SVE instructions this way when codex starts):
+        // it expects the signal, and the dump on the terminal broke its
+        // screen. Log only a SIGILL that will kill the program.
+        bool ill_caught = false;
+        if (current->sighand != NULL) {
+            lock(&current->sighand->lock);
+            addr_t handler = current->sighand->action[SIGILL_].handler;
+            unlock(&current->sighand->lock);
+            ill_caught = handler != SIG_DFL_ && handler != SIG_IGN_ && !sigset_has(current->blocked, SIGILL_);
+        }
+        if (verdict == TRAP_LOG && !ill_caught) {
 #if defined(GUEST_X86) || !defined(GUEST_ARM64)
             printk("%d(%s) illegal instruction at 0x%llx: ", current->pid, current->comm,
                    (unsigned long long) ill_ip);

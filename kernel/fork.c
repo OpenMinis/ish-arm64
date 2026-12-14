@@ -167,6 +167,7 @@ static void fork_rate_wait(struct task *task) {
 #define CLONE_NEWUSER_ 0x10000000
 #define CLONE_NEWPID_ 0x20000000
 #define CLONE_NEWNET_ 0x40000000
+#define CLONE_NS_FLAGS (CLONE_NEWNS_|CLONE_NEWCGROUP_|CLONE_NEWUTS_|CLONE_NEWIPC_|CLONE_NEWUSER_|CLONE_NEWPID_|CLONE_NEWNET_)
 #define CLONE_IO_ 0x80000000
 #define IMPLEMENTED_FLAGS (CLONE_VM_|CLONE_FILES_|CLONE_FS_|CLONE_SIGHAND_|CLONE_SYSVSEM_|CLONE_VFORK_|CLONE_THREAD_|\
         CLONE_SETTLS_|CLONE_CHILD_SETTID_|CLONE_PARENT_SETTID_|CLONE_CHILD_CLEARTID_|CLONE_DETACHED_)
@@ -305,7 +306,11 @@ fail_free_mem:
 dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t ctid) {
     STRACE("clone(0x%x, 0x%x, 0x%x, 0x%x, 0x%x)", flags, stack, ptid, tls, ctid);
     if (flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS) {
-        FIXME("unimplemented clone flags 0x%x", flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS);
+        // No namespaces here: EINVAL is what Linux says when it is built
+        // without them, and sandboxes (bwrap) try one and say so themselves,
+        // so that is not worth a line on the terminal.
+        if (flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS & ~CLONE_NS_FLAGS)
+            FIXME("unimplemented clone flags 0x%x", flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS);
         return _EINVAL;
     }
     if (flags & CLONE_SIGHAND_ && !(flags & CLONE_VM_))
