@@ -140,13 +140,15 @@
 .endr
 
 # same as above, but only atomics
+# [T-ish-x86-atomic-flags] The flags are the operation's, saved with pushfq
+# before the lock cmpxchg that publishes the result sets its own: setf_oc
+# after it recorded the compare's CF/OF (always clear). adc/sbb read the
+# guest's carry inside the loop, after setf_a (whose orl clears CF) and
+# again on a retry. not leaves the flags alone; neg sets them as 0 - val.
 .macro _do_op_atomic op, arg, size, s, ss
     .ifin(\op, and,or,xor)
         clearf_a
         clearf_oc
-    .endifin
-    .ifin(\op, adc,sbb)
-        btw $0, CPU_cf(%_cpu)
     .endifin
 
     mov\ss \arg, %r15\s
@@ -166,6 +168,12 @@
     .ifin(\op, inc,dec)
         setf_a src=$1, dst=%r14\s, ss=\ss
     .endifin
+    .ifc \op,neg
+        setf_a src=%r14\s, dst=$0, ss=\ss
+    .endif
+    .ifin(\op, adc,sbb)
+        btw $0, CPU_cf(%_cpu)
+    .endifin
 
     .ifin(\op, add,sub,adc,sbb,and,or,xor)
         \op\ss %tmp\s, %r14\s
@@ -173,26 +181,33 @@
     .ifc \op,xadd
         add\ss %tmp\s, %r14\s
     .endif
-    .ifin(\op, inc,dec)
+    .ifin(\op, inc,dec,not,neg)
         \op\ss %r14\s
     .endifin
+    pushfq
     lock cmpxchg\ss %r14\s, \arg
-    jnz 1b
+    jz 2f
+    add $8, %rsp
+    jmp 1b
+2:
+    popfq
     mov %r15, %rax
-    .ifc \op,xadd
-        add $8, %rsp
-    .endif
 
-    .ifin(\op, add,sub,adc,sbb,xadd)
+    .ifin(\op, add,sub,adc,sbb,xadd,neg)
         setf_oc
     .endifin
     .ifin(\op, inc,dec)
         seto CPU_of(%_cpu)
     .endifin
+    .ifc \op,xadd
+        add $8, %rsp
+    .endif
+    .ifnc \op,not
     # setf_zsp is apparently broken in such a way that it can only use _tmp
     xchg %r14, %r10
     setf_zsp %tmp\s, \ss
     xchg %r14, %r10
+    .endif
 .endm
 .macro do_op_atomic op, size, arg
     ss \size, _do_op_atomic, \op, \arg
@@ -206,7 +221,7 @@
         gret 1
 .endm
 
-.irp op, add,sub,adc,sbb,and,or,xor,inc,dec,xadd
+.irp op, add,sub,adc,sbb,and,or,xor,inc,dec,xadd,not,neg
     .irp size, SIZE_LIST
         do_op_size_atomic \op, \size
     .endr

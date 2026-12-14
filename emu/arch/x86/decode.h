@@ -1618,6 +1618,27 @@ restart:
                 case 0xff: TRACEI("lock grp5 modrm\t");
                            READMODRM_MEM; GRP5_ATOMIC(modrm_val,oz); break;
 
+                // xchg with memory locks with or without the prefix
+                case 0x86: TRACEI("lock xchg reg8, modrm8");
+                           READMODRM_MEM; XCHG(modrm_reg, modrm_val,8); break;
+                case 0x87: TRACEI("lock xchg reg, modrm");
+                           READMODRM_MEM; XCHG(modrm_reg, modrm_val,oz); break;
+
+#ifdef ATOMIC_NOT
+// [T-ish-x86-atomic-flags] tokio (codex) uses lock not
+#define GRP3_ATOMIC(val,z) \
+    switch (modrm.opcode) { \
+        case 2: TRACE("lock not"); ATOMIC_NOT(val,z); break; \
+        case 3: TRACE("lock neg"); ATOMIC_NEG(val,z); break; \
+        default: TRACE("undefined"); UNDEFINED; \
+    }
+                case 0xf6: TRACEI("lock grp3 modrm8\t");
+                           READMODRM_MEM; GRP3_ATOMIC(modrm_val,8); break;
+                case 0xf7: TRACEI("lock grp3 modrm\t");
+                           READMODRM_MEM; GRP3_ATOMIC(modrm_val,oz); break;
+#undef GRP3_ATOMIC
+#endif
+
                 default: TRACE("undefined"); UNDEFINED;
             }
             break;
