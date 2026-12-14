@@ -1299,7 +1299,15 @@ static uint16_t succ_live(uint64_t addr) {
         written |= c.fw;
         if (written == F_ALL)
             return live;
-        if (c.kind == K_JCC || c.kind == K_JMP)
+        // [T-ish-xlat-succ-transfer] Where control leaves the straight line
+        // the flags go on to code this scan does not see: a call's callee,
+        // a return's or an indirect jump's target. Reading on past them took
+        // the next function's flag writes as this path's, the exit dropped
+        // flags the code after a return read, and claude (JSC JIT code)
+        // went wrong on an x86_64 guest (settings "validation failure" in a
+        // loop, no answer).
+        if (c.kind == K_JCC || c.kind == K_JMP || c.kind == K_CALL || c.kind == K_CALLI ||
+                c.kind == K_JMPI || c.kind == K_RET)
             break;
         addr = g.next;
     }
