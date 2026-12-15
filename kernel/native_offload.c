@@ -185,7 +185,11 @@ int native_offload_add(const char *spec) {
 #endif // HAS_POSIX_SPAWN
 
 int native_offload_add_handler(const char *guest_name, native_handler_func handler) {
-    if (offload_count >= NATIVE_OFFLOAD_MAX) return -1;
+    if (offload_count >= NATIVE_OFFLOAD_MAX) {
+        fprintf(stderr, "native_offload: too many entries (max %d), %s not registered\n",
+                NATIVE_OFFLOAD_MAX, guest_name);
+        return -1;
+    }
     struct offload_entry *e = &offload_entries[offload_count++];
     e->guest_name = strdup(guest_name);
     e->native_path = NULL;

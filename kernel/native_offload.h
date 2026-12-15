@@ -48,7 +48,11 @@ struct task;
 //
 // ============================================================================
 
-#define NATIVE_OFFLOAD_MAX 32
+// Room for every in-process command the app registers. 32 ran out once the
+// apps passed 32 commands (macOS registers ~36, iOS ~34): the commands
+// registered last (minis-config on macOS, minis-debug on iOS) were silently
+// dropped, and their 0-byte guest stubs then ran as empty scripts, exit 0.
+#define NATIVE_OFFLOAD_MAX 128
 
 // Handler function signature. Called in-process on the guest thread.
 // Receives translated argv (guest absolute paths → host paths) and
