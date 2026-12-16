@@ -1151,6 +1151,9 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 // (poke/timer checks the gadget path would do) and re-enter.
                 frame->last_block = NULL;
                 interrupt = INT_NONE;
+#if defined(ISH_JIT) && defined(GUEST_ARM64)
+                jit_poll_arm(&frame->cpu);
+#endif
                 if (__atomic_exchange_n(frame->cpu.poked_ptr, false, __ATOMIC_ACQUIRE))
                     interrupt = INT_TIMER;
                 else if ((++frame->cpu.cycle & ((1 << 10) - 1)) == 0)
@@ -1350,10 +1353,18 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         in_jit = 1;
 #ifdef ISH_JIT
         jit_exec_ready();
+#ifdef GUEST_ARM64
+        jit_poll_ready(&frame->cpu);
+#endif
 #endif
         interrupt = fiber_enter(block, frame, tlb);
         in_jit = 0;
         jit_frame = NULL;
+#if defined(ISH_JIT) && defined(GUEST_ARM64)
+        // A poll fault brought us here: the page is readable again before the
+        // poke is looked at below, so a poke after that look faults the next poll.
+        jit_poll_arm(&frame->cpu);
+#endif
 #if defined(ISH_XJIT) && defined(GUEST_X86_64)
         if (interrupt == INT_XJIT_PROMOTE) {
             struct fiber_block *hot = frame->xjit_promote;
@@ -1778,5 +1789,26 @@ void cpu_poke(struct cpu_state *cpu) {
     __atomic_store_n(cpu->poked_ptr, true, __ATOMIC_SEQ_CST);
 #ifdef VM_BACKEND
     vm_poke(cpu);
+#endif
+#if defined(ISH_JIT) && defined(GUEST_ARM64)
+    jit_poll_disarm(cpu);   // native code polls instead of counting: make its next poll fault
+#endif
+}
+
+void cpu_poll_init(struct cpu_state *cpu) {
+#if defined(ISH_JIT) && defined(GUEST_ARM64)
+    cpu->poll_page = jit_poll_alloc();
+    cpu->poll_dis = false;
+#else
+    (void) cpu;
+#endif
+}
+
+void cpu_poll_release(struct cpu_state *cpu) {
+#if defined(ISH_JIT) && defined(GUEST_ARM64)
+    jit_poll_free(cpu->poll_page);
+    cpu->poll_page = NULL;
+#else
+    (void) cpu;
 #endif
 }

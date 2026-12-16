@@ -101,6 +101,8 @@ bool jit_cont_enabled(void) {
 #endif
 }
 static bool fastmem;      // ISH_FASTMEM=0 turns off: the window's alias faults instead of the byte map checks
+static _Atomic uint64_t st_poll_faults, st_poll_unset;
+static bool poll_on;      // ISH_JIT_POLL=0 turns off: back edges read the thread's poll page instead of counting (jit_poll_*)
 #endif
 // ISH_JIT_HOT=<n>: translate a block when it runs the n-th time (1: at once).
 // Windows waits: start-up code that runs a few times costs more to translate
@@ -661,7 +663,7 @@ static void pin_init(bool on) {
     // (x29 = x9 - code) as its last word
     // x9 = &code[0] (2 words), load_pinned(), cross-module entry (1 word)
 #if ISH_OPT
-    prologue_words = n_pinned + (n_pinned ? 2 : 0) + (live_flags ? 2 : 0) + (sba_jit ? 1 : 0) + (pic_on ? 3 : 0);
+    prologue_words = n_pinned + (n_pinned ? (poll_on ? 1 : 2) : 0) + (live_flags ? 2 : 0) + (sba_jit ? 1 : 0) + (pic_on ? 3 : 0);
 #else
     prologue_words = n_pinned + (n_pinned ? 1 : 0) + (pic_on ? 3 : 0);
 #endif
@@ -730,6 +732,9 @@ struct em {
     // block's own loop head; promoted: emitted with the loop's registers promoted
     struct { unsigned at, d_unch, d_undo; int8_t link; bool fwd, direct, self, promoted; } mid[4];
     unsigned nmid;
+    // Polls (poll_on): the `ldr wzr, [x15]` at acc faults into the code at slow
+    struct { unsigned acc, slow; } poll[64];
+    unsigned npoll;
     bool promoted;         // the code being emitted runs with the promoted registers in place
     bool seg_start;        // this segment begins at the block's first unit (loop_head is the block's start)
     unsigned promo_end;    // code position of the first unit after the promoted region
@@ -839,7 +844,9 @@ static void writeback(struct em *e, int g) {
 static void load_pinned(struct em *e) {
     for (int i = 0; i < n_pinned; i++)
         put(e, 0xF9400000u | ((greg_off(pin_guest[i]) / 8) << 10) | (1u << 5) | (uint32_t) pin_host[i]);
-    if (n_pinned) {
+    if (n_pinned && poll_on) {
+        put(e, 0xF9400000u | ((CPU_poll_page / 8) << 10) | (1u << 5) | H_CYC);   // ldr x15, [x1, #poll_page]
+    } else if (n_pinned) {
         put(e, 0xB9400000u | ((CPU_cycle / 4) << 10) | (1u << 5) | H_CYC);   // ldr w15, [x1, #cycle]
 #if ISH_OPT
         put(e, 0x530A25EFu);                                                 // lsl w15, w15, #22
@@ -868,7 +875,16 @@ static void emit_promote(struct em *e) {
 }
 
 // Count a cycle; returns the branch to patch to where the wrap goes (timer / poke).
+#define POLL_AT 0x80000000u   // emit_count() handle of a poll: patch_here() sets where its fault goes
 static unsigned emit_count(struct em *e) {
+    if (poll_on) {
+        // x15 = the thread's poll page: readable until a poke (jit_poll_disarm())
+        if (e->npoll == sizeof(e->poll) / sizeof(e->poll[0])) { e->fail = true; return ~0u; }
+        e->poll[e->npoll].acc = e->n;
+        e->poll[e->npoll].slow = ~0u;
+        put(e, 0xB94001FFu);                                           // ldr wzr, [x15]
+        return POLL_AT | e->npoll++;
+    }
 #if ISH_OPT
     put(e, 0x115001EFu);                                           // add w15, w15, #1 << 22
     unsigned at = e->n; put(e, 0x3400000Fu);                       // cbz w15, wrapped
@@ -1113,7 +1129,7 @@ static void make_exit_stub(void) {
     unsigned n = 0;
     for (int i = 0; i < n_pinned; i++)
         stub[n++] = 0xF9000000u | ((greg_off(pin_guest[i]) / 8) << 10) | (1u << 5) | (uint32_t) pin_host[i];
-    if (n_pinned) {
+    if (n_pinned && !poll_on) {
 #if ISH_OPT
         stub[n++] = 0x53167DEFu;   // lsr w15, w15, #22
 #endif
@@ -2129,9 +2145,21 @@ bool jit_fastmem_fault(void *ucontext) {
     uint32_t ent = __atomic_load_n(sh, __ATOMIC_ACQUIRE);
     if (!(ent & FM_IDX))
         return false;
+    uintptr_t far = FM_FAR(uc);
+    if (poll_on && far == FM_X(uc, 15) && far) {
+        // a poll of a page a poke made unreadable: the edge's slow path, which
+        // leaves for the run loop; that makes the page readable again
+        struct cpu_state *cpu = (struct cpu_state *) FM_X(uc, 1);
+        if ((uintptr_t) cpu->poll_page == far) {
+            __atomic_store_n(&cpu->poll_dis, true, __ATOMIC_RELEASE);
+            atomic_fetch_add_explicit(&st_poll_faults, 1, memory_order_relaxed);
+            FM_PC(uc) = (uintptr_t) region + 4 * (uintptr_t) ((ent & FM_IDX) - 1);
+            return true;
+        }
+    }
     // x2 = &tlb->entries in native code
     struct tlb *tlb = (struct tlb *) (FM_X(uc, 2) - offsetof(struct tlb, entries));
-    uintptr_t far = FM_FAR(uc), xb = (uintptr_t) tlb->sba_xbase;
+    uintptr_t xb = (uintptr_t) tlb->sba_xbase;
     if (!xb || far < xb - SBA_GUARD || far >= xb + SBA_SPAN + SBA_CHUNK + SBA_GUARD)
         return false;
     bool write = FM_WRITE(uc);
@@ -2152,11 +2180,82 @@ bool jit_fastmem_fault(void *ucontext) {
 #endif   // ISH_SBA
 #endif
 
+// ---- poll pages (poll_on) ----
+static pthread_mutex_t poll_lock = PTHREAD_MUTEX_INITIALIZER;
+static void **poll_free;
+static unsigned npoll_free, cap_poll_free;
+static size_t poll_page_size;
+
+// A page is never unmapped: a poke to a task that is gone may still
+// mprotect() it, which must not hit whatever took its place.
+void *jit_poll_alloc(void) {
+    // Before jit_init() (the first task is made before any code runs) there
+    // is no page yet: jit_poll_ready() gets one before native code runs.
+    if (!poll_on)
+        return NULL;
+    pthread_mutex_lock(&poll_lock);
+    void *p = NULL;
+    if (npoll_free) {
+        p = poll_free[--npoll_free];
+        mprotect(p, poll_page_size, PROT_READ);
+    }
+    pthread_mutex_unlock(&poll_lock);
+    if (!p) {
+        // Written once, so that it is a page of its own: a read-only
+        // anonymous page is the kernel's shared zero page, whose loads a
+        // Linux VM on an M4 ran markedly slower than the counting it replaces.
+        p = mmap(NULL, poll_page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED)
+            return NULL;
+        *(volatile uint8_t *) p = 1;
+        mprotect(p, poll_page_size, PROT_READ);
+    }
+    return p;
+}
+
+void jit_poll_free(void *page) {
+    if (!page)
+        return;
+    pthread_mutex_lock(&poll_lock);
+    if (npoll_free == cap_poll_free) {
+        unsigned cap = cap_poll_free ? 2 * cap_poll_free : 64;
+        void **n = realloc(poll_free, cap * sizeof(*n));
+        if (n) { poll_free = n; cap_poll_free = cap; }
+    }
+    if (npoll_free < cap_poll_free)
+        poll_free[npoll_free++] = page;
+    pthread_mutex_unlock(&poll_lock);
+}
+
+void jit_poll_ready(struct cpu_state *cpu) {
+    if (poll_on && !cpu->poll_page) {
+        cpu->poll_page = jit_poll_alloc();
+    }
+}
+
+void jit_poll_disarm(struct cpu_state *cpu) {
+    void *p = __atomic_load_n(&cpu->poll_page, __ATOMIC_ACQUIRE);
+    if (poll_on && p)
+        mprotect(p, poll_page_size, PROT_NONE);
+}
+
+void jit_poll_arm(struct cpu_state *cpu) {
+    if (poll_on && cpu->poll_page && __atomic_exchange_n(&cpu->poll_dis, false, __ATOMIC_ACQ_REL))
+        mprotect(cpu->poll_page, poll_page_size, PROT_READ);
+}
+
 static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t orig_first, unsigned first_pos) {
 #if ISH_OPT
     set_role(e, ROLE_TLB);
     emit_mid_edges(e, b);
     emit_window_slow_paths(e);
+    // polls: their faults are looked up like the window accesses' (fm_record())
+    for (unsigned k = 0; k < e->npoll && !e->fail; k++) {
+        if (e->poll[k].slow == ~0u || e->nfm == sizeof(e->fm) / sizeof(e->fm[0])) { atomic_fetch_add_explicit(&st_poll_unset, 1, memory_order_relaxed); e->fail = true; break; }
+        e->fm[e->nfm].acc = e->poll[k].acc;
+        e->fm[e->nfm++].slow = e->poll[k].slow;
+    }
+    if (e->fail) return NULL;
 #endif
     // one stub per distinct stream position
     unsigned stub_pos[256], stub_at[256], ns = 0;
@@ -2396,6 +2495,11 @@ void jit_unlink(struct fiber_block *from, int i) {
 
 // Patch the branch at `at` (b.cond / cbz / tbz / b) to jump to the current end.
 static void patch_here(struct em *e, unsigned at) {
+    if (at & POLL_AT) {   // a poll (emit_count()): its fault comes here
+        if ((at & ~POLL_AT) < e->npoll)
+            e->poll[at & ~POLL_AT].slow = e->n;
+        return;
+    }
     // A full buffer makes put() fail and leaves `at` == n: buf[n] is past the
     // end (it is e->n itself), so never patch then; the segment is dropped.
     if (e->fail || at >= e->n) {
@@ -2449,6 +2553,19 @@ static void emit_native_dispatch_ex(struct em *e, bool block_start) {
             put(e, 0xF9000000u | ((LOCAL_last_block / 8) << 10) | (1u << 5) | 10);   // str x10, [x1, #last_block]
         put(e, 0xF9400000u | ((FIBER_BLOCK_addr / 8) << 10) | (10u << 5) | 11);  // ldr x11, [x10, #addr]
         put(e, 0xF9000000u | ((CPU_pc / 8) << 10) | (1u << 5) | 11);             // str x11, [x1, #pc]
+        // Heat (ISH_JIT_HOT > 1): the run loop counts the entries of a block
+        // that waits to get hot, but a block entered from native code this
+        // way runs its gadgets without the run loop seeing it. Count it here
+        // and go through the run loop every 16th time, so that it gets its
+        // translation (jit_block_heat_due()); with cycle counting the count
+        // wrapping on the edge used to get it there, polls never leave.
+        put(e, 0x79400000u | ((offsetof(struct fiber_block, jit_heat) / 2) << 10) | (10u << 5) | 11);   // ldrh w11, [x10, #jit_heat]
+        put(e, 0x1100056Bu);                                                     // add w11, w11, #1
+        put(e, 0x79000000u | ((offsetof(struct fiber_block, jit_heat) / 2) << 10) | (10u << 5) | 11);   // strh w11, [x10, #jit_heat]
+        put(e, 0x12000D6Cu);                                                     // and w12, w11, #0xf
+        unsigned gadgets = e->n; put(e, 0x3500000Cu);                            // cbnz w12, gadgets
+        emit_exit(e, (uintptr_t) jit_fiber_ret);                                 // the run loop: hot now?
+        patch_here(e, gadgets);
     }
     emit_exit_x8(e);                                             // not native: store, br x8
 }
@@ -3079,7 +3196,7 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
 #if ISH_OPT
     if (direct) {
         if (d_undo != ~0u) patch_here(e, d_undo);
-        put(e, 0x515001EFu);                                                     // undo: sub w15, w15, #1 << 22 (counted again below)
+        if (!poll_on) put(e, 0x515001EFu);                                       // undo: sub w15, w15, #1 << 22 (counted again below)
         if (d_unch != ~0u) patch_here(e, d_unch);
         if (e->fail) return false;
         to_taken = e->n; put(e, e->buf[to_direct]);                              // old: the branch again
@@ -3118,7 +3235,7 @@ static void emit_mid_edges(struct em *e, struct fiber_block *b) {
         unsigned at = e->mid[i].at;
         if (e->mid[i].direct) {
             if (e->mid[i].d_undo != ~0u) patch_here(e, e->mid[i].d_undo);
-            put(e, 0x515001EFu);                                                 // undo: sub w15, w15, #1 << 22
+            if (!poll_on) put(e, 0x515001EFu);                                   // undo: sub w15, w15, #1 << 22
             if (e->mid[i].d_unch != ~0u) patch_here(e, e->mid[i].d_unch);
             if (e->fail || at >= e->n) { e->fail = true; return; }
             unsigned old = e->n; put(e, e->buf[at]);                             // old: the branch again
@@ -3157,6 +3274,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
 #endif
     LINKS_RESET(e);
     e->nmid = 0;
+    e->npoll = 0;
     e->fail = false;
     e->hflags = false;
 #if ISH_OPT
@@ -3199,7 +3317,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         // the block end, or a conditional branch the block goes on past
         if (u->last || (u->slot[0] >= 0 && !u->follow)) {
 #if ISH_OPT
-            unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, noop0 = e->noop, nmid0 = e->nmid;
+            unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, noop0 = e->noop, nmid0 = e->nmid, npoll0 = e->npoll;
             uint64_t chk0 = e->chk;
 #else
             unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
@@ -3226,7 +3344,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
             } else {
                 LINKS_RESET(e);   // only the block end sets them
 #if ISH_OPT
-                e->noop = noop0; e->chk = chk0; e->nmid = nmid0;
+                e->noop = noop0; e->chk = chk0; e->nmid = nmid0; e->npoll = npoll0;
 #endif
                 e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
                 e->victim = victim0;
@@ -3710,6 +3828,7 @@ static uint32_t jit_abi(void) {
 #if ISH_OPT
         (uint64_t) sba_jit, offsetof(struct tlb, sba_base), (uint64_t) fastmem, offsetof(struct tlb, sba_xbase),
         (uint64_t) direct_on, CYC_SHIFT, SBA_GUARD_BITS, (uint64_t) live_flags, (uint64_t) cont_on, FIBER_LINKS,
+        (uint64_t) poll_on,
 #endif
         FIBER_BLOCK_code, FIBER_BLOCK_addr, offsetof(struct fiber_block, native_entry),
         offsetof(struct fiber_block, jit_ctx),
@@ -4979,10 +5098,10 @@ void jit_report(void) {
             "🛠  JIT(%s): blocks %llu, segments %llu, units %llu, code %llu KB, compile %.1f ms | "
             "block ends %llu (not translated %llu, continued %llu), direct links %llu, loop blocks %llu | "
             "unsupported insns %llu, out of regs %llu | shared %llu, AOT %llu (%u images) | "
-            "waited to get hot %llu (ISH_JIT_HOT=%u)\n",
+            "waited to get hot %llu (ISH_JIT_HOT=%u) | poll faults %llu, polls without a slow path %llu\n",
             dual_map ? (pic_on ? "dual-map, PIC" : "dual-map") : (pic_on ? "MAP_JIT, PIC" : "MAP_JIT"), st_blocks, st_segments, st_units, st_bytes / 1024, jit_ticks_ms(st_ticks),
             st_block_ends, st_block_end_fail, st_cont, st_links, st_loops, st_unsupported_insns, st_fail_regs, st_shared, st_aot, aot_nimages,
-            st_deferred, hot_after);
+            st_deferred, hot_after, (unsigned long long) st_poll_faults, (unsigned long long) st_poll_unset);
 }
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
@@ -5077,11 +5196,13 @@ static void jit_init(void) {
         pic_on = true;
 #if ISH_OPT
     live_flags = fastmem && pin_on && !env_off("ISH_JIT_LIVE_FLAGS");   // before pin_init(): the prologue has their load
+    poll_on = fastmem && pin_on && !env_off("ISH_JIT_POLL");             // same: the prologue loads x15 differently
+    poll_page_size = (size_t) sysconf(_SC_PAGESIZE);
 #endif
     pin_init(pin_on);
 #if ISH_OPT
     direct_on = pic_on && n_pinned && !link_off && !env_off("ISH_JIT_DIRECT");
-    if (!n_pinned) live_flags = false;
+    if (!n_pinned) live_flags = poll_on = false;
     cont_on = pic_on && n_pinned && !env_off("ISH_JIT_CONT");
 #endif
     cm_on = getenv("ISH_JIT_MAP") != NULL;

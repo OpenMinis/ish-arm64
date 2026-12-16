@@ -90,6 +90,13 @@ struct cpu_state {
     // Access atomically
     bool *poked_ptr;
     bool _poked;
+
+    // The arm64 JIT's poll page (asbestos/guest-arm64/jit.c, ISH_JIT_POLL):
+    // native code reads a byte of it at every back edge, and a poke makes it
+    // unreadable, so the read faults into the run loop. poll_dis: the fault
+    // happened, the run loop makes the page readable again (jit_poll_arm()).
+    void *poll_page;
+    bool poll_dis;
 };
 
 #ifndef CPU_OFFSET

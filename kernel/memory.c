@@ -299,7 +299,7 @@ static void mem_poke_readers(void *arg) {
     struct tlb *tlb;
     list_for_each_entry(&mmu->tlbs, tlb, tlbs_link) {
         if (tlb->frame != NULL && tlb->frame->cpu.poked_ptr != NULL)
-            __atomic_store_n(tlb->frame->cpu.poked_ptr, true, __ATOMIC_SEQ_CST);
+            cpu_poke(&tlb->frame->cpu);
     }
     unlock(&mmu->tlbs_lock);
     // (threads in a hypervisor VM don't hold the lock while the guest runs)

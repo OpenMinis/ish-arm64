@@ -113,6 +113,7 @@ void cpu() {
 
     // Cycle counter (for timer interrupts in chained blocks)
     OFFSET(CPU, cpu_state, cycle);
+    OFFSET(CPU, cpu_state, poll_page);
 #endif
 
     // Common offsets

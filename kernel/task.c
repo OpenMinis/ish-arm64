@@ -102,6 +102,7 @@ struct task *task_create_(struct task *parent) {
     // permanent one-interrupt-per-block storm in the child.
     task->cpu.poked_ptr = &task->cpu._poked;
     task->cpu._poked = false;
+    cpu_poll_init(&task->cpu);   // its own, not the parent's
 #if ISH_MAC_OPT
     task->hvf_vcpu = 0;
 #endif
@@ -165,6 +166,7 @@ static void flush_deferred_frees(void) {
 
 void task_destroy(struct task *task) {
     sockrestart_task_gone(task);
+    cpu_poll_release(&task->cpu);
     list_remove(&task->siblings);
     pid_get(task->pid)->task = NULL;
 

@@ -31,6 +31,10 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb);
 void cpu_world_enter(void);
 void cpu_world_leave(void);
 void cpu_poke(struct cpu_state *cpu);
+// The task's poll page for the arm64 JIT (cpu_state.poll_page): one of its own
+// when it is made (after the copy from its parent), given back when it goes.
+void cpu_poll_init(struct cpu_state *cpu);
+void cpu_poll_release(struct cpu_state *cpu);
 
 #define CPU_OFFSET(field) offsetof(struct cpu_state, field)
 
