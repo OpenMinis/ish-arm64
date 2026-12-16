@@ -81,6 +81,9 @@ static bool pin_on;       // ISH_JIT_PIN=0: no guest registers pinned in host re
 static bool pic_on;       // ISH_JIT_PIC=1: position-independent code (see "PIC" below)
 #if ISH_OPT
 static bool sba_jit;      // ISH_SBA=0 turns off: memory accesses try the shadow window first (kernel/sba.h)
+#if ISH_OPT
+static bool direct_on;    // ISH_JIT_DIRECT=0 turns off: backward conditional branches go straight to their target
+#endif
 static bool fastmem;      // ISH_FASTMEM=0 turns off: the window's alias faults instead of the byte map checks
 #endif
 // ISH_JIT_HOT=<n>: translate a block when it runs the n-th time (1: at once).
@@ -122,6 +125,9 @@ static double jit_ticks_ms(uint64_t ticks) {
 }
 static _Atomic uint64_t st_unsupported_insns, st_fail_regs;
 static _Atomic uint64_t st_block_ends, st_block_end_fail, st_links, st_loops;
+#if ISH_OPT
+static _Atomic uint64_t st_cond_links;   // conditional branches linked straight to their target (link_cond())
+#endif
 static _Atomic uint64_t st_shared, st_aot, st_aot_moved, st_aot_busy, st_aot_fixed;
 static _Atomic uint64_t st_deferred;   // blocks whose translation waited to get hot (jit_block_heat)
 static _Atomic uint64_t st_find_ticks;   // jit_ticks() spent in aot_lookup()
@@ -604,6 +610,15 @@ static const int8_t pin_guest[] = {0, G_SP, 1, 2, 19, 3, 4, 21, 20, 22, 23, 30, 
 static const int8_t pin_host[]  = {19, 20, 21, 22, 23, 24, 25, 26, 27, 3, 4, 5, 6, 7, 13, 14};
 static const uint8_t lazy_pool[] = {16, 17, 0};
 #define H_CYC 15   // pinned mode: cpu->cycle lives in w15 between cold entry and exit
+// Only the low 10 bits of the count mean anything (the run loop and the
+// gadgets look at the timer and poke each time they wrap to 0). ISH_OPT keeps
+// them at the top of w15, so a count is an add and a cbz and leaves the flags
+// alone: it can sit in front of a conditional branch (emit_block_end()).
+#if ISH_OPT
+#define CYC_SHIFT 22
+#else
+#define CYC_SHIFT 0
+#endif
 #define SBA_REG 30 // shadow window base (kernel/sba.h) while native code runs
 static const uint8_t pool_nopin[] = {0, 3, 4, 5, 6, 7, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27};
 static int n_pinned;               // 0 when pinning is off
@@ -630,7 +645,7 @@ static void pin_init(bool on) {
     // (x29 = x9 - code) as its last word
     // x9 = &code[0] (2 words), load_pinned(), cross-module entry (1 word)
 #if ISH_OPT
-    prologue_words = n_pinned + (n_pinned ? 1 : 0) + (sba_jit ? 1 : 0) + (pic_on ? 3 : 0);
+    prologue_words = n_pinned + (n_pinned ? 2 : 0) + (sba_jit ? 1 : 0) + (pic_on ? 3 : 0);
 #else
     prologue_words = n_pinned + (n_pinned ? 1 : 0) + (pic_on ? 3 : 0);
 #endif
@@ -680,7 +695,9 @@ struct em {
     // own: the slow path does the access itself (acc, on x9) and goes back
     // past the folded one; chk: the register the checks looked at; flags:
     // NZCV held the guest flags there, which the slow path's compare clobbers
-    struct { unsigned at[3], back, spos; uint8_t nat, bytes; bool write, own, flags; int8_t chk; uint32_t acc; } oop[512];
+    struct { unsigned at[3], back, spos; uint8_t nat, bytes; bool write, own, flags; int8_t chk; uint32_t acc, addr; } oop[512];
+    // fastmem: guest registers (bit g) a check found below SBA_SPAN, not written since
+    uint64_t chk;
     unsigned noop;
     // fastmem: each access and where its slow path starts (fm_shadow)
     struct { unsigned acc, slow; } fm[512];
@@ -798,6 +815,9 @@ static void load_pinned(struct em *e) {
     if (n_pinned)
         put(e, 0xB9400000u | ((CPU_cycle / 4) << 10) | (1u << 5) | H_CYC);   // ldr w15, [x1, #cycle]
 #if ISH_OPT
+        put(e, 0x530A25EFu);                                                 // lsl w15, w15, #22
+#endif
+#if ISH_OPT
     if (sba_jit) {
         // x30 = the shadow window (kernel/sba.h) for as long as native code runs
         int off = (int) (fastmem ? offsetof(struct tlb, sba_xbase) : offsetof(struct tlb, sba_base)) -
@@ -813,6 +833,19 @@ static void emit_promote(struct em *e) {
         put(e, 0xF9000000u | ((greg_off(e->donor_g[i]) / 8) << 10) | (1u << 5) | (uint32_t) e->promo_h[i]);
         put(e, 0xF9400000u | ((greg_off(e->promo_g[i]) / 8) << 10) | (1u << 5) | (uint32_t) e->promo_h[i]);
     }
+}
+
+// Count a cycle; returns the branch to patch to where the wrap goes (timer / poke).
+static unsigned emit_count(struct em *e) {
+#if ISH_OPT
+    put(e, 0x115001EFu);                                           // add w15, w15, #1 << 22
+    unsigned at = e->n; put(e, 0x3400000Fu);                       // cbz w15, wrapped
+#else
+    put(e, 0x110005EFu);                                           // add w15, w15, #1
+    put(e, 0x720025FFu);                                           // tst w15, #0x3ff
+    unsigned at = e->n; put(e, 0x54000000u);                       // b.eq wrapped
+#endif
+    return at;
 }
 
 static void emit_canon(struct em *e) {
@@ -1018,8 +1051,12 @@ static void make_exit_stub(void) {
     unsigned n = 0;
     for (int i = 0; i < n_pinned; i++)
         stub[n++] = 0xF9000000u | ((greg_off(pin_guest[i]) / 8) << 10) | (1u << 5) | (uint32_t) pin_host[i];
-    if (n_pinned)
+    if (n_pinned) {
+#if ISH_OPT
+        stub[n++] = 0x53167DEFu;   // lsr w15, w15, #22
+#endif
         stub[n++] = 0xB9000000u | ((CPU_cycle / 4) << 10) | (1u << 5) | H_CYC;   // str w15, [x1, #cycle]
+    }
     stub[n++] = 0xD61F0100u;   // br x8
     uint8_t *dst = region_alloc(n * 4);
     install_code(dst, stub, n);
@@ -1166,10 +1203,21 @@ static void TLB_LOOKUP_INLINE(struct em *e, unsigned bytes, bool write, unsigned
 // line (finish_native()), which comes back here.
 // The window checks of guest address register ra (no flags touched); returns
 // the slow path's oop entry.
-static unsigned window_check(struct em *e, int ra, unsigned bytes, bool write, unsigned spos) {
+// g: the guest register ra holds (-1: a computed address). fastmem checks a
+// guest register once per segment: the alias has SBA_GUARD on both sides, so
+// an access at a bounded distance from a register the check passed faults
+// into the TLB path if it leaves the window (jit_fastmem_fault()); a write to
+// the register forgets the check (emit_insn()).
+static unsigned window_check(struct em *e, int ra, int g, unsigned bytes, bool write, unsigned spos) {
     uint8_t role = set_role(e, ROLE_SBA);
     unsigned k = e->noop++, nat = 0;
+    e->oop[k].addr = 0;
     if (fastmem) {
+        if (g >= 0) {
+            if (e->chk >> g & 1)
+                goto done;
+            e->chk |= 1ull << g;
+        }
         // Below SBA_SPAN, the alias's own protection does the rest: a page
         // the guest may not access this way faults (jit_fastmem_fault()).
         put(e, 0xD363FC0Au | (uint32_t) ra << 5);              // lsr x10, xa, #35
@@ -1205,7 +1253,7 @@ static void tlb_lookup(struct em *e, unsigned bytes, bool write, unsigned spos) 
         tlb_lookup_inline(e, bytes, write, spos);
         return;
     }
-    unsigned k = window_check(e, T_A, bytes, write, spos);
+    unsigned k = window_check(e, T_A, -1, bytes, write, spos);
     uint8_t role = set_role(e, ROLE_SBA);
     put(e, 0x8B0903C9u);                                    // add x9, x30, x9
     set_role(e, role);
@@ -1222,7 +1270,9 @@ static void emit_window_slow_paths(struct em *e) {
         }
         for (unsigned i = 0; i < e->oop[k].nat; i++)
             patch_here(e, e->oop[k].at[i]);
-        if (e->oop[k].chk != T_A)
+        if (e->oop[k].addr)
+            put(e, e->oop[k].addr);                                        // x9 = the address (the check looked at the base)
+        else if (e->oop[k].chk != T_A)
             put(e, 0xAA0003E0u | (uint32_t) e->oop[k].chk << 16 | T_A);   // mov x9, xa
         tlb_lookup_inline(e, e->oop[k].bytes, e->oop[k].write, e->oop[k].spos);
         // The checks leave the flags alone, so the code after the access may
@@ -1506,9 +1556,12 @@ static bool emit_ldst_fp(struct em *e, uint32_t x, unsigned spos) {
 
 #if ISH_OPT
 // x9 = xn + imm (|imm| < 4096)
+static uint32_t add_x9_insn(int hn, int64_t imm) {
+    if (imm >= 0) return 0x91000000u | ((uint32_t) imm << 10) | ((uint32_t) hn << 5) | T_A;   // add x9, xn, #imm
+    return 0xD1000000u | ((uint32_t) -imm << 10) | ((uint32_t) hn << 5) | T_A;                // sub x9, xn, #-imm
+}
 static void add_x9(struct em *e, int hn, int64_t imm) {
-    if (imm >= 0) put(e, 0x91000000u | ((uint32_t) imm << 10) | ((uint32_t) hn << 5) | T_A);   // add x9, xn, #imm
-    else put(e, 0xD1000000u | ((uint32_t) -imm << 10) | ((uint32_t) hn << 5) | T_A);          // sub x9, xn, #-imm
+    put(e, add_x9_insn(hn, imm));
 }
 
 // Shadow window loads and stores with the window base folded into the host
@@ -1551,9 +1604,10 @@ static bool emit_ldst_window(struct em *e, uint32_t x, unsigned spos) {
             ht2 = rt2 == 31 ? 31 : hreg(e, rt2);
         }
         int64_t at = idx == 1 ? 0 : imm;   // post-index: the access is at xn
-        int ra = hn;
-        if (at) { add_x9(e, hn, at); ra = T_A; }
-        unsigned k = window_check(e, ra, 2u << scale, !L, spos);
+        int ra = hn, g = gn;
+        if (at && !fastmem) { add_x9(e, hn, at); ra = T_A; g = -1; }
+        unsigned k = window_check(e, ra, g, 2u << scale, !L, spos);
+        if (at && fastmem) e->oop[k].addr = add_x9_insn(hn, at);
         uint32_t base = (x & 0xC0400000u) | (fp ? 0x2D000000u : 0x29000000u) | ((uint32_t) ht2 << 10) | (uint32_t) ht;
         put(e, 0x8B0003CBu | (uint32_t) hn << 16);                                 // add x11, x30, xn
         put(e, base | ((uint32_t) (at >> scale) & 0x7f) << 15 | (T_E << 5));       // ldp/stp t, t2, [x11, #at]
@@ -1610,25 +1664,35 @@ static bool emit_ldst_window(struct em *e, uint32_t x, unsigned spos) {
     // the access register-offset form: [base, index]
     uint32_t sizeopc = x & 0xC0C00000u, vbit = fp ? 1u << 26 : 0;
     int bse, idxr, ra;
+    int g = -1;
+    uint32_t addr = 0;
     if (regoff) {
         int rm = (x >> 16) & 31;
         int hm = rm == 31 ? 31 : hreg(e, rm);
         unsigned option = (x >> 13) & 7, S = (x >> 12) & 1;
-        put(e, 0x8B200000u | ((uint32_t) hm << 16) | (option << 13) | ((S ? scale : 0) << 10) | ((uint32_t) hn << 5) | T_A);
+        uint32_t add = 0x8B200000u | ((uint32_t) hm << 16) | (option << 13) | ((S ? scale : 0) << 10) | ((uint32_t) hn << 5) | T_A;
+        put(e, add);
         ra = T_A; bse = SBA_REG; idxr = T_A;
+        if (fastmem && option == 2) { ra = hn; g = gn; addr = add; }   // uxtw: the index stays below 2^36, within the guard
     } else {
         int64_t at = wbmode == 1 ? 0 : imm;   // post-index: the access is at xn
-        ra = hn; bse = SBA_REG; idxr = hn;
+        ra = hn; bse = SBA_REG; idxr = hn; g = gn;
         if (at) {
-            add_x9(e, hn, at);
-            ra = T_A; bse = T_E;
+            if (fastmem) {
+                addr = add_x9_insn(hn, at);
+            } else {
+                add_x9(e, hn, at);
+                ra = T_A; g = -1;
+            }
+            bse = T_E;
         }
         if (bse == T_E) {
             if (at >= 0) put(e, 0x91000000u | ((uint32_t) at << 10) | (SBA_REG << 5) | T_E);   // add x11, x30, #at
             else put(e, 0xD1000000u | ((uint32_t) -at << 10) | (SBA_REG << 5) | T_E);         // sub x11, x30, #-at
         }
     }
-    unsigned k = window_check(e, ra, 1u << scale, !load, spos);
+    unsigned k = window_check(e, ra, g, 1u << scale, !load, spos);
+    e->oop[k].addr = addr;
     put(e, sizeopc | vbit | 0x38206800u | ((uint32_t) idxr << 16) | ((uint32_t) bse << 5) | (uint32_t) ht);   // ldr/str t, [base, index]
     e->oop[k].own = true;
     e->oop[k].acc = sizeopc | vbit | 0x39000000u | (T_A << 5) | (uint32_t) ht;          // ldr/str t, [x9]
@@ -1735,7 +1799,27 @@ writeback_base:
 }
 
 // Translate one guest instruction. has_mem: set if it may bail out.
+static bool emit_insn1(struct em *e, uint32_t x, uint64_t pc, unsigned spos, bool *has_mem);
 static bool emit_insn(struct em *e, uint32_t x, uint64_t pc, unsigned spos, bool *has_mem) {
+    bool ok = emit_insn1(e, x, pc, spos, has_mem);
+#if ISH_OPT
+    // the registers it may have written (more than it did is fine)
+    uint64_t wr = 1ull << (x & 31);
+    if ((x & 31) == 31) wr |= 1ull << G_SP;
+    if ((x & 0x0A000000u) == 0x08000000u) {   // loads and stores
+        if ((x & 0x3A000000u) == 0x28000000u) {                              // pair
+            wr |= 1ull << ((x >> 10) & 31);
+            if ((x >> 23) & 1) wr |= 1ull << ((x >> 5) & 31);                // pre/post-index
+        } else if ((x & 0x3B200000u) == 0x38000000u && ((x >> 10) & 1)) {   // imm9 pre/post-index
+            wr |= 1ull << ((x >> 5) & 31);
+        }
+        if (((x >> 5) & 31) == 31) wr |= 1ull << G_SP;
+    }
+    e->chk &= ~wr;
+#endif
+    return ok;
+}
+static bool emit_insn1(struct em *e, uint32_t x, uint64_t pc, unsigned spos, bool *has_mem) {
     int wrote = -1;
     e->locked = 0;
     *has_mem = false;
@@ -1954,10 +2038,13 @@ bool jit_fastmem_fault(void *ucontext) {
     // x2 = &tlb->entries in native code
     struct tlb *tlb = (struct tlb *) (FM_X(uc, 2) - offsetof(struct tlb, entries));
     uintptr_t far = FM_FAR(uc), xb = (uintptr_t) tlb->sba_xbase;
-    if (!xb || far < xb || far >= xb + SBA_SPAN + SBA_CHUNK)
+    if (!xb || far < xb - SBA_GUARD || far >= xb + SBA_SPAN + SBA_CHUNK + SBA_GUARD)
         return false;
     bool write = FM_WRITE(uc);
-    if (sba_fault(container_of(tlb->mmu, struct mem, mmu), far - xb, write))
+    // In a guard (a bounded offset or index on a base the check passed): the
+    // TLB path decides. In the alias: open the page, or the same.
+    if (far >= xb && far < xb + SBA_SPAN + SBA_CHUNK &&
+            sba_fault(container_of(tlb->mmu, struct mem, mmu), far - xb, write))
         return true;   // opened: run the access again
     uintptr_t slow = (uintptr_t) region + 4 * (uintptr_t) ((ent & FM_IDX) - 1);
     uint32_t n = ent / FM_COUNT + 1;
@@ -2084,6 +2171,28 @@ static uintptr_t link_target(struct fiber_block *from, struct fiber_block *to) {
     return to->jit_ctx == from->jit_ctx ? entry + 4 : entry;
 }
 
+#if ISH_OPT
+// The conditional branch of a block end that jumps to this link site (site[3]
+// words before it, see emit_block_end()) goes to the link's target itself:
+// one taken branch instead of two. Like the link it is never undone; the slot
+// check and the cycle count it skips at the site were done before it.
+static void link_cond(uint32_t *site, uintptr_t target) {
+    uint32_t back = site[3];
+    if (!back || back > 0xffff)
+        return;
+    uint32_t *c = site - back, w = *c;
+    bool tbz = (w & 0x7E000000u) == 0x36000000u;
+    int64_t d = ((int64_t) target - (int64_t) (uintptr_t) c) >> 2;
+    if (!fits(d, tbz ? 14 : 19))
+        return;
+    if (tbz)
+        patch_insn(c, (w & ~(0x3fffu << 5)) | ((uint32_t) d & 0x3fff) << 5);
+    else
+        patch_insn(c, (w & ~(0x7ffffu << 5)) | ((uint32_t) d & 0x7ffff) << 5);
+    atomic_fetch_add_explicit(&st_cond_links, 1, memory_order_relaxed);
+}
+#endif
+
 // PIC code is shared: every block with the same translation (in this and
 // other address spaces) has the same direct-link site. So deciding a chain
 // and claiming the site are one step: a successor may be chained only once
@@ -2105,6 +2214,9 @@ bool jit_chain_ok(struct fiber_block *from, int i, struct fiber_block *to) {
         if (fits(d >> 2, 26) && claim_u64((uint64_t *) (site + 1), LINK_UNSET, (uint64_t) d)) {
             patch_insn(site, ENC_B(d));
             atomic_fetch_add_explicit(&st_links, 1, memory_order_relaxed);
+#if ISH_OPT
+            link_cond(site, target);
+#endif
             return true;
         }
         lit = __atomic_load_n((uint64_t *) (site + 1), __ATOMIC_ACQUIRE);
@@ -2322,15 +2434,16 @@ static void emit_chain_outlined(struct em *e, struct fiber_block *b, uintptr_t *
     unsigned to_unch = e->n; put(e, 0xB7F80009u);                     // tbnz x9, #63, unchained
     unsigned to_poke = ~0u;
     if (!e->chain_fwd) {   // forward edges do not count (see emit_chain_ex)
-        put(e, 0x110005EFu);                                           // add w15, w15, #1
-        put(e, 0x720025FFu);                                           // tst w15, #0x3ff
-        to_poke = e->n; put(e, 0x54000000u);                           // b.eq poke
+        to_poke = emit_count(e);                           // b.eq poke
     }
     if (!(e->n & 1))
         put(e, NOP);   // keep the literal 8-byte aligned (segments start 16-aligned)
     unsigned site = e->n; put(e, 0x14000000u);                         // b <link entry> (patched)
     if (link >= 0 && link < 2) e->link_at[link] = (int) site;
     put(e, LINK_UNSET); put(e, 0);                                     // literal: target - branch
+#if ISH_OPT
+    put(e, 0);   // words back to a conditional branch that takes the link too (emit_block_end()), 0: none
+#endif
     patch_here(e, site);
     emit_to_stub(e, STUB_GENERIC);
     if (to_poke != ~0u) {
@@ -2366,9 +2479,7 @@ static void emit_chain_ex(struct em *e, struct fiber_block *b, uintptr_t *slot, 
         if (e->chain_fwd && !self_loop) {
             to_poke1 = ~0u;
         } else {
-            put(e, 0x110005EFu);                                                 // add w15, w15, #1
-            put(e, 0x720025FFu);                                                 // tst w15, #0x3ff
-            to_poke1 = e->n; put(e, 0x54000000u);                                // b.eq poke
+            to_poke1 = emit_count(e);                                // b.eq poke
         }
         if (!pic_on) {
             if (link >= 0 && link < 2) e->link_at[link] = (int) e->n;
@@ -2398,6 +2509,9 @@ static void emit_chain_ex(struct em *e, struct fiber_block *b, uintptr_t *slot, 
         unsigned site = e->n; put(e, 0x14000000u);                               // b <link entry> (patched)
         if (link >= 0 && link < 2) e->link_at[link] = (int) site;
         put(e, LINK_UNSET); put(e, 0);                                           // literal: target - branch
+#if ISH_OPT
+        put(e, 0);   // as in emit_chain_outlined()
+#endif
         patch_here(e, site);                                                     // unlinked: fall to the next line
         generic = e->n;
         // Not linked yet: the successor's native code, if it has some.
@@ -2477,9 +2591,7 @@ static void emit_ret(struct em *e, struct fiber_block *b, int rn) {
     if (n_pinned) {
         // ret counts a cycle: with forward edges uncounted, a loop closed by
         // a ret to a cached return address would otherwise never see poke
-        put(e, 0x110005EFu);                                                     // add w15, w15, #1
-        put(e, 0x720025FFu);                                                     // tst w15, #0x3ff
-        miss0 = e->n; put(e, 0x54000000u);                                       // b.eq miss (timer/poke)
+        miss0 = emit_count(e);                                       // b.eq miss (timer/poke)
     }
     put(e, 0xD3443D4Bu);                                                         // ubfx x11, x10, #4, #12
     put(e, 0x91000000u | (LOCAL_ret_cache << 10) | (1u << 5) | 12);              // add x12, x1, #ret_cache
@@ -2618,9 +2730,7 @@ static void emit_indirect(struct em *e, struct fiber_block *b, const struct jit_
     // hit: same bookkeeping as a chained branch
     unsigned miss4, miss5;
     if (n_pinned) {
-        put(e, 0x110005EFu);                                                     // add w15, w15, #1
-        put(e, 0x720025FFu);                                                     // tst w15, #0x3ff
-        miss4 = e->n; put(e, 0x54000000u);                                       // b.eq miss (timer/poke)
+        miss4 = emit_count(e);                                       // b.eq miss (timer/poke)
         miss5 = miss4;
     } else {
         put(e, 0xB9400000u | ((CPU_cycle / 4) << 10) | (1u << 5) | 8);           // ldr w8, [x1, #cycle]
@@ -2658,6 +2768,22 @@ static void emit_indirect(struct em *e, struct fiber_block *b, const struct jit_
     set_last_block(e, b);
     emit_exit(e, (uintptr_t) jit_fiber_ret);
 }
+
+#if ISH_OPT
+// Point the branch at `at` (b.cond / cbz / tbz) at buffer index `to`.
+static void branch_to(struct em *e, unsigned at, unsigned to) {
+    if (e->fail || at >= e->n || to >= e->n) { e->fail = true; return; }
+    uint32_t w = e->buf[at];
+    int64_t d = (int64_t) to - (int64_t) at;
+    if ((w & 0x7E000000u) == 0x36000000u) {
+        if (!fits(d, 14)) { e->fail = true; return; }
+        e->buf[at] = (w & ~(0x3fffu << 5)) | ((uint32_t) d & 0x3fff) << 5;
+    } else {
+        if (!fits(d, 19)) { e->fail = true; return; }
+        e->buf[at] = (w & ~(0x7ffffu << 5)) | ((uint32_t) d & 0x7ffff) << 5;
+    }
+}
+#endif
 
 static bool is_pure_const(uint32_t x) {
     return (x & 0x1F000000u) == 0x10000000u ||                       // adr/adrp
@@ -2723,6 +2849,36 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
         return false;
     if (!b->jump_ip[0] || !b->jump_ip[1])
         return false;
+    // Backward conditional branch, PIC: what the taken edge checks at its
+    // stub -- the slot still chained, the cycle count -- is done before the
+    // branch, without touching the flags, and the branch then goes straight
+    // to the successor (the loop head, or the link's target once
+    // jit_chain_ok() has claimed the link: link_cond()). A taken guest branch
+    // is then one taken host branch instead of two, which is what it costs
+    // (about half a cycle each on an M4; the checks themselves a tenth).
+    // Slot not chained, or the count wrapped: the block end as it was, below.
+#if ISH_OPT
+    unsigned d_unch = ~0u, d_undo = ~0u;
+    bool direct = false;
+    direct = direct_on && !taken_fwd && (e->loop || stubs[STUB_UNCH]);
+    if (direct && is_bcond && (x & 15) >= 14)
+        direct = false;
+    if (direct) {
+        if (is_bcond && !e->hflags) load_flags(e);
+        if (!is_bcond && (x & 31) != 31) hreg(e, x & 31);   // loaded before the checks, not between them and the branch
+        unsigned slot0 = (unsigned) ((char *) b->jump_ip[0] - (char *) b);
+        // A loop block goes back to its own head without asking whether it
+        // is still chained to itself: nothing a block may rely on unchains it
+        // in the middle of its own iterations (another thread unmapping or
+        // rewriting the code, with no word on when this one notices), and the
+        // count below sends it through the full check every 1024 rounds.
+        if (!e->loop) {
+            ldr_block(e, 9, slot0);
+            d_unch = e->n; put(e, 0xB7F80009u);                                  // tbnz x9, #63, old (unchained)
+        }
+        d_undo = emit_count(e);
+    }
+#endif
     unsigned to_taken;
     if (is_bcond) {
         unsigned cond = x & 15;
@@ -2743,12 +2899,36 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
         if (is_tbz) e->buf[to_taken] = (x & 0xFFF80000u) | (uint32_t) h;    // keep b5/b40
         else e->buf[to_taken] = (x & 0xFF000000u) | (uint32_t) h;
     }
+#if ISH_OPT
+    unsigned fall = e->n, to_direct = to_taken;
+#endif
     if (e->loop) emit_canon(e);
     e->chain_fwd = true;
     emit_chain(e, b, b->jump_ip[1], 1);    // not taken: fall through
+#if ISH_OPT
+    if (direct) {
+        if (d_undo != ~0u) patch_here(e, d_undo);
+        put(e, 0x515001EFu);                                                     // undo: sub w15, w15, #1 << 22 (counted again below)
+        if (d_unch != ~0u) patch_here(e, d_unch);
+        if (e->fail) return false;
+        to_taken = e->n; put(e, e->buf[to_direct]);                              // old: the branch again
+        put(e, ENC_B(((int64_t) fall - (int64_t) e->n) * 4));                    // b fall
+    }
+#endif
     patch_here(e, to_taken);
     e->chain_fwd = taken_fwd;
     emit_chain_ex(e, b, b->jump_ip[0], 0, e->loop);    // taken
+#if ISH_OPT
+    if (direct && !e->fail) {
+        // loop block: its own head, promoted registers in place; else the
+        // link site, which names the branch for link_cond()
+        int to = e->loop ? e->loop_head : e->link_at[0];
+        if (to < 0) to = (int) to_taken;
+        branch_to(e, to_direct, (unsigned) to);
+        if (!e->loop && e->link_at[0] >= 0 && (unsigned) e->link_at[0] - to_direct <= 0xffff && !e->fail)
+            e->buf[e->link_at[0] + 3] = (unsigned) e->link_at[0] - to_direct;
+    }
+#endif
     return !e->fail;
 }
 
@@ -2776,6 +2956,9 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     e->hflags = false;
     e->body_end = -1;
     e->chain_fwd = false;
+#if ISH_OPT
+    e->chk = 0;
+#endif
     unsigned covered = 0, real = 0;   // real: units that emitted code
     bool ended = false;
     e->b = b;
@@ -2796,6 +2979,9 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     if (e->loop) {
         emit_promote(e);
         e->loop_head = (int) e->n;
+#if ISH_OPT
+        e->chk = 0;   // the back edge comes here with other values in the registers
+#endif
     }
     set_role(e, ROLE_GUEST);
     while (ui < U->n) {
@@ -2803,6 +2989,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         if (u->last) {
 #if ISH_OPT
             unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, noop0 = e->noop;
+            uint64_t chk0 = e->chk;
 #else
             unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
 #endif
@@ -2821,7 +3008,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
             } else {
                 e->link_at[0] = e->link_at[1] = -1;   // only the block end sets them
 #if ISH_OPT
-                e->noop = noop0;
+                e->noop = noop0; e->chk = chk0;
 #endif
                 e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
                 e->victim = victim0;
@@ -2835,6 +3022,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         // snapshot for rollback
 #if ISH_OPT
         unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, noop0 = e->noop;
+            uint64_t chk0 = e->chk;
 #else
         unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
 #endif
@@ -2856,7 +3044,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         }
         if (!ok) {
 #if ISH_OPT
-            e->noop = noop0;
+            e->noop = noop0; e->chk = chk0;
 #endif
             e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
             e->victim = victim0;
@@ -3276,6 +3464,7 @@ static uint32_t jit_abi(void) {
         JIT_CODE_VERSION, (uint64_t) prologue_words, entry_off(), (uint64_t) n_pinned, CTX_BLK, CTX_SLOT, CTX_FAR,
 #if ISH_OPT
         (uint64_t) sba_jit, offsetof(struct tlb, sba_base), (uint64_t) fastmem, offsetof(struct tlb, sba_xbase),
+        (uint64_t) direct_on, CYC_SHIFT, SBA_GUARD_BITS,
 #endif
         FIBER_BLOCK_code, FIBER_BLOCK_addr, offsetof(struct fiber_block, native_entry),
         offsetof(struct fiber_block, jit_ctx),
@@ -4636,6 +4825,9 @@ static void jit_init(void) {
     if (!have_region)
         pic_on = true;
     pin_init(pin_on);
+#if ISH_OPT
+    direct_on = pic_on && n_pinned && !link_off && !env_off("ISH_JIT_DIRECT");
+#endif
     cm_on = getenv("ISH_JIT_MAP") != NULL;
     rec_file = pic_on && have_region ? getenv("ISH_JIT_RECORD") : NULL;
     rec_mod = getenv("ISH_JIT_RECORD_MOD") ? getenv("ISH_JIT_RECORD_MOD") : "ld-musl";

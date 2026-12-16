@@ -31,6 +31,12 @@
 #define SBA_CHUNK_BITS 12    // Linux: 4KB host pages (sba_init() checks)
 #endif
 #define SBA_CHUNK (1ull << SBA_CHUNK_BITS)
+// fastmem: PROT_NONE guard on both sides of the alias, so native code may
+// check a base register once and add a bounded offset or index to it
+// (asbestos/guest-arm64/jit.c window_check()): what lands in a guard faults
+// into the TLB path. Address space only.
+#define SBA_GUARD_BITS 37
+#define SBA_GUARD (1ull << SBA_GUARD_BITS)
 #define SBA_MAP_BITS 12      // map granularity: a guest page
 #define SBA_MAP_ENTRIES (SBA_SPAN >> SBA_MAP_BITS)   // the map sits right below the window
 #define SBA_R 1

@@ -271,13 +271,14 @@ static char *dead_alias(void) {
     static char *_Atomic dead;
     char *d = atomic_load(&dead);
     if (d == NULL) {
-        void *p = mmap(NULL, SBA_SPAN + SBA_CHUNK, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        void *p = mmap(NULL, SBA_GUARD + SBA_SPAN + SBA_CHUNK + SBA_GUARD, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
         if (p == MAP_FAILED)
             abort();   // native code would reach host memory below 32GB
-        if (atomic_compare_exchange_strong(&dead, &d, (char *) p))
-            d = p;
+        if (atomic_compare_exchange_strong(&dead, &d, (char *) p + SBA_GUARD))
+            d = (char *) p + SBA_GUARD;
         else
-            munmap(p, SBA_SPAN + SBA_CHUNK);
+            munmap(p, SBA_GUARD + SBA_SPAN + SBA_CHUNK + SBA_GUARD);
     }
     return d;
 }
@@ -328,7 +329,9 @@ void sba_init(struct mem *mem) {
 #ifdef __linux__
     // fastmem: the window and the alias, both the memfd
     if (fd >= 0) {
-        void *a = mmap(NULL, SBA_SPAN + SBA_CHUNK, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        void *g = mmap(NULL, SBA_GUARD + SBA_SPAN + SBA_CHUNK + SBA_GUARD, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        void *a = g == MAP_FAILED ? MAP_FAILED : (char *) g + SBA_GUARD;
         if (a != MAP_FAILED && mmap(r->base, SBA_SPAN + SBA_CHUNK, PROT_READ | PROT_WRITE,
                                     MAP_SHARED | MAP_FIXED | MAP_NORESERVE, fd, 0) != MAP_FAILED &&
                 mmap(a, SBA_SPAN + SBA_CHUNK, PROT_NONE, MAP_SHARED | MAP_FIXED | MAP_NORESERVE, fd, 0) != MAP_FAILED) {
@@ -341,8 +344,8 @@ void sba_init(struct mem *mem) {
             // the window anonymous again, no alias
             mmap(r->base, SBA_SPAN + SBA_CHUNK, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
-            if (a != MAP_FAILED)
-                munmap(a, SBA_SPAN + SBA_CHUNK);
+            if (g != MAP_FAILED)
+                munmap(g, SBA_GUARD + SBA_SPAN + SBA_CHUNK + SBA_GUARD);
             close(fd);
         }
     }
@@ -351,9 +354,10 @@ void sba_init(struct mem *mem) {
         // Closed address space to begin with: whatever puts memory in the
         // window shows it to the alias (resync()), closed, and pt_map()
         // opens it (sba_open()).
-        void *a = mmap(NULL, SBA_SPAN + SBA_CHUNK, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        void *a = mmap(NULL, SBA_GUARD + SBA_SPAN + SBA_CHUNK + SBA_GUARD, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
         if (a != MAP_FAILED)
-            r->alias = a;
+            r->alias = (char *) a + SBA_GUARD;
     }
 #endif
     mem->sba = r;
@@ -367,7 +371,7 @@ static void region_free(struct sba_region *r) {
     hvf_region_free(r);
     munmap(r->base - SBA_MAP_ENTRIES, SBA_MAP_ENTRIES + SBA_SPAN + SBA_CHUNK);
     if (r->alias)
-        munmap(r->alias, SBA_SPAN + SBA_CHUNK);
+        munmap(r->alias - SBA_GUARD, SBA_GUARD + SBA_SPAN + SBA_CHUNK + SBA_GUARD);
 #ifdef __linux__
     if (r->fd >= 0)
         close(r->fd);
