@@ -926,6 +926,32 @@ static void gen_sxtw_in_place(struct gen_state *state, uint32_t r) {
     gen(state, 0 | (31 << 8) | (1ull << 16) | ((uint64_t) r << 20) | ((uint64_t) r << 28));
 }
 
+// The last n words emitted are chained-exit slots: record them in jump_ip[].
+static void gen_slots(struct gen_state *state, unsigned n) {
+    for (unsigned k = n; k > 0; k--)
+        state->jump_ip[state->njump++] = state->size - k;
+}
+
+// After a conditional branch (its slots recorded): does the block go on at
+// the fall-through? The arm64 JIT then translates the fall-through path in
+// the same native segment, saving the jump to the next block there (its
+// gadgets only reach it through a native bail-out: the branch gadget's
+// not-taken slot still chains to the block at that address). Only forward
+// branches -- a loop's back edge ends its block, which stays a self-loop --
+// twice per block at most, with slots left for the next branch's pair.
+static int gen_cond_end(struct gen_state *state, addr_t target) {
+#ifdef ISH_JIT
+    if (state->units && jit_cont_enabled() && target > state->ip && state->ncont < 2 &&
+        state->njump + 2 <= FIBER_LINKS) {
+        state->ncont++;
+        return 1;
+    }
+#else
+    (void) state; (void) target;
+#endif
+    return 0;
+}
+
 bool gen_start(addr_t addr, struct gen_state *state) {
     state->capacity = FIBER_BLOCK_INITIAL_CAPACITY;
     state->size = 0;
@@ -934,7 +960,9 @@ bool gen_start(addr_t addr, struct gen_state *state) {
     state->b_follow_depth = 0;
     state->oom = false;
     state->units = false;
-    for (int i = 0; i <= 1; i++) {
+    state->njump = 0;
+    state->ncont = 0;
+    for (int i = 0; i < FIBER_LINKS; i++) {
         state->jump_ip[i] = 0;
     }
     state->block_patch_ip = 0;
@@ -952,7 +980,7 @@ bool gen_start(addr_t addr, struct gen_state *state) {
 
 void gen_end(struct gen_state *state) {
     struct fiber_block *block = state->block;
-    for (int i = 0; i <= 1; i++) {
+    for (int i = 0; i < FIBER_LINKS; i++) {
         if (state->jump_ip[i] != 0) {
             block->jump_ip[i] = &block->code[state->jump_ip[i]];
             block->old_jump_ip[i] = *block->jump_ip[i];
@@ -1403,9 +1431,8 @@ static int try_fuse_subs_bcond(struct gen_state *state, uint32_t sf, uint32_t rd
     }
     gen(state, fake_target);
     gen(state, fake_fallthrough);
-    state->jump_ip[0] = state->size - 2;  // target
-    state->jump_ip[1] = state->size - 1;  // fallthrough
-    return 0;  // block ended (branch)
+    gen_slots(state, 2);  // target, fallthrough
+    return gen_cond_end(state, target);
 }
 
 /*
@@ -1443,9 +1470,8 @@ static int try_fuse_subs_reg_bcond(struct gen_state *state, uint32_t rd, uint32_
     }
     gen(state, fake_target);
     gen(state, fake_fallthrough);
-    state->jump_ip[0] = state->size - 2;
-    state->jump_ip[1] = state->size - 1;
-    return 0;
+    gen_slots(state, 2);
+    return gen_cond_end(state, target);
 }
 
 /*
@@ -1542,7 +1568,7 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
         // (only for SUB with flags, no shift, rn!=31)
         if (!sh && rn != 31 && S && op == 1) {
             int fused = try_fuse_subs_bcond(state, sf, rd, rn, imm12);
-            if (fused == 0) return 0;  // fused and block ended
+            if (fused >= 0) return fused;  // fused: the block ended, or goes on (gen_cond_end())
         }
 
         // Try specialized 64-bit fast paths (no SP/XZR source)
@@ -1673,9 +1699,8 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
                                 gen(state, imm & 0xffffffffULL);  // 32-bit AND mask
                                 gen(state, fake_target);
                                 gen(state, fake_fallthrough);
-                                state->jump_ip[0] = state->size - 2;
-                                state->jump_ip[1] = state->size - 1;
-                                return 0;  // block ended (branch)
+                                gen_slots(state, 2);
+                                return gen_cond_end(state, target);
                             }
                         }
                     }
@@ -1899,8 +1924,7 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
             gen(state, fake_target);        // call target (patched to callee block)
             state->block_patch_ip = state->size - 4; // patch slot for block self-pointer
             // jump_ip[0] = return continuation, jump_ip[1] = call target
-            state->jump_ip[0] = state->size - 2;
-            state->jump_ip[1] = state->size - 1;
+            gen_slots(state, 2);
         } else {
             // Extended basic block: follow unconditional B inline if safe
             // Same-page + forward-only prevents infinite loops and page-tracking issues
@@ -1913,7 +1937,7 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
             }
             gen(state, (uintptr_t) gadget_branch);
             gen(state, fake_target);
-            state->jump_ip[0] = state->size - 1;
+            gen_slots(state, 1);
         }
 
         return 0;
@@ -1957,14 +1981,14 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
             // AL/NV: always taken — emit unconditional branch
             gen(state, (uintptr_t) gadget_branch);
             gen(state, fake_target);
-            state->jump_ip[0] = state->size - 1;
+            gen_slots(state, 1);
         } else {
             // Per-condition gadget: code stream is [gadget][target][fallthrough]
             gen(state, (uintptr_t) bcond_gadgets[cond]);
             gen(state, fake_target);
             gen(state, fake_fallthrough);
-            state->jump_ip[0] = state->size - 2;  // target
-            state->jump_ip[1] = state->size - 1;  // fallthrough
+            gen_slots(state, 2);  // target, fallthrough
+            return gen_cond_end(state, target);
         }
         return 0;
     }
@@ -1998,9 +2022,8 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
         gen(state, fake_fallthrough);
 
         // Record both jump targets for potential block chaining
-        state->jump_ip[0] = state->size - 2;  // target
-        state->jump_ip[1] = state->size - 1;  // fallthrough
-        return 0;
+        gen_slots(state, 2);  // target, fallthrough
+        return gen_cond_end(state, target);
     }
 
     // Test and branch (TBZ, TBNZ)
@@ -2028,9 +2051,8 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
         gen(state, fake_target);
         gen(state, fake_fallthrough);
 
-        state->jump_ip[0] = state->size - 2;  // target
-        state->jump_ip[1] = state->size - 1;  // fallthrough
-        return 0;
+        gen_slots(state, 2);  // target, fallthrough
+        return gen_cond_end(state, target);
     }
 
     // Unconditional branch register (BR, BLR, RET)
@@ -2054,7 +2076,7 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
                 gen(state, (uintptr_t) state->ip | (1ULL << 63));  // return continuation (chained)
                 gen(state, rn);
                 state->block_patch_ip = state->size - 4;
-                state->jump_ip[0] = state->size - 2;
+                gen_slots(state, 1); state->jump_ip[state->njump - 1] = state->size - 2;
 #else
                 gen(state, (uintptr_t) gadget_branch_link_reg);
                 gen(state, rn);
@@ -3840,7 +3862,7 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
         if (can_spec_reg && S && op == 1) {
             // Try fused SUBS_reg + B.cond
             int fused = try_fuse_subs_reg_bcond(state, rd, rn, rm);
-            if (fused == 0) return 0;
+            if (fused >= 0) return fused;
         }
         if (can_spec_reg && S) {
             gen(state, (uintptr_t)(op ? gadget_subs_reg_64_nshift : gadget_adds_reg_64_nshift));

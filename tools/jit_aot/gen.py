@@ -41,7 +41,7 @@ from compact import compact_lines   # noqa: E402
 PRE_COMPACT_ABIS = {0xdaf8fcc7}
 
 NO_LINKS = False     # --no-links: every block end takes the generic path (successor native or not)
-KEY_HDR = 7          # key words before the units: mod, off lo/hi, page offset, units, 2 slots
+KEY_HDR = 11         # key words before the units: mod, off lo/hi, page offset, units, 6 slots (FIBER_LINKS)
 KEY_UNIT = 9         # words per unit; words 7 and 8 of a unit are its gadget pointer
 LINK_UNSET = 1
 
@@ -370,7 +370,7 @@ def main():
     lines.append('Ltrans:')
     for ti, t in enumerate(trans):
         links = []
-        for slot in range(2):
+        for slot in range(6):   # FIBER_LINKS (asbestos/asbestos.h)
             site = next((f'{seg_label(ti, si)}_l{slot}' for si, seg in enumerate(t['segs'])
                          for l in seg['links'] if l[0] == slot), None)
             links.append(site or '0')
@@ -380,7 +380,7 @@ def main():
         lines.append(f'    .long {t["idx"]}, {len(t["key"])}')
         lines.append(f'    .quad Lk{ti}, Lg{ti}, Ls{ti}')
         lines.append(f'    .long {len(t["segs"])}, {t["key"][4]}')
-        lines.append(f'    .quad {links[0]}, {links[1]}, {f"Ll{ti}" if t["_loop"] else "0"}')
+        lines.append(f'    .quad {", ".join(links)}, {f"Ll{ti}" if t["_loop"] else "0"}')
     digest = sha256_of(mod_file)
     build_id = build_id_of(mod_file)
     family = default_family(mod) if args.family is None else args.family

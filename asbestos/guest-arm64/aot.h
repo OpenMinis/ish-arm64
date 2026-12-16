@@ -38,7 +38,7 @@ struct aot_trans {
     int32_t gadget;               // -> per unit an int32 (aot_rel) to the gadget at the unit's start, or 0
     int32_t seg;                  // -> struct aot_seg[nseg]
     uint32_t nseg, nunits;
-    int32_t link[2];              // -> direct-link branch per jump_ip slot, or 0
+    int32_t link[FIBER_LINKS];    // -> direct-link branch per jump_ip slot, or 0
     int32_t loop;                 // -> struct aot_loop, or 0
 };
 

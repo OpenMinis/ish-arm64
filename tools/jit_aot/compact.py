@@ -9,7 +9,7 @@ usage: compact.py <in.S> <out.S> --abi <hex abi of the ish that loads it>
 """
 import argparse, re, sys
 
-KEY_HDR, KEY_UNIT, DROP = 7, 9, (4, 7, 8)
+KEY_HDR, KEY_UNIT, DROP = 11, 9, (4, 7, 8)   # KEY_HDR = 5 + FIBER_LINKS (asbestos/asbestos.h)
 LABEL = re.compile(r'^(L[kgs])(\d+):$')
 
 

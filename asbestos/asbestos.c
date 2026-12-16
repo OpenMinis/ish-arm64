@@ -703,9 +703,9 @@ static void fiber_block_promote(struct fiber_block *block, struct tlb *tlb) {
     }
     if (!state.oom) {
         xjit_insns_done(&state);
-        unsigned skip[3];
+        unsigned skip[FIBER_LINKS + 1];
         int nskip = 0;
-        for (int i = 0; i <= 1; i++)
+        for (int i = 0; i < FIBER_LINKS; i++)
             if (state.jump_ip[i] != 0)
                 skip[nskip++] = state.jump_ip[i];
         if (state.block_patch_ip != 0)
@@ -717,7 +717,7 @@ static void fiber_block_promote(struct fiber_block *block, struct tlb *tlb) {
         if (sct_on) sctimes_end(&sct_x, SCT_JIT_XLAT);
         // blocks chained to it while it had no translation: link them to it now
         if (block->xjit_entry != 0) {
-            for (int i = 0; i <= 1; i++) {
+            for (int i = 0; i < 2; i++) {
                 struct fiber_block *prev;
                 list_for_each_entry(&block->jumps_from[i], prev, jumps_from_links[i]) {
                     if (prev->jump_ip[i] != NULL && *prev->jump_ip[i] == (uintptr_t) block->code)
@@ -955,8 +955,9 @@ static void fiber_block_disconnect(struct asbestos *asbestos, struct fiber_block
         asbestos->num_blocks--;
     }
     list_remove(&block->chain);
-    for (int i = 0; i <= 1; i++) {
+    for (int i = 0; i < 2; i++)
         list_remove_safe(&block->page[i]);
+    for (int i = 0; i < FIBER_LINKS; i++) {
         list_remove_safe(&block->jumps_from_links[i]);
 
         struct fiber_block *prev_block, *tmp;
@@ -967,7 +968,8 @@ static void fiber_block_disconnect(struct asbestos *asbestos, struct fiber_block
             if (prev_block->jump_ip[i] != NULL)
                 *prev_block->jump_ip[i] = prev_block->old_jump_ip[i];
 #ifdef ISH_XJIT
-            xjit_unlink(prev_block, i);
+            if (i < 2)
+                xjit_unlink(prev_block, i);
 #endif
             list_remove(&prev_block->jumps_from_links[i]);
         }
@@ -1267,7 +1269,9 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 last_block->jit_pending == NULL && block->jit_pending == NULL &&
 #endif
                 (last_block->jump_ip[0] != NULL ||
-                 last_block->jump_ip[1] != NULL)) {
+                 last_block->jump_ip[1] != NULL ||
+                 last_block->jump_ip[FIBER_LINKS - 2] != NULL ||
+                 last_block->jump_ip[FIBER_LINKS - 1] != NULL)) {
             {
                 extern int stage_trace_on(void);
                 extern _Atomic uint64_t st_chain_attempts;
@@ -1278,7 +1282,7 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 // can't mint new pointers to a block that has been marked jetsam
                 // and is thus assumed to have no pointers left
                 if (!last_block->is_jetsam && !block->is_jetsam) {
-                    for (int i = 0; i <= 1; i++) {
+                    for (int i = 0; i < FIBER_LINKS; i++) {
 #ifdef GUEST_X86_64
                         // fake_ip: the address with bit 63 set
                         if (last_block->jump_ip[i] == NULL ||
@@ -1307,7 +1311,8 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                         jit_link(last_block, i, block);
 #endif
 #ifdef ISH_XJIT
-                        xjit_link(last_block, i, block);
+                        if (i < 2)
+                            xjit_link(last_block, i, block);
 #endif
                     }
                 }

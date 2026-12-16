@@ -60,44 +60,53 @@ struct asbestos {
 // times 4, roughly the average number of gadgets/parameters in an instruction, according to anonymous sources
 #define FIBER_BLOCK_INITIAL_CAPACITY 16
 
+// Chained exits (jump_ip slots) a block may have. The arm64 JIT lets a block
+// go on past a forward conditional branch (guest-arm64/gen.c gen_cond_end()),
+// so it may end with the slots of three branches; the gadgets alone use two.
+#if defined(ISH_JIT) && defined(GUEST_ARM64)
+#define FIBER_LINKS 6
+#else
+#define FIBER_LINKS 2
+#endif
+
 struct fiber_block {
-    addr_t addr;
-    addr_t end_addr;
+    // (Fields the gadgets and native code reach from `code` with a 9-bit
+    // offset -- addr, is_jetsam, native_entry, jit_ctx -- stay in the last
+    // 256 bytes: the lists and link bookkeeping come first.)
     size_t used;
-
-    // pointers to the ip values in the last gadget
-    uintptr_t *jump_ip[2];
     // original values of *jump_ip[]
-    uintptr_t old_jump_ip[2];
+    uintptr_t old_jump_ip[FIBER_LINKS];
     // blocks that jump to this block
-    struct list jumps_from[2];
-
+    struct list jumps_from[FIBER_LINKS];
     // hashtable bucket links
     struct list chain;
     // list of blocks in a page
     struct list page[2];
     // links for jumps_from
-    struct list jumps_from_links[2];
+    struct list jumps_from_links[FIBER_LINKS];
     // links for free list
     struct list jetsam;
-    bool is_jetsam;
-#ifdef ISH_JIT
-    // times the run loop entered it while jit_pending (in is_jetsam's padding:
-    // the gadgets reach addr from code with a 9-bit offset, so code stays <= 256)
-    uint16_t jit_heat;
-#endif
-
 #ifdef ISH_JIT
     // Native code (guest-arm64/jit.c). native_link[i]: the patchable
     // instruction in the native exit for jump_ip[i] (nop, or a direct branch
     // into the chained successor); native_link_orig[i]: what a link replaced.
-    uint32_t *native_link[2];
-    uint32_t native_link_orig[2];
+    uint32_t *native_link[FIBER_LINKS];
+    uint32_t native_link_orig[FIBER_LINKS];
     uint32_t *native_loop;      // self-loop block: head of the promoted loop body
+    void *jit_pending;          // units kept until the block has run ISH_JIT_HOT times (jit_heat), or NULL
+#endif
+
+    addr_t addr;
+    addr_t end_addr;
+    // pointers to the ip values in the last gadget
+    uintptr_t *jump_ip[FIBER_LINKS];
+    bool is_jetsam;
+#ifdef ISH_JIT
+    // times the run loop entered it while jit_pending (in is_jetsam's padding)
+    uint16_t jit_heat;
     uintptr_t native_entry;     // hot entry of the native code at code[0], 0 if none
     void *jit_ctx;              // PIC: module context the native code runs with (x29)
     unsigned jit_idx;           // PIC: its translation's slot in that context
-    void *jit_pending;          // units kept until the block has run ISH_JIT_HOT times (jit_heat), or NULL
 #endif
 #ifdef ISH_XJIT
     void *xjit_code;            // native runs of this block (guest-x86/xjit.c)

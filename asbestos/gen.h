@@ -14,7 +14,9 @@ struct gen_state {
     struct fiber_block *block;
     unsigned size;
     unsigned capacity;
-    unsigned jump_ip[2];
+    unsigned jump_ip[FIBER_LINKS];
+    unsigned njump;   // jump_ip[] slots the branches so far took
+    unsigned ncont;   // conditional branches the block went on past (guest-arm64: gen_cond_end())
     unsigned block_patch_ip; // for call/call_indir gadgets
     uint32_t last_insn;
     struct tlb *tlb; // for peephole optimization (peek at next instruction)

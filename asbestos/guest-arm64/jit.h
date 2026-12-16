@@ -48,6 +48,8 @@ struct jit_unit {
     uint8_t n;             // guest instructions consumed (0..2)
     bool follow;           // a forward `b` that was followed inline
     bool last;             // the block-ending unit
+    int8_t slot[2];        // jump_ip[] indices its branch took (taken, fall-through; -1 none):
+                           // set on a unit that is not `last`, the block goes on at the fall-through
     uint32_t w[2];         // instruction words
 };
 
@@ -61,10 +63,12 @@ struct tlb;
 
 // Compile-side hooks (fiber_block_compile).
 struct jit_units *jit_units_begin(void);   // NULL when the JIT is off
-struct jit_step { unsigned size; addr_t ip; unsigned follow_depth; };
+struct jit_step { unsigned size; addr_t ip; unsigned follow_depth; unsigned njump; };
 static inline struct jit_step jit_step_begin(const struct gen_state *state) {
-    return (struct jit_step) {state->size, state->ip, state->b_follow_depth};
+    return (struct jit_step) {state->size, state->ip, state->b_follow_depth, state->njump};
 }
+// gen_cond_end(): may a block go on past a forward conditional branch?
+bool jit_cont_enabled(void);
 void jit_step_end(struct jit_units *units, const struct jit_step *step,
                   const struct gen_state *state, bool more, struct tlb *tlb);
 void jit_block(struct fiber_block *block, struct jit_units *units);
