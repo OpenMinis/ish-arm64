@@ -724,8 +724,15 @@ struct em {
     int link_at[FIBER_LINKS];   // buffer index of the patchable direct-link nop per jump_ip slot
     // conditional branches the block went on past (gen_cond_end()): their
     // taken edges, chained after the body (emit_mid_edges())
-    struct { unsigned at; int8_t link; bool fwd; } mid[4];
+    // A conditional branch the block went on past: the taken edge is chained
+    // after the body (emit_mid_edges()). direct: a backward branch with the
+    // checks before it (d_unch, d_undo as in emit_block_end()); self: to this
+    // block's own loop head; promoted: emitted with the loop's registers promoted
+    struct { unsigned at, d_unch, d_undo; int8_t link; bool fwd, direct, self, promoted; } mid[4];
     unsigned nmid;
+    bool promoted;         // the code being emitted runs with the promoted registers in place
+    bool seg_start;        // this segment begins at the block's first unit (loop_head is the block's start)
+    unsigned promo_end;    // code position of the first unit after the promoted region
     // Relocations of the segment being emitted (PIC): host symbols
     // materialized with movz/movk, and the branch to the exit stub.
     struct rel { unsigned at; uint8_t kind; uintptr_t val; } rel[512];
@@ -1229,6 +1236,7 @@ static uint32_t remap(struct em *e, uint32_t x, int kd, int kn, int km, int ka, 
 #if ISH_OPT
 static void patch_here(struct em *e, unsigned at);
 static void emit_mid_edges(struct em *e, struct fiber_block *b);
+static void direct_to(struct em *e, unsigned at, int link, bool self);
 #define TLB_LOOKUP_INLINE tlb_lookup_inline
 #else
 #define TLB_LOOKUP_INLINE tlb_lookup
@@ -2165,7 +2173,7 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
     set_role(e, ROLE_SLOW);
     for (unsigned s = 0; s < ns; s++) {
         stub_at[s] = e->n;
-        if (e->loop) emit_canon(e);
+        if (e->loop && stub_pos[s] < e->promo_end) emit_canon(e);
         if (n_pinned) set_last_block(e, b);
         set_pc_const(e, b->addr);   // linked entries skip the pc store
         mov_block_addr(e, 28, code_off(stub_pos[s] + 1));
@@ -2543,7 +2551,7 @@ static void make_stubs(void) {
 // from it in x9.
 static void emit_chain_outlined(struct em *e, struct fiber_block *b, uintptr_t *slot, int link) {
 #if ISH_OPT
-    if (link >= 0 && link < 2)
+    if (link >= 0 && link < FIBER_LINKS)
         ldr_mir(e, 9, link);
     else
 #endif
@@ -2933,7 +2941,7 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
     uint32_t x = u->w[u->n - 1];
     uint64_t pc = u->pc + 4 * (u->n - 1);
     e->locked = 0;
-    if (e->loop && ((x & 0xFFFFFC1Fu) == 0xD65F0000u || (x & 0xFFFFFC1Fu) == 0xD61F0000u || (x & 0xFFFFFC1Fu) == 0xD63F0000u))
+    if (e->promoted && ((x & 0xFFFFFC1Fu) == 0xD65F0000u || (x & 0xFFFFFC1Fu) == 0xD61F0000u || (x & 0xFFFFFC1Fu) == 0xD63F0000u))
         return false;
     if (mid && !((x & 0xFF000010u) == 0x54000000u || (x & 0x7E000000u) == 0x34000000u || (x & 0x7E000000u) == 0x36000000u))
         return false;
@@ -2954,14 +2962,22 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
         toff = sext((x >> 5) & 0x7ffff, 19);                                                   // b.cond, cbz
     else if ((x & 0x7E000000u) == 0x36000000u) toff = sext((x >> 5) & 0x3fff, 14);            // tbz
     bool taken_fwd = toff > 0;
+    // The taken edge goes to this block's own start: straight to the loop
+    // head, with no question of whether the slot is still chained (nothing a
+    // block may rely on unchains it in the middle of its own iterations:
+    // another thread unmapping or rewriting the code, with no word on when
+    // this one notices; the count sends it through the full check every 1024
+    // rounds). A promoted loop's head wants its registers promoted: once the
+    // block left the loop (canon), a later edge back is an ordinary one.
+    bool self = toff != 0 && pc + 4 * toff == b->addr && e->seg_start && (e->promoted || !e->loop);
     if ((x & 0xFC000000u) == 0x14000000u) {                                 // b
         if (!slot0) return false;
         e->chain_fwd = taken_fwd;
-        emit_chain_ex(e, b, slot0, s0, e->loop);
+        emit_chain_ex(e, b, slot0, s0, self);
         return !e->fail;
     }
     if ((x & 0xFC000000u) == 0x94000000u) {                                 // bl
-        if (!slot1 || e->loop) return false;
+        if (!slot1 || e->promoted) return false;
         uint64_t ret = pc + 4;
         int h = hreg(e, 30);
         mov_guest(e, h, ret, 11);
@@ -2992,7 +3008,7 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
 #if ISH_OPT
     unsigned d_unch = ~0u, d_undo = ~0u;
     bool direct = false;
-    direct = direct_on && !taken_fwd && !mid && (e->loop || stubs[STUB_UNCH]);
+    direct = direct_on && !taken_fwd && (self || (stubs[STUB_UNCH] && !e->promoted));
     if (direct && is_bcond && (x & 15) >= 14)
         direct = false;
     if (direct) {
@@ -3004,7 +3020,7 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
         // rewriting the code, with no word on when this one notices), and the
         // count below sends it through the full check every 1024 rounds.
         // (Any other block's link site wants x9 = the slot.)
-        if (!e->loop) {
+        if (!self) {
             ldr_mir(e, 9, s0);
             d_unch = e->n; put(e, 0xB7F80009u);                                  // tbnz x9, #63, old (unchained)
         }
@@ -3017,7 +3033,7 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
         if (cond >= 14) {   // al / nv
             if (mid) return false;
             e->chain_fwd = taken_fwd;
-            emit_chain_ex(e, b, slot0, s0, e->loop);
+            emit_chain_ex(e, b, slot0, s0, self);
             return !e->fail;
         }
         if (!e->hflags) load_flags(e);
@@ -3037,13 +3053,27 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
         e->mid[e->nmid].at = to_taken;
         e->mid[e->nmid].link = (int8_t) s0;
         e->mid[e->nmid].fwd = taken_fwd;
+        e->mid[e->nmid].direct = direct;
+        e->mid[e->nmid].self = self;
+        e->mid[e->nmid].promoted = e->promoted;
+        e->mid[e->nmid].d_unch = d_unch;
+        e->mid[e->nmid].d_undo = d_undo;
         e->nmid++;
+        if (e->promoted && self) {
+            // leaving a promoted loop: the registers go back to their places
+            // and the rest of the block is translated with the usual pinning
+            e->body_end = (int) e->n;
+            emit_canon(e);
+            e->promoted = false;
+            e->promo_end = u->end;
+            memcpy(e->pin, pin_of, sizeof(e->pin));
+        }
         atomic_fetch_add_explicit(&st_cont, 1, memory_order_relaxed);
         return !e->fail;
     }
     unsigned fall = e->n, to_direct = to_taken;
 #endif
-    if (e->loop) emit_canon(e);
+    if (e->promoted) emit_canon(e);
     e->chain_fwd = true;
     emit_chain(e, b, slot1, s1);    // not taken: fall through
 #if ISH_OPT
@@ -3058,30 +3088,50 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
 #endif
     patch_here(e, to_taken);
     e->chain_fwd = taken_fwd;
-    emit_chain_ex(e, b, slot0, s0, e->loop);    // taken
+    emit_chain_ex(e, b, slot0, s0, self);    // taken
 #if ISH_OPT
-    if (direct && !e->fail) {
-        // loop block: its own head, promoted registers in place; else the
-        // link site, which names the branch for link_cond()
-        int to = e->loop ? e->loop_head : e->link_at[s0];
-        if (to < 0) to = (int) to_taken;
-        branch_to(e, to_direct, (unsigned) to);
-        if (!e->loop && e->link_at[s0] >= 0 && (unsigned) e->link_at[s0] - to_direct <= 0xffff && !e->fail)
-            e->buf[e->link_at[s0] + 3] = (unsigned) e->link_at[s0] - to_direct;
-    }
+    if (direct && !e->fail)
+        direct_to(e, to_direct, s0, self);
 #endif
     return !e->fail;
 }
 
 #if ISH_OPT
+// The direct conditional branch at `at` (emit_block_end()) goes to its own
+// loop head, or to the link site of slot `link`, which then names the branch
+// for link_cond().
+static void direct_to(struct em *e, unsigned at, int link, bool self) {
+    int to = self ? e->loop_head : e->link_at[link];
+    if (to < 0) { e->fail = true; return; }
+    branch_to(e, at, (unsigned) to);
+    if (!self && (unsigned) e->link_at[link] - at <= 0xffff && !e->fail)
+        e->buf[e->link_at[link] + 3] = (unsigned) e->link_at[link] - at;
+}
+
 // The taken edges of the conditional branches the block went on past
 // (emit_block_end() with mid): chained like a block end's, after the body.
+// A direct one (a back edge) has the slow way out here as a block end has
+// it: the count undone, the branch again, not taken: back to where the block
+// goes on.
 static void emit_mid_edges(struct em *e, struct fiber_block *b) {
     for (unsigned i = 0; i < e->nmid && !e->fail; i++) {
-        patch_here(e, e->mid[i].at);
-        if (e->loop) emit_canon(e);
+        unsigned at = e->mid[i].at;
+        if (e->mid[i].direct) {
+            if (e->mid[i].d_undo != ~0u) patch_here(e, e->mid[i].d_undo);
+            put(e, 0x515001EFu);                                                 // undo: sub w15, w15, #1 << 22
+            if (e->mid[i].d_unch != ~0u) patch_here(e, e->mid[i].d_unch);
+            if (e->fail || at >= e->n) { e->fail = true; return; }
+            unsigned old = e->n; put(e, e->buf[at]);                             // old: the branch again
+            put(e, ENC_B(((int64_t) at + 1 - (int64_t) e->n) * 4));              // b <where the block goes on>
+            patch_here(e, old);
+        } else {
+            patch_here(e, at);
+        }
+        if (e->mid[i].promoted && !e->mid[i].self) emit_canon(e);
         e->chain_fwd = e->mid[i].fwd;
-        emit_chain_ex(e, b, b->jump_ip[e->mid[i].link], e->mid[i].link, false);
+        emit_chain_ex(e, b, b->jump_ip[e->mid[i].link], e->mid[i].link, e->mid[i].self);
+        if (e->mid[i].direct && !e->fail)
+            direct_to(e, at, e->mid[i].link, e->mid[i].self);
     }
 }
 #endif
@@ -3134,13 +3184,15 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         int co = (int) offsetof(struct fiber_block, jit_ctx) - FIBER_BLOCK_code;
         put(e, 0xF8400000u | ((uint32_t) (co & 0x1ff) << 12) | (9u << 5) | FP);   // ldur x29, [x9, #jit_ctx-code]
     }
-    if (e->loop) {
+    if (e->loop)
         emit_promote(e);
-        e->loop_head = (int) e->n;
+    e->promoted = e->loop;
+    e->promo_end = ~0u;
+    e->seg_start = ui == 0;
+    e->loop_head = (int) e->n;   // where an edge to the block's own start goes
 #if ISH_OPT
-        e->chk = 0;   // the back edge comes here with other values in the registers
+    e->chk = 0;   // the back edge comes here with other values in the registers
 #endif
-    }
     set_role(e, ROLE_GUEST);
     while (ui < U->n) {
         const struct jit_unit *u = &U->u[ui];
@@ -3153,11 +3205,14 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
             unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
 #endif
             uint8_t npool0 = e->npool, victim0 = e->victim;
-            bool hf0 = e->hflags;
-            int8_t host0[33], owner0[32];
+            bool hf0 = e->hflags, promoted0 = e->promoted;
+            unsigned promo_end0 = e->promo_end;
+            int body_end0 = e->body_end;
+            int8_t host0[33], owner0[32], pin0[33];
             memcpy(host0, e->host, sizeof(host0));
             memcpy(owner0, e->owner, sizeof(owner0));
-            if (u->last) e->body_end = (int) e->n;
+            memcpy(pin0, e->pin, sizeof(pin0));
+            if (u->last && e->promoted) e->body_end = (int) e->n;
             set_role(e, ROLE_END);
             if (emit_block_end(e, b, u) && !e->fail) {
                 covered++;
@@ -3175,8 +3230,10 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
 #endif
                 e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
                 e->victim = victim0;
+                e->promoted = promoted0; e->promo_end = promo_end0; e->body_end = body_end0;
                 memcpy(e->host, host0, sizeof(host0));
                 memcpy(e->owner, owner0, sizeof(owner0));
+                memcpy(e->pin, pin0, sizeof(pin0));
             }
             break;
         }
@@ -3227,13 +3284,9 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     return ui;
 }
 
-// A block whose taken branch goes back to its own start, translated whole:
-// pick the promotions from the register use counts of that translation.
-static bool plan_loop(struct em *e, struct fiber_block *b, const struct jit_units *U) {
-    if (loop_off || !n_pinned || !U->n)
-        return false;
-    const struct jit_unit *u = &U->u[U->n - 1];
-    if (!u->last || !u->n)
+// Does unit u end in a branch to the block's own start?
+static bool unit_to_start(const struct jit_unit *u, const struct fiber_block *b) {
+    if (!u->n || u->follow || (!u->last && u->slot[0] < 0))
         return false;
     uint32_t x = u->w[u->n - 1];
     uint64_t pc = u->pc + 4 * (u->n - 1);
@@ -3243,8 +3296,26 @@ static bool plan_loop(struct em *e, struct fiber_block *b, const struct jit_unit
         off = sext((x >> 5) & 0x7ffff, 19);                                                     // b.cond, cbz
     else if ((x & 0x7E000000u) == 0x36000000u) off = sext((x >> 5) & 0x3fff, 14);              // tbz
     else return false;
-    if (pc + 4 * off != b->addr)
+    return pc + 4 * off == b->addr;
+}
+
+// A block with a taken branch back to its own start, translated whole: pick
+// the promotions from the register use counts of that translation. The back
+// edge may be a conditional branch the block goes on past (the loop's exit
+// falls through into the rest of the block, which runs with the registers
+// back in their places); then it must be the only edge back to the start.
+static bool plan_loop(struct em *e, struct fiber_block *b, const struct jit_units *U) {
+    if (loop_off || !n_pinned || !U->n)
         return false;
+    unsigned lu = 0;
+    while (lu < U->n && !unit_to_start(&U->u[lu], b))
+        lu++;
+    if (lu == U->n)
+        return false;
+    if (!U->u[lu].last)
+        for (unsigned i = lu + 1; i < U->n; i++)
+            if (unit_to_start(&U->u[i], b))
+                return false;
     // candidates: unpinned registers by use count; donors: unused pinned ones
     int8_t cand[33], donor[33];
     unsigned nc = 0, nd = 0;

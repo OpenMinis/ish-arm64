@@ -936,12 +936,14 @@ static void gen_slots(struct gen_state *state, unsigned n) {
 // the fall-through? The arm64 JIT then translates the fall-through path in
 // the same native segment, saving the jump to the next block there (its
 // gadgets only reach it through a native bail-out: the branch gadget's
-// not-taken slot still chains to the block at that address). Only forward
-// branches -- a loop's back edge ends its block, which stays a self-loop --
-// twice per block at most, with slots left for the next branch's pair.
+// not-taken slot still chains to the block at that address). Forward
+// branches and loops' back edges alike (the loop's exit falls through into
+// what follows it), twice per block at most, with slots left for the next
+// branch's pair.
 static int gen_cond_end(struct gen_state *state, addr_t target) {
 #ifdef ISH_JIT
-    if (state->units && jit_cont_enabled() && target > state->ip && state->ncont < 2 &&
+    (void) target;
+    if (state->units && jit_cont_enabled() && state->ncont < 2 &&
         state->njump + 2 <= FIBER_LINKS) {
         state->ncont++;
         return 1;
