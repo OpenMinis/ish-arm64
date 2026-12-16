@@ -93,7 +93,7 @@ static bool guest_code_fault(struct px_fault *f) {
     if (!in_jit)
         return false;
 #ifdef ISH_JIT
-    jit_crash_sync_regs(f->pc, f->x);
+    jit_crash_sync_regs(f->pc, f->x, 0);
 #endif
     uint64_t cpu_ptr = f->x[1];   // _cpu
     jit_last_host_fault = f->addr;

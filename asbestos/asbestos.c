@@ -961,11 +961,11 @@ static void fiber_block_disconnect(struct asbestos *asbestos, struct fiber_block
 
         struct fiber_block *prev_block, *tmp;
         list_for_each_entry_safe(&block->jumps_from[i], prev_block, tmp, jumps_from_links[i]) {
+#ifdef ISH_JIT
+            jit_unlink(prev_block, i);   // first: its native code must not take the link once the slot is open
+#endif
             if (prev_block->jump_ip[i] != NULL)
                 *prev_block->jump_ip[i] = prev_block->old_jump_ip[i];
-#ifdef ISH_JIT
-            jit_unlink(prev_block, i);
-#endif
 #ifdef ISH_XJIT
             xjit_unlink(prev_block, i);
 #endif
