@@ -559,6 +559,30 @@ else
     status=1
 fi
 
+# #669: a loop whose hoisted window check failed re-entered its own block
+# forever (100% CPU, no syscalls). A livelock never returns: the timeouts are
+# the test. -O2 keeps high_base()'s loop in the shape that gets hoisted.
+echo
+echo "########## JIT hoisted window checks (#669) ##########"
+if "$CC_GUEST" -static -O2 -Wall -o "$GUEST_ROOT/tmp/regress_jit_hoist" tests/regress/regress_jit_hoist.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_jit_hoist 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^PASS' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=} (124: timed out)"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_jit_hoist"
+else
+    echo "failed to build regress_jit_hoist" >&2
+    status=1
+fi
+# The issue's own trigger: busybox ash's `shift`, hot.
+out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/sh -c \
+    'f() { shift; }; i=0; while [ $i -lt 200 ]; do f a b c d e; i=$((i+1)); done; echo shift-ok' < /dev/null 2>/dev/null; echo "rc=$?")
+if echo "$out" | grep -q '^shift-ok$'; then
+    echo "PASS: ash shift loop"
+else
+    echo "FAIL: ash shift loop, exit ${out##*rc=} (124: timed out)"
+    status=1
+fi
+
 echo
 echo "########## cp regressions ##########"
 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/sh /tmp/regress_cp.sh ${FAKEFS_PATH:+"$FAKEFS_PATH"} || status=1

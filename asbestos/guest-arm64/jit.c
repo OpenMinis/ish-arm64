@@ -3382,7 +3382,10 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     // Loop block: the window checks of the base registers the loop body
     // never writes are done once here, before the head, instead of in every
     // round (e->chk keeps them checked across the back edge). A base outside
-    // the window -- not seen in practice -- has the block run as gadgets.
+    // the window has the block run as gadgets: the stub of the first unit
+    // resumes the stream with its own gadget, so the round makes progress and
+    // the back edge comes here again. [#669] It used to dispatch through the
+    // block's own slot -- this same code -- and fail the same check forever.
     uint64_t hoisted = 0;
     if (e->loop && fastmem && hoist_on) {
         uint64_t inv;
@@ -3398,11 +3401,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
                 put(e, 0xAA0B014Au);                                     // orr x10, x10, x11
             }
             unsigned ok = e->n; put(e, 0xB400000Au);                     // cbz x10, head
-            if (e->promoted) emit_canon(e);
-            if (n_pinned) set_last_block(e, b);
-            set_pc_const(e, b->addr);
-            mov_block_addr(e, 28, code_off(U->u[0].start));
-            emit_native_dispatch(e);
+            branch_stub(e, U->u[0].start, 0);                            // b: the first unit's gadget (finish_native())
             patch_here(e, ok);
             atomic_fetch_add_explicit(&st_hoist, 1, memory_order_relaxed);
         }
@@ -3536,7 +3535,17 @@ static uint64_t loop_inv_bases(const struct jit_units *U, const struct fiber_blo
         for (unsigned k = 0; k < U->u[i].n; k++) {
             uint32_t x = U->u[i].w[k];
             wr |= insn_wr(x);
-            if ((x & 0x0A000000u) == 0x08000000u) {
+            // [#669] Only the immediate-offset forms -- unsigned offset,
+            // imm9 (not unprivileged) and pairs -- address memory at a
+            // bounded distance from Rn, so only theirs is a base whose window
+            // check can be hoisted. A register-offset access (`str x1, [x0,
+            // x19]`) may hold anything in Rn: busybox ash's shift loop keeps
+            // dst - src = -8 there, and checking that once at the head
+            // failed on every round. Literal loads have no Rn at all.
+            bool imm_form = (x & 0x3B000000u) == 0x39000000u                                // unsigned offset
+                         || ((x & 0x3B200000u) == 0x38000000u && ((x >> 10) & 3) != 2)       // imm9, not unprivileged
+                         || (x & 0x3A000000u) == 0x28000000u;                               // pair
+            if (imm_form) {
                 unsigned rn = (x >> 5) & 31;
                 bases |= 1ull << (rn == 31 ? G_SP : rn);
                 if (!branched) first |= 1ull << (rn == 31 ? G_SP : rn);   // every round gets here
