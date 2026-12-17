@@ -1260,8 +1260,24 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         // leading into it is chained meanwhile.
         if (block != NULL && block->jit_pending != NULL && jit_block_heat_due(block)) {
             lock(&asbestos->lock);
-            if (block->jit_pending != NULL && !block->is_jetsam)
+            if (block->jit_pending != NULL && !block->is_jetsam) {
+                // The edge profile it gathered as gadgets has it go on past a
+                // branch the other way (gen_cond_end()): compile it again, the
+                // old one goes the way of invalidated blocks.
+                if (jit_block_regen_wanted(block)) {
+                    struct fiber_block *nb = fiber_block_compile_protected(asbestos, block->addr, tlb);
+                    if (nb != NULL) {
+                        fiber_block_disconnect(asbestos, block);
+                        block->is_jetsam = true;
+                        list_add(&asbestos->jetsam, &block->jetsam);
+                        asbestos->invalidate_gen++;
+                        fiber_insert(asbestos, nb);
+                        cache[fiber_cache_hash(ip)] = nb;
+                        block = nb;
+                    }
+                }
                 jit_block_heat(block, tlb);
+            }
             unlock(&asbestos->lock);
         }
 #endif
@@ -1322,6 +1338,10 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 unlock(&asbestos->lock);
             }
         }
+#ifdef ISH_JIT
+        if (block != NULL && frame->last_block != NULL && frame->last_block->jit_pending != NULL)
+            jit_edge_record(frame->last_block, block->addr);
+#endif
         if (block != NULL) frame->last_block = block;
 
         // block may be jetsam, but that's ok, because it can't be freed until

@@ -102,6 +102,12 @@ bool jit_cont_enabled(void) {
 }
 static bool fastmem;      // ISH_FASTMEM=0 turns off: the window's alias faults instead of the byte map checks
 static _Atomic uint64_t st_poll_faults, st_poll_unset;
+static bool prof_on;      // ISH_JIT_PROF=0: no edge profile, blocks go on at the fall-through only
+static bool hoist_on;     // ISH_JIT_HOIST=0: window checks stay in the loop body
+static bool fold_on;      // ISH_JIT_FOLD=0: no folded bases in loop blocks
+#define EDGE_BITS 16
+#define EDGE_N (1u << EDGE_BITS)
+static struct { _Atomic uint64_t pc; _Atomic uint32_t taken, fall; } *edge_tab;
 static bool poll_on;      // ISH_JIT_POLL=0 turns off: back edges read the thread's poll page instead of counting (jit_poll_*)
 #endif
 // ISH_JIT_HOT=<n>: translate a block when it runs the n-th time (1: at once).
@@ -142,7 +148,7 @@ static double jit_ticks_ms(uint64_t ticks) {
     return hz ? (double) ticks * 1e3 / (double) hz : 0;
 }
 static _Atomic uint64_t st_unsupported_insns, st_fail_regs;
-static _Atomic uint64_t st_block_ends, st_block_end_fail, st_links, st_loops, st_cont;
+static _Atomic uint64_t st_block_ends, st_block_end_fail, st_links, st_loops, st_cont, st_inv, st_hoist, st_folded;
 #if ISH_OPT
 static _Atomic uint64_t st_cond_links;   // conditional branches linked straight to their target (link_cond())
 #endif
@@ -757,6 +763,11 @@ struct em {
     bool loop;
     uint8_t npromo;
     int8_t promo_g[8], donor_g[8], promo_h[8];
+    // promo_g[i] < 0: a fold -- promo_h[i] = x30 + guest register fold_base[i]
+    // (a base the loop body never writes): its accesses need no address add.
+    int8_t fold_base[8];
+    int8_t fold_of[33];    // guest base -> its fold's host register, -1 none
+    uint64_t foldok;       // fold_of[] entries still valid (the base unwritten since the loop head)
     int loop_head, body_end;
 };
 
@@ -870,7 +881,10 @@ static void load_pinned(struct em *e) {
 static void emit_promote(struct em *e) {
     for (unsigned i = 0; i < e->npromo; i++) {
         put(e, 0xF9000000u | ((greg_off(e->donor_g[i]) / 8) << 10) | (1u << 5) | (uint32_t) e->promo_h[i]);
-        put(e, 0xF9400000u | ((greg_off(e->promo_g[i]) / 8) << 10) | (1u << 5) | (uint32_t) e->promo_h[i]);
+        if (e->promo_g[i] >= 0)
+            put(e, 0xF9400000u | ((greg_off(e->promo_g[i]) / 8) << 10) | (1u << 5) | (uint32_t) e->promo_h[i]);
+        else   // fold: x30 + the base (pinned, or promoted above)
+            put(e, 0x8B000000u | (uint32_t) e->pin[e->fold_base[i]] << 16 | (SBA_REG << 5) | (uint32_t) e->promo_h[i]);
     }
 }
 
@@ -898,7 +912,8 @@ static unsigned emit_count(struct em *e) {
 
 static void emit_canon(struct em *e) {
     for (unsigned i = 0; i < e->npromo; i++) {
-        put(e, 0xF9000000u | ((greg_off(e->promo_g[i]) / 8) << 10) | (1u << 5) | (uint32_t) e->promo_h[i]);
+        if (e->promo_g[i] >= 0)
+            put(e, 0xF9000000u | ((greg_off(e->promo_g[i]) / 8) << 10) | (1u << 5) | (uint32_t) e->promo_h[i]);
         put(e, 0xF9400000u | ((greg_off(e->donor_g[i]) / 8) << 10) | (1u << 5) | (uint32_t) e->promo_h[i]);
     }
 }
@@ -1719,8 +1734,14 @@ static bool emit_ldst_window(struct em *e, uint32_t x, unsigned spos) {
         unsigned k = window_check(e, ra, g, 2u << scale, !L, spos);
         if (at && fastmem) e->oop[k].addr = add_x9_insn(hn, at);
         uint32_t base = (x & 0xC0400000u) | (fp ? 0x2D000000u : 0x29000000u) | ((uint32_t) ht2 << 10) | (uint32_t) ht;
-        put(e, 0x8B0003CBu | (uint32_t) hn << 16);                                 // add x11, x30, xn
-        put(e, base | ((uint32_t) (at >> scale) & 0x7f) << 15 | (T_E << 5));       // ldp/stp t, t2, [x11, #at]
+        int hf = (fastmem && (e->foldok >> gn & 1)) ? e->fold_of[gn] : -1;   // loop fold: x30 + xn
+        if (hf >= 0) {
+            put(e, base | ((uint32_t) (at >> scale) & 0x7f) << 15 | ((uint32_t) hf << 5));   // ldp/stp t, t2, [fold, #at]
+            atomic_fetch_add_explicit(&st_folded, 1, memory_order_relaxed);
+        } else {
+            put(e, 0x8B0003CBu | (uint32_t) hn << 16);                                 // add x11, x30, xn
+            put(e, base | ((uint32_t) (at >> scale) & 0x7f) << 15 | (T_E << 5));       // ldp/stp t, t2, [x11, #at]
+        }
         e->oop[k].own = true;
         e->oop[k].acc = base | (T_A << 5);                                         // ldp/stp t, t2, [x9]
         e->oop[k].back = e->n;
@@ -1776,14 +1797,19 @@ static bool emit_ldst_window(struct em *e, uint32_t x, unsigned spos) {
     int bse, idxr, ra;
     int g = -1;
     uint32_t addr = 0;
+    int hf = (e->foldok >> gn & 1) ? e->fold_of[gn] : -1;   // loop fold: x30 + xn
+    uint32_t acc = 0;   // the access, when not the [base, index] form below
     if (regoff) {
         int rm = (x >> 16) & 31;
         int hm = rm == 31 ? 31 : hreg(e, rm);
         unsigned option = (x >> 13) & 7, S = (x >> 12) & 1;
         uint32_t add = 0x8B200000u | ((uint32_t) hm << 16) | (option << 13) | ((S ? scale : 0) << 10) | ((uint32_t) hn << 5) | T_A;
-        put(e, add);
         ra = T_A; bse = SBA_REG; idxr = T_A;
         if (fastmem && option == 2) { ra = hn; g = gn; addr = add; }   // uxtw: the index stays below 2^36, within the guard
+        if (fastmem && option == 2 && hf >= 0)
+            acc = sizeopc | vbit | 0x38200800u | ((uint32_t) hm << 16) | (option << 13) | (S << 12) | ((uint32_t) hf << 5) | (uint32_t) ht;   // ldr/str t, [fold, wm, uxtw #s]
+        else
+            put(e, add);
     } else {
         int64_t at = wbmode == 1 ? 0 : imm;   // post-index: the access is at xn
         ra = hn; bse = SBA_REG; idxr = hn; g = gn;
@@ -1796,14 +1822,22 @@ static bool emit_ldst_window(struct em *e, uint32_t x, unsigned spos) {
             }
             bse = T_E;
         }
-        if (bse == T_E) {
+        if (fastmem && hf >= 0 && at >= 0 && !(at & ((1 << scale) - 1)) && (at >> scale) < 4096)
+            acc = sizeopc | vbit | 0x39000000u | ((uint32_t) (at >> scale) << 10) | ((uint32_t) hf << 5) | (uint32_t) ht;   // ldr/str t, [fold, #at]
+        else if (fastmem && hf >= 0 && at >= -256 && at < 256)
+            acc = sizeopc | vbit | 0x38000000u | ((uint32_t) at & 0x1ff) << 12 | ((uint32_t) hf << 5) | (uint32_t) ht;     // ldur/stur t, [fold, #at]
+        else if (bse == T_E) {
             if (at >= 0) put(e, 0x91000000u | ((uint32_t) at << 10) | (SBA_REG << 5) | T_E);   // add x11, x30, #at
             else put(e, 0xD1000000u | ((uint32_t) -at << 10) | (SBA_REG << 5) | T_E);         // sub x11, x30, #-at
         }
     }
     unsigned k = window_check(e, ra, g, 1u << scale, !load, spos);
     e->oop[k].addr = addr;
-    put(e, sizeopc | vbit | 0x38206800u | ((uint32_t) idxr << 16) | ((uint32_t) bse << 5) | (uint32_t) ht);   // ldr/str t, [base, index]
+    if (acc) {
+        put(e, acc);
+        atomic_fetch_add_explicit(&st_folded, 1, memory_order_relaxed);
+    } else
+        put(e, sizeopc | vbit | 0x38206800u | ((uint32_t) idxr << 16) | ((uint32_t) bse << 5) | (uint32_t) ht);   // ldr/str t, [base, index]
     e->oop[k].own = true;
     e->oop[k].acc = sizeopc | vbit | 0x39000000u | (T_A << 5) | (uint32_t) ht;          // ldr/str t, [x9]
     e->oop[k].back = e->n;
@@ -1910,10 +1944,9 @@ writeback_base:
 
 // Translate one guest instruction. has_mem: set if it may bail out.
 static bool emit_insn1(struct em *e, uint32_t x, uint64_t pc, unsigned spos, bool *has_mem);
-static bool emit_insn(struct em *e, uint32_t x, uint64_t pc, unsigned spos, bool *has_mem) {
-    bool ok = emit_insn1(e, x, pc, spos, has_mem);
 #if ISH_OPT
-    // the registers it may have written (more than it did is fine)
+// The guest registers instruction x may write (more than it does is fine).
+static uint64_t insn_wr(uint32_t x) {
     uint64_t wr = 1ull << (x & 31);
     if ((x & 31) == 31) wr |= 1ull << G_SP;
     if ((x & 0x0A000000u) == 0x08000000u) {   // loads and stores
@@ -1923,9 +1956,20 @@ static bool emit_insn(struct em *e, uint32_t x, uint64_t pc, unsigned spos, bool
         } else if ((x & 0x3B200000u) == 0x38000000u && ((x >> 10) & 1)) {   // imm9 pre/post-index
             wr |= 1ull << ((x >> 5) & 31);
         }
+        if ((x & 0x3F000000u) == 0x08000000u) wr |= 1ull << ((x >> 16) & 31);   // exclusives, CAS: Rs
         if (((x >> 5) & 31) == 31) wr |= 1ull << G_SP;
     }
-    e->chk &= ~wr;
+    if ((x & 0xBF800000u) == 0x0C800000u || (x & 0xBF800000u) == 0x0D800000u)   // SIMD ld1..4/st1..4 post-index
+        wr |= 1ull << ((x >> 5) & 31) | (((x >> 5) & 31) == 31 ? 1ull << G_SP : 0);
+    return wr;
+}
+#endif
+
+static bool emit_insn(struct em *e, uint32_t x, uint64_t pc, unsigned spos, bool *has_mem) {
+    bool ok = emit_insn1(e, x, pc, spos, has_mem);
+#if ISH_OPT
+    e->chk &= ~insn_wr(x);
+    e->foldok &= ~insn_wr(x);
 #endif
     return ok;
 }
@@ -3062,6 +3106,11 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
         return false;
     if (mid && !((x & 0xFF000010u) == 0x54000000u || (x & 0x7E000000u) == 0x34000000u || (x & 0x7E000000u) == 0x36000000u))
         return false;
+    // The block goes on with the taken side (gen_cond_end()): the branch is
+    // emitted inverted, the fall-through is the edge chained out of line.
+    bool inv = u->inv;
+    if (inv && !mid)
+        return false;
     if ((x & 0xFFFFFC1Fu) == 0xD65F0000u) {                                 // ret
         set_role(e, ROLE_RET);
         emit_ret(e, b, (x >> 5) & 31);
@@ -3125,7 +3174,7 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
 #if ISH_OPT
     unsigned d_unch = ~0u, d_undo = ~0u;
     bool direct = false;
-    direct = direct_on && !taken_fwd && (self || (stubs[STUB_UNCH] && !e->promoted));
+    direct = direct_on && !taken_fwd && !inv && (self || (stubs[STUB_UNCH] && !e->promoted));
     if (direct && is_bcond && (x & 15) >= 14)
         direct = false;
     if (direct) {
@@ -3154,22 +3203,24 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
             return !e->fail;
         }
         if (!e->hflags) load_flags(e);
-        to_taken = e->n; put(e, 0x54000000u | cond);                        // b.cond taken
+        to_taken = e->n; put(e, 0x54000000u | (cond ^ (inv ? 1u : 0u)));   // b.cond taken (inverted: fall-through)
     } else {
         int rt = x & 31;
         if (rt == 31) return false;
         int h = hreg(e, rt);
+        uint32_t xb = inv ? x ^ 0x01000000u : x;                            // cbz<->cbnz, tbz<->tbnz
         to_taken = e->n;
-        put(e, (x & 0xFF000000u & ~(0u)) | (uint32_t) h);                   // cbz/cbnz/tbz/tbnz (same bit/size), offset patched
+        put(e, (xb & 0xFF000000u & ~(0u)) | (uint32_t) h);                  // cbz/cbnz/tbz/tbnz (same bit/size), offset patched
         if (to_taken >= e->n) return false;                                  // buffer full
-        if (is_tbz) e->buf[to_taken] = (x & 0xFFF80000u) | (uint32_t) h;    // keep b5/b40
-        else e->buf[to_taken] = (x & 0xFF000000u) | (uint32_t) h;
+        if (is_tbz) e->buf[to_taken] = (xb & 0xFFF80000u) | (uint32_t) h;   // keep b5/b40
+        else e->buf[to_taken] = (xb & 0xFF000000u) | (uint32_t) h;
     }
 #if ISH_OPT
-    if (mid) {   // not taken: the block goes on right here
+    if (mid) {   // not taken (inv: taken): the block goes on right here
         e->mid[e->nmid].at = to_taken;
-        e->mid[e->nmid].link = (int8_t) s0;
-        e->mid[e->nmid].fwd = taken_fwd;
+        e->mid[e->nmid].link = (int8_t) (inv ? s1 : s0);
+        e->mid[e->nmid].fwd = inv ? true : taken_fwd;
+        if (inv) atomic_fetch_add_explicit(&st_inv, 1, memory_order_relaxed);
         e->mid[e->nmid].direct = direct;
         e->mid[e->nmid].self = self;
         e->mid[e->nmid].promoted = e->promoted;
@@ -3184,6 +3235,7 @@ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit
             e->promoted = false;
             e->promo_end = u->end;
             memcpy(e->pin, pin_of, sizeof(e->pin));
+            e->foldok = 0;   // the donors hold their own registers again
         }
         atomic_fetch_add_explicit(&st_cont, 1, memory_order_relaxed);
         return !e->fail;
@@ -3254,15 +3306,26 @@ static void emit_mid_edges(struct em *e, struct fiber_block *b) {
 #endif
 
 // Emit one segment starting at unit ui (not installed). Returns the next unit.
+static bool unit_to_start(const struct jit_unit *u, const struct fiber_block *b);
+#if ISH_OPT
+static uint64_t loop_inv_bases(const struct jit_units *U, const struct fiber_block *b, uint64_t *uncond);
+#endif
 static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct jit_units *U, unsigned ui,
                              bool *ended_out, unsigned *covered_out, unsigned *real_out) {
     memset(e->host, -1, sizeof(e->host));
     memset(e->owner, -1, sizeof(e->owner));
     memset(e->uses, 0, sizeof(e->uses));
     memcpy(e->pin, pin_of, sizeof(e->pin));
+    memset(e->fold_of, -1, sizeof(e->fold_of));
+    e->foldok = 0;
     for (unsigned i = 0; e->loop && i < e->npromo; i++) {
         e->pin[e->donor_g[i]] = -1;
-        e->pin[e->promo_g[i]] = e->promo_h[i];
+        if (e->promo_g[i] >= 0) {
+            e->pin[e->promo_g[i]] = e->promo_h[i];
+        } else {
+            e->fold_of[e->fold_base[i]] = e->promo_h[i];
+            e->foldok |= 1ull << e->fold_base[i];
+        }
     }
     e->npool = 0;
     e->victim = 0;
@@ -3307,9 +3370,39 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     e->promoted = e->loop;
     e->promo_end = ~0u;
     e->seg_start = ui == 0;
+#if ISH_OPT
+    // Loop block: the window checks of the base registers the loop body
+    // never writes are done once here, before the head, instead of in every
+    // round (e->chk keeps them checked across the back edge). A base outside
+    // the window -- not seen in practice -- has the block run as gadgets.
+    uint64_t hoisted = 0;
+    if (e->loop && fastmem && hoist_on) {
+        uint64_t inv;
+        loop_inv_bases(U, b, &inv);   // accessed on every round: the check cannot fail on a round that never reaches the access
+        int hs[8]; unsigned nh = 0;
+        for (int g = 0; g <= G_SP && nh < 8; g++)
+            if ((inv >> g & 1) && e->pin[g] >= 0) { hs[nh++] = e->pin[g]; hoisted |= 1ull << g; }
+        if (nh) {
+            set_role(e, ROLE_SBA);
+            put(e, 0xD363FC0Au | (uint32_t) hs[0] << 5);                 // lsr x10, xh, #35
+            for (unsigned i = 1; i < nh; i++) {
+                put(e, 0xD363FC0Bu | (uint32_t) hs[i] << 5);             // lsr x11, xh, #35
+                put(e, 0xAA0B014Au);                                     // orr x10, x10, x11
+            }
+            unsigned ok = e->n; put(e, 0xB400000Au);                     // cbz x10, head
+            if (e->promoted) emit_canon(e);
+            if (n_pinned) set_last_block(e, b);
+            set_pc_const(e, b->addr);
+            mov_block_addr(e, 28, code_off(U->u[0].start));
+            emit_native_dispatch(e);
+            patch_here(e, ok);
+            atomic_fetch_add_explicit(&st_hoist, 1, memory_order_relaxed);
+        }
+    }
+#endif
     e->loop_head = (int) e->n;   // where an edge to the block's own start goes
 #if ISH_OPT
-    e->chk = 0;   // the back edge comes here with other values in the registers
+    e->chk = hoisted;   // the back edge comes here with other values in the registers, but these
 #endif
     set_role(e, ROLE_GUEST);
     while (ui < U->n) {
@@ -3318,7 +3411,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         if (u->last || (u->slot[0] >= 0 && !u->follow)) {
 #if ISH_OPT
             unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, noop0 = e->noop, nmid0 = e->nmid, npoll0 = e->npoll;
-            uint64_t chk0 = e->chk;
+            uint64_t chk0 = e->chk, foldok0 = e->foldok;
 #else
             unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
 #endif
@@ -3344,7 +3437,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
             } else {
                 LINKS_RESET(e);   // only the block end sets them
 #if ISH_OPT
-                e->noop = noop0; e->chk = chk0; e->nmid = nmid0; e->npoll = npoll0;
+                e->noop = noop0; e->chk = chk0; e->foldok = foldok0; e->nmid = nmid0; e->npoll = npoll0;
 #endif
                 e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
                 e->victim = victim0;
@@ -3360,7 +3453,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         // snapshot for rollback
 #if ISH_OPT
         unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, noop0 = e->noop;
-            uint64_t chk0 = e->chk;
+            uint64_t chk0 = e->chk, foldok0 = e->foldok;
 #else
         unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
 #endif
@@ -3382,7 +3475,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         }
         if (!ok) {
 #if ISH_OPT
-            e->noop = noop0; e->chk = chk0;
+            e->noop = noop0; e->chk = chk0; e->foldok = foldok0;
 #endif
             e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
             e->victim = victim0;
@@ -3422,6 +3515,32 @@ static bool unit_to_start(const struct jit_unit *u, const struct fiber_block *b)
 // edge may be a conditional branch the block goes on past (the loop's exit
 // falls through into the rest of the block, which runs with the registers
 // back in their places); then it must be the only edge back to the start.
+#if ISH_OPT
+// The guest registers the loop body (units up to the back edge) uses as a
+// memory base and never writes: their window check is done once before the
+// head (emit_segment()), and a fold (plan_loop()) spares their address adds.
+static uint64_t loop_inv_bases(const struct jit_units *U, const struct fiber_block *b, uint64_t *uncond) {
+    uint64_t wr = 0, bases = 0, first = 0;
+    unsigned lu = 0;
+    bool branched = false;
+    while (lu < U->n && !unit_to_start(&U->u[lu], b)) lu++;
+    for (unsigned i = 0; i <= lu && i < U->n; i++) {
+        for (unsigned k = 0; k < U->u[i].n; k++) {
+            uint32_t x = U->u[i].w[k];
+            wr |= insn_wr(x);
+            if ((x & 0x0A000000u) == 0x08000000u) {
+                unsigned rn = (x >> 5) & 31;
+                bases |= 1ull << (rn == 31 ? G_SP : rn);
+                if (!branched) first |= 1ull << (rn == 31 ? G_SP : rn);   // every round gets here
+            }
+        }
+        if (U->u[i].slot[0] >= 0 && !U->u[i].follow) branched = true;
+    }
+    if (uncond) *uncond = first & ~wr;
+    return bases & ~wr;
+}
+#endif
+
 static bool plan_loop(struct em *e, struct fiber_block *b, const struct jit_units *U) {
     if (loop_off || !n_pinned || !U->n)
         return false;
@@ -3447,14 +3566,33 @@ static bool plan_loop(struct em *e, struct fiber_block *b, const struct jit_unit
         }
     unsigned n = nc < nd ? nc : nd;
     if (n > 8) n = 8;
-    if (!n)
-        return false;
-    e->npromo = (uint8_t) n;
     for (unsigned i = 0; i < n; i++) {
         e->promo_g[i] = cand[i];
         e->donor_g[i] = donor[i];
         e->promo_h[i] = pin_of[donor[i]];
     }
+#if ISH_OPT
+    // folds: x30 + an invariant base in a donor left over
+    if (fastmem && fold_on) {
+        uint64_t inv = loop_inv_bases(U, b, NULL);
+        for (int g = 0; g <= G_SP && n < 8 && n < nd; g++) {
+            if (!(inv >> g & 1) || !e->uses[g])
+                continue;
+            bool resident = pin_of[g] >= 0;
+            for (unsigned i = 0; i < n && !resident; i++) resident = e->promo_g[i] == g;
+            if (!resident)
+                continue;
+            e->promo_g[n] = -1;
+            e->fold_base[n] = (int8_t) g;
+            e->donor_g[n] = donor[n];
+            e->promo_h[n] = pin_of[donor[n]];
+            n++;
+        }
+    }
+#endif
+    if (!n)
+        return false;
+    e->npromo = (uint8_t) n;
     return true;
 }
 
@@ -3561,7 +3699,7 @@ static unsigned reg_key(const struct fiber_block *b, const struct jit_units *U, 
         uint64_t g = u->start < b->used ? b->code[u->start] : 0;
         k[n++] = u->start;
         k[n++] = u->end;
-        k[n++] = u->n | (uint32_t) u->follow << 8 | (uint32_t) u->last << 16;
+        k[n++] = u->n | (uint32_t) u->follow << 8 | (uint32_t) u->last << 16 | (uint32_t) u->inv << 24;
         k[n++] = (uint32_t) dpc;
         k[n++] = (uint32_t) (dpc >> 32);
         k[n++] = u->w[0];
@@ -4518,7 +4656,8 @@ bool jit_crash_sync_regs(uintptr_t pc, const uint64_t *x, uint64_t pstate) {
             *(uint64_t *) (cpu + greg_off(pin_guest[i])) = x[pin_host[i]];
     }
     for (unsigned k = 0; k < lm.n; k++)
-        *(uint64_t *) (cpu + greg_off(lm.g[k])) = x[lm.h[k]];
+        if (lm.g[k] >= 0)   // a fold (< 0) holds no guest register
+            *(uint64_t *) (cpu + greg_off(lm.g[k])) = x[lm.h[k]];
 #if ISH_OPT
     if (live_flags)
         *(uint32_t *) (cpu + offsetof(struct cpu_state, nzcv)) = (uint32_t) pstate & 0xF0000000u;
@@ -5063,7 +5202,9 @@ size_t jit_describe(char *buf, size_t size) {
     return n < size ? n : size;
 }
 
+void jit_edge_dump(void);
 void jit_report(void) {
+    jit_edge_dump();
     // ISH_JIT_DUMP=<file>: [u64 region base][u64 bytes][code], for attributing
     // host PC samples to generated code.
     if (!jit_on)
@@ -5098,10 +5239,10 @@ void jit_report(void) {
             "🛠  JIT(%s): blocks %llu, segments %llu, units %llu, code %llu KB, compile %.1f ms | "
             "block ends %llu (not translated %llu, continued %llu), direct links %llu, loop blocks %llu | "
             "unsupported insns %llu, out of regs %llu | shared %llu, AOT %llu (%u images) | "
-            "waited to get hot %llu (ISH_JIT_HOT=%u) | poll faults %llu, polls without a slow path %llu\n",
+            "waited to get hot %llu (ISH_JIT_HOT=%u) | poll faults %llu, polls without a slow path %llu | taken sides gone on with %llu, loops with hoisted checks %llu, folded accesses %llu\n",
             dual_map ? (pic_on ? "dual-map, PIC" : "dual-map") : (pic_on ? "MAP_JIT, PIC" : "MAP_JIT"), st_blocks, st_segments, st_units, st_bytes / 1024, jit_ticks_ms(st_ticks),
             st_block_ends, st_block_end_fail, st_cont, st_links, st_loops, st_unsupported_insns, st_fail_regs, st_shared, st_aot, aot_nimages,
-            st_deferred, hot_after, (unsigned long long) st_poll_faults, (unsigned long long) st_poll_unset);
+            st_deferred, hot_after, (unsigned long long) st_poll_faults, (unsigned long long) st_poll_unset, (unsigned long long) st_inv, (unsigned long long) st_hoist, (unsigned long long) st_folded);
 }
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
@@ -5204,6 +5345,14 @@ static void jit_init(void) {
     direct_on = pic_on && n_pinned && !link_off && !env_off("ISH_JIT_DIRECT");
     if (!n_pinned) live_flags = poll_on = false;
     cont_on = pic_on && n_pinned && !env_off("ISH_JIT_CONT");
+    prof_on = cont_on && !env_off("ISH_JIT_PROF");
+    hoist_on = !env_off("ISH_JIT_HOIST");
+    fold_on = !env_off("ISH_JIT_FOLD");
+    if (prof_on) {
+        edge_tab = calloc(EDGE_N, sizeof(*edge_tab));
+        if (!edge_tab) prof_on = false;
+        else if (!hot && hot_after < 8) hot_after = 8;   // the profile needs the block to run as gadgets a few times
+    }
 #endif
     cm_on = getenv("ISH_JIT_MAP") != NULL;
     rec_file = pic_on && have_region ? getenv("ISH_JIT_RECORD") : NULL;
@@ -5268,6 +5417,7 @@ struct jit_units *jit_units_begin(void) {
     if (!s)
         return NULL;
     s->units.n = 0;
+    s->units.ncand = 0;
     return &s->units;
 }
 
@@ -5286,9 +5436,15 @@ void jit_step_end(struct jit_units *U, const struct jit_step *step,
     u->pc = step->ip;
     u->follow = step->follow_depth != state->b_follow_depth;
     u->last = !more;
+    u->inv = state->ninv != step->ninv;
     u->slot[0] = state->njump > step->njump ? (int8_t) step->njump : -1;
     u->slot[1] = state->njump > step->njump + 1 ? (int8_t) (step->njump + 1) : -1;
-    addr_t consumed = u->follow ? 4 : state->ip - step->ip;
+    addr_t consumed = u->follow ? 4 : (u->inv ? state->inv_from : state->ip) - step->ip;
+    if (state->ncont != step->ncont && !u->inv && U->ncand < 2) {
+        U->cand_pc[U->ncand] = state->ip - 4;
+        U->cand_target[U->ncand] = state->cont_target;
+        U->ncand++;
+    }
     u->n = consumed == 4 ? 1 : consumed == 8 ? 2 : 0;
     u->w[0] = u->w[1] = 0;
     for (unsigned k = 0; k < u->n; k++)
@@ -5304,6 +5460,7 @@ void jit_block_init(struct fiber_block *b) {
     b->jit_idx = 0;
     b->jit_pending = NULL;
     b->jit_heat = 0;
+    b->prof_pc = b->prof_target = 0;
 }
 
 static void jit_block_now(struct fiber_block *b, struct jit_units *U);
@@ -5325,6 +5482,83 @@ void jit_block(struct fiber_block *b, struct jit_units *U) {
         }
     }
     jit_block_now(b, U);
+}
+
+// --- Edge profile (ISH_JIT_PROF) ---
+// Which way a block's first conditional branch went, counted by the run loop
+// while the block ran as gadgets (its gadgets always leave it there, so the
+// next block's address tells). gen_cond_end() asks for it when a block is
+// translated: a forward branch taken nearly every time has the block go on
+// with its taken side. Keyed by the branch's guest address, one table per
+// process (a fork takes a copy); open addressing, a full table loses counts.
+static inline unsigned edge_hash(uint64_t pc) {
+    return (unsigned) ((pc * 0x9E3779B97F4A7C15ull) >> (64 - EDGE_BITS));
+}
+void jit_edge_record(struct fiber_block *last, addr_t next) {
+    if (!edge_tab || !last->prof_pc)
+        return;
+    bool fall = next == last->prof_pc + 4;
+    if (!fall && next != last->prof_target)
+        return;
+    uint64_t pc = last->prof_pc;
+    unsigned h = edge_hash(pc);
+    for (int probe = 0; probe < 8; probe++) {
+        unsigned i = (h + probe) & (EDGE_N - 1);
+        uint64_t cur = atomic_load_explicit(&edge_tab[i].pc, memory_order_relaxed);
+        if (cur == 0) {
+            uint64_t expect = 0;
+            if (!atomic_compare_exchange_strong(&edge_tab[i].pc, &expect, pc) && expect != pc)
+                continue;
+            cur = pc;
+        }
+        if (cur != pc)
+            continue;
+        atomic_fetch_add_explicit(fall ? &edge_tab[i].fall : &edge_tab[i].taken, 1, memory_order_relaxed);
+        return;
+    }
+}
+bool jit_edge_taken_biased(addr_t br_pc) {
+    if (!edge_tab)
+        return false;
+    unsigned h = edge_hash(br_pc);
+    for (int probe = 0; probe < 8; probe++) {
+        unsigned i = (h + probe) & (EDGE_N - 1);
+        uint64_t cur = atomic_load_explicit(&edge_tab[i].pc, memory_order_relaxed);
+        if (cur == 0)
+            return false;
+        if (cur != br_pc)
+            continue;
+        uint32_t t = atomic_load_explicit(&edge_tab[i].taken, memory_order_relaxed);
+        uint32_t f = atomic_load_explicit(&edge_tab[i].fall, memory_order_relaxed);
+        return t >= 3 && t >= 4 * f;
+    }
+    return false;
+}
+
+void jit_edge_dump(void) {
+    if (!edge_tab || !getenv("ISH_JIT_EDGE_DUMP")) return;
+    unsigned n = 0, biased = 0;
+    for (unsigned i = 0; i < EDGE_N; i++) {
+        uint64_t pc = edge_tab[i].pc;
+        if (!pc) continue;
+        uint32_t t = edge_tab[i].taken, f = edge_tab[i].fall;
+        n++;
+        if (t >= 3 && t >= 4 * f) biased++;
+        if (t + f >= 4) fprintf(stderr, "edge %llx taken %u fall %u\n", (unsigned long long) pc, t, f);
+    }
+    fprintf(stderr, "edges %u biased %u\n", n, biased);
+}
+
+bool jit_block_regen_wanted(struct fiber_block *b) {
+    struct jit_units *U = b->jit_pending;
+    if (!U || !edge_tab || U->n > JIT_MAX_UNITS)
+        return false;
+    for (unsigned i = 0; i < U->ncand; i++) {
+        addr_t pc = U->cand_pc[i], t = U->cand_target[i];
+        if (t > pc + 4 && PAGE(t) == PAGE(b->addr) && jit_edge_taken_biased(pc))
+            return true;
+    }
+    return false;
 }
 
 bool jit_block_heat_due(struct fiber_block *b) {

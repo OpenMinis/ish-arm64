@@ -942,10 +942,25 @@ static void gen_slots(struct gen_state *state, unsigned n) {
 // branch's pair.
 static int gen_cond_end(struct gen_state *state, addr_t target) {
 #ifdef ISH_JIT
-    (void) target;
-    if (state->units && jit_cont_enabled() && state->ncont < 2 &&
-        state->njump + 2 <= FIBER_LINKS) {
+    if (!state->units)
+        return 0;
+    addr_t br = state->ip - 4;   // the branch; its fall-through is state->ip
+    struct fiber_block *b = state->block;
+    if (b->prof_pc == 0) {
+        b->prof_pc = br;
+        b->prof_target = target;
+    }
+    if (jit_cont_enabled() && state->ncont < 2 && state->njump + 2 <= FIBER_LINKS) {
         state->ncont++;
+        state->cont_target = target;
+        // A forward branch the profile saw taken nearly every time: go on
+        // with the taken side instead, in the same page as a followed `b`
+        // (jit.c inverts the condition; the fall-through is the side exit).
+        if (target > state->ip && PAGE(target) == PAGE(b->addr) && jit_edge_taken_biased(br)) {
+            state->inv_from = state->ip;
+            state->ninv++;
+            state->ip = target;
+        }
         return 1;
     }
 #else
@@ -964,6 +979,9 @@ bool gen_start(addr_t addr, struct gen_state *state) {
     state->units = false;
     state->njump = 0;
     state->ncont = 0;
+    state->ninv = 0;
+    state->inv_from = 0;
+    state->cont_target = 0;
     for (int i = 0; i < FIBER_LINKS; i++) {
         state->jump_ip[i] = 0;
     }

@@ -94,6 +94,8 @@ struct fiber_block {
     uint32_t native_link_orig[FIBER_LINKS];
     uint32_t *native_loop;      // self-loop block: head of the promoted loop body
     void *jit_pending;          // units kept until the block has run ISH_JIT_HOT times (jit_heat), or NULL
+    addr_t prof_pc, prof_target; // its first conditional branch and where it goes (0: none): the run
+                                 // loop counts which way it went while the block ran as gadgets (jit_edge_record)
 #endif
 
     addr_t addr;

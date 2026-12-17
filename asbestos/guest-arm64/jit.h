@@ -48,6 +48,7 @@ struct jit_unit {
     uint8_t n;             // guest instructions consumed (0..2)
     bool follow;           // a forward `b` that was followed inline
     bool last;             // the block-ending unit
+    bool inv;              // not `last`: the block goes on at the taken side; the fall-through is the side exit
     int8_t slot[2];        // jump_ip[] indices its branch took (taken, fall-through; -1 none):
                            // set on a unit that is not `last`, the block goes on at the fall-through
     uint32_t w[2];         // instruction words
@@ -55,6 +56,11 @@ struct jit_unit {
 
 struct jit_units {
     unsigned n;            // > JIT_MAX_UNITS: overflowed, block is not translated
+    // conditional branches the block went on past at the fall-through: the
+    // edge profile may later say to go on with the taken side instead
+    // (jit_block_regen_wanted(): the block is compiled again when it gets hot)
+    unsigned ncand;
+    addr_t cand_pc[2], cand_target[2];
     struct jit_unit u[JIT_MAX_UNITS];
 };
 
@@ -63,10 +69,16 @@ struct tlb;
 
 // Compile-side hooks (fiber_block_compile).
 struct jit_units *jit_units_begin(void);   // NULL when the JIT is off
-struct jit_step { unsigned size; addr_t ip; unsigned follow_depth; unsigned njump; };
+struct jit_step { unsigned size; addr_t ip; unsigned follow_depth; unsigned njump, ninv, ncont; };
 static inline struct jit_step jit_step_begin(const struct gen_state *state) {
-    return (struct jit_step) {state->size, state->ip, state->b_follow_depth, state->njump};
+    return (struct jit_step) {state->size, state->ip, state->b_follow_depth, state->njump, state->ninv, state->ncont};
 }
+// Edge profile: which way a block's first conditional branch (block->prof_pc)
+// went, counted by the run loop while the block ran as gadgets.
+void jit_edge_record(struct fiber_block *last, addr_t next);
+// Hot now: would the profile have the block compiled differently (gen_cond_end())?
+bool jit_block_regen_wanted(struct fiber_block *b);
+bool jit_edge_taken_biased(addr_t br_pc);
 // gen_cond_end(): may a block go on past a forward conditional branch?
 bool jit_cont_enabled(void);
 void jit_step_end(struct jit_units *units, const struct jit_step *step,
