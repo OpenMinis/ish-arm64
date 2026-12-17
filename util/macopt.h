@@ -9,10 +9,15 @@
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
+// -DISH_MAC_OPT=0 on a Mac builds what iOS builds, abi included: Minis's
+// AOJIT recorder (deps/aot/tools/record_local.sh) needs that, since jit_abi()
+// hashes more fields under ISH_OPT and a Mac-abi image is rejected on iOS.
+#ifndef ISH_MAC_OPT
 #if defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__)
 #define ISH_MAC_OPT 1
 #else
 #define ISH_MAC_OPT 0
+#endif
 #endif
 // ISH_OPT: the part of those that is no Darwin's -- precise TLB invalidation,
 // P_CODE pages, the code region flush, the leaner dispatch, the mm-writer
