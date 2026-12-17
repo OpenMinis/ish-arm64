@@ -145,7 +145,11 @@ bool jit_crash_sync_regs(uintptr_t pc, const uint64_t *x, uint64_t pstate);   //
 // true: handled (the page opened, or pc moved to the access's slow path).
 bool jit_fastmem_fault(void *ucontext);
 
-// Poll pages (ISH_JIT_POLL, with fastmem): instead of counting its back edges
+#endif
+
+// Poll pages (ISH_JIT_POLL, with fastmem; declared without ISH_SBA too:
+// the run loop calls them whenever the arm64 JIT is built, and they do
+// nothing while poll_on is off - iOS, which has no fastmem): instead of counting its back edges
 // to look for a poke every 1024, native code reads the thread's poll page at
 // each of them; cpu_poke() makes the page unreadable (jit_poll_disarm()), the
 // read faults, and jit_fastmem_fault() sends it down the edge's slow path to
@@ -156,7 +160,6 @@ void jit_poll_free(void *page);
 void jit_poll_ready(struct cpu_state *cpu);    // before native code runs: it has a page
 void jit_poll_disarm(struct cpu_state *cpu);
 void jit_poll_arm(struct cpu_state *cpu);
-#endif
 
 // Guest init is exiting: ISH_JIT_STATS=1 prints counters, ISH_JIT_DUMP=<file>
 // writes the code region.

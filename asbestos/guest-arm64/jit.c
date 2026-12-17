@@ -103,6 +103,11 @@ bool jit_cont_enabled(void) {
 static bool fastmem;      // ISH_FASTMEM=0 turns off: the window's alias faults instead of the byte map checks
 static _Atomic uint64_t st_poll_faults, st_poll_unset;
 static bool poll_on;      // ISH_JIT_POLL=0 turns off: back edges read the thread's poll page instead of counting (jit_poll_*)
+#else
+// Without ISH_OPT (iOS) there is no fastmem: native code always counts its
+// back edges, and the poll-page paths below are never taken.
+static const bool poll_on = false;
+static _Atomic uint64_t st_poll_faults, st_poll_unset;   // stay 0; ISH_JIT_STATS prints them
 #endif
 // ISH_JIT_HOT=<n>: translate a block when it runs the n-th time (1: at once).
 // Windows waits: start-up code that runs a few times costs more to translate
