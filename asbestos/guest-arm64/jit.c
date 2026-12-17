@@ -93,13 +93,6 @@ static bool live_flags;
 // fall-through is translated in the same segment, no jump to the next block
 static bool cont_on;
 #endif
-bool jit_cont_enabled(void) {
-#if ISH_OPT
-    return cont_on;
-#else
-    return false;
-#endif
-}
 static bool fastmem;      // ISH_FASTMEM=0 turns off: the window's alias faults instead of the byte map checks
 static _Atomic uint64_t st_poll_faults, st_poll_unset;
 static bool poll_on;      // ISH_JIT_POLL=0 turns off: back edges read the thread's poll page instead of counting (jit_poll_*)
@@ -109,6 +102,14 @@ static bool poll_on;      // ISH_JIT_POLL=0 turns off: back edges read the threa
 static const bool poll_on = false;
 static _Atomic uint64_t st_poll_faults, st_poll_unset;   // stay 0; ISH_JIT_STATS prints them
 #endif
+// Outside the ISH_OPT block above: gen.c calls it in every JIT build.
+bool jit_cont_enabled(void) {
+#if ISH_OPT
+    return cont_on;
+#else
+    return false;
+#endif
+}
 // ISH_JIT_HOT=<n>: translate a block when it runs the n-th time (1: at once).
 // Windows waits: start-up code that runs a few times costs more to translate
 // there (code faulted in through two views, a system call per icache flush).
