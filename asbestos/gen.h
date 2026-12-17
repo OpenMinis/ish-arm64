@@ -17,6 +17,9 @@ struct gen_state {
     unsigned jump_ip[FIBER_LINKS];
     unsigned njump;   // jump_ip[] slots the branches so far took
     unsigned ncont;   // conditional branches the block went on past (guest-arm64: gen_cond_end())
+    unsigned ninv;    // of those, taken sides the block went on with (the fall-through is the side exit)
+    addr_t inv_from;  // the last such branch's fall-through (where its guest code stopped)
+    addr_t cont_target; // the last branch gen_cond_end() went on past: its target
     unsigned block_patch_ip; // for call/call_indir gadgets
     uint32_t last_insn;
     struct tlb *tlb; // for peephole optimization (peek at next instruction)
