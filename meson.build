@@ -1803,6 +1803,7 @@ if get_option('kernel') == 'ish'
         'kernel/futex.c',
         'kernel/state_dump.c',
         'kernel/serve.c',
+        'kernel/minis_guard.c',
         'kernel/sctimes.c',
         'kernel/getset.c',
         'kernel/signal.c',
