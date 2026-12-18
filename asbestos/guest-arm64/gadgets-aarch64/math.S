@@ -13365,6 +13365,13 @@ make_fp2_scalar fmaxnm, fmaxnm, fmaxnm
 make_fp2_scalar fminnm, fminnm, fminnm
 make_fp2_scalar fnmul, fnmul, fnmul
 make_fp2_scalar fabd, fabd, fabd
+// FP scalar compares by register (AdvSIMD scalar three same, opcode 0x1c/0x1d):
+// the result is a mask of the element's width, as the instructions give it
+make_fp2_scalar fcmeq, fcmeq, fcmeq
+make_fp2_scalar fcmge, fcmge, fcmge
+make_fp2_scalar fcmgt, fcmgt, fcmgt
+make_fp2_scalar facge, facge, facge
+make_fp2_scalar facgt, facgt, facgt
 
 /*
  * FADDP (scalar) - Floating-point Add Pair of elements

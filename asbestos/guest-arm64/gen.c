@@ -616,6 +616,11 @@ extern void gadget_fmaxnm_scalar(void);   // FMAXNM Sn, Sm, Sd / Dn, Dm, Dd
 extern void gadget_fminnm_scalar(void);   // FMINNM Sn, Sm, Sd / Dn, Dm, Dd
 extern void gadget_fnmul_scalar(void);     // FNMUL Sn, Sm, Sd / Dn, Dm, Dd
 extern void gadget_fabd_scalar(void);      // FABD Sn, Sm, Sd / Dn, Dm, Dd (scalar)
+extern void gadget_fcmeq_scalar(void);     // FCMEQ Sd, Sn, Sm / Dd, Dn, Dm (scalar, register)
+extern void gadget_fcmge_scalar(void);     // FCMGE (scalar, register)
+extern void gadget_fcmgt_scalar(void);     // FCMGT (scalar, register)
+extern void gadget_facge_scalar(void);     // FACGE (scalar, register)
+extern void gadget_facgt_scalar(void);     // FACGT (scalar, register)
 extern void gadget_faddp_scalar(void);     // FADDP Sd, Vn.2S / Dd, Vn.2D (scalar pairwise add)
 extern void gadget_fmaxp_scalar(void);    // FMAXP Sd, Vn.2S / Dd, Vn.2D (scalar pairwise max)
 extern void gadget_fminp_scalar(void);    // FMINP Sd, Vn.2S / Dd, Vn.2D (scalar pairwise min)
@@ -6739,6 +6744,25 @@ skip_three_different:
             gen(state, (uintptr_t) gadget_fabd_scalar);
             gen(state, Rd | (Rn << 8) | (Rm << 16) | (type << 24));
             return 1;
+        }
+        // FP compares (scalar, register): bit23 = a, bit22 = type
+        //   opcode 0x1c: FCMEQ (U=0, a=0), FCMGE (U=1, a=0), FCMGT (U=1, a=1)
+        //   opcode 0x1d: FACGE (U=1, a=0), FACGT (U=1, a=1)
+        // (Geekbench 7's Asset Compression: fcmgt s7, s4, s2)
+        if (opcode == 0x1c || opcode == 0x1d) {
+            uint32_t a = sz >> 1, type = sz & 1;
+            void *cmp = NULL;
+            if (opcode == 0x1c) {
+                if (!U && !a) cmp = gadget_fcmeq_scalar;
+                else if (U) cmp = a ? gadget_fcmgt_scalar : gadget_fcmge_scalar;
+            } else if (U) {
+                cmp = a ? gadget_facgt_scalar : gadget_facge_scalar;
+            }
+            if (cmp) {
+                gen(state, (uintptr_t) cmp);
+                gen(state, Rd | (Rn << 8) | (Rm << 16) | (type << 24));
+                return 1;
+            }
         }
     }
 

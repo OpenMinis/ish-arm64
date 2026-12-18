@@ -588,6 +588,18 @@ else
     echo "failed to build regress_jit_fastmem" >&2
     status=1
 fi
+# The scalar FP compares by register (Geekbench 7 under the JIT).
+echo
+echo "########## scalar FP compares by register ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_fcmp_scalar" tests/regress/regress_fcmp_scalar.c -lm; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_fcmp_scalar 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^PASS' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_fcmp_scalar"
+else
+    echo "failed to build regress_fcmp_scalar" >&2
+    status=1
+fi
 # The issue's own trigger: busybox ash's `shift`, hot.
 out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/sh -c \
     'f() { shift; }; i=0; while [ $i -lt 200 ]; do f a b c d e; i=$((i+1)); done; echo shift-ok' < /dev/null 2>/dev/null; echo "rc=$?")
