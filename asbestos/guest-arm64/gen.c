@@ -639,6 +639,9 @@ extern void gadget_sqshl_imm_vec(void);    // SQSHL Vd, Vn, #shift (saturating s
 extern void gadget_uqshl_imm_vec(void);    // UQSHL Vd, Vn, #shift
 extern void gadget_sqshlu_imm_vec(void);   // SQSHLU Vd, Vn, #shift (signed to unsigned)
 extern void gadget_sqabs_vec(void);        // SQABS Vd, Vn
+extern void gadget_sqxtn_scalar(void);     // SQXTN Bd/Hd/Sd, Hn/Sn/Dn (saturating narrow; size in the word)
+extern void gadget_uqxtn_scalar(void);     // UQXTN
+extern void gadget_sqxtun_scalar(void);    // SQXTUN
 extern void gadget_sqneg_vec(void);        // SQNEG Vd, Vn
 extern void gadget_fcmeq_scalar(void);     // FCMEQ Sd, Sn, Sm / Dd, Dn, Dm (scalar, register)
 extern void gadget_fcmge_scalar(void);     // FCMGE (scalar, register)
@@ -7157,6 +7160,22 @@ skip_three_different:
         if (gadget) {
             gen(state, (uintptr_t) gadget);
             gen(state, rd | (rn << 8) | (amount << 16) | (esize << 24) | (Q << 28));
+            return 1;
+        }
+    }
+
+    // SQXTN/UQXTN (opcode 10100, U = 0/1) and SQXTUN (opcode 10010, U = 1),
+    // scalar: 01 U 11110 size 10000 opcode 10 Rn Rd; size 0/1/2 = B/H/S from
+    // H/S/D (Geekbench 7's Video Player: sqxtn h1, s1)
+    if ((insn & 0xdf3ffc00) == 0x5e214800 || (insn & 0xff3ffc00) == 0x7e212800) {
+        uint32_t U = (insn >> 29) & 1;
+        uint32_t size = (insn >> 22) & 3;
+        uint32_t rn = (insn >> 5) & 0x1f;
+        uint32_t rd = insn & 0x1f;
+        if (size != 3) {
+            void *gadget = (insn & (1u << 14)) ? (U ? gadget_uqxtn_scalar : gadget_sqxtn_scalar) : gadget_sqxtun_scalar;
+            gen(state, (uintptr_t) gadget);
+            gen(state, rd | (rn << 8) | (size << 16));
             return 1;
         }
     }

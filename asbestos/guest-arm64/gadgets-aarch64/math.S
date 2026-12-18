@@ -16298,3 +16298,34 @@ make_helper_vec uqshl_imm_vec, uqshl_imm_helper
 make_helper_vec sqshlu_imm_vec, sqshlu_imm_helper
 make_helper_vec sqabs_vec, sqabs_helper
 make_helper_vec sqneg_vec, sqneg_helper
+
+// SQXTN/UQXTN/SQXTUN (scalar): size 0 Bd, Hn; 1 Hd, Sn; 2 Sd, Dn
+// Code stream: [gadget addr][rd | rn<<8 | size<<16]
+.macro make_xtn_scalar name, insn
+.gadget \name\()_scalar
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #2
+    add x13, _cpu, #CPU_fp
+    lsl x14, x9, #4
+    add x14, x13, x14       // &Vd
+    lsl x15, x10, #4
+    add x15, x13, x15       // &Vn
+    ldr q0, [x15]
+    movi v1.16b, #0
+    cmp x11, #1
+    b.eq 1f
+    b.hi 2f
+    \insn b1, h0
+    b 3f
+1:  \insn h1, s0
+    b 3f
+2:  \insn s1, d0
+3:  str q1, [x14]
+    gret
+.endm
+make_xtn_scalar sqxtn, sqxtn
+make_xtn_scalar uqxtn, uqxtn
+make_xtn_scalar sqxtun, sqxtun

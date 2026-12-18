@@ -2,7 +2,7 @@
 // the gadget decoder lacked (found with a SIGILL probe over every encoding in
 // the binary): FCVTZS/FCVTZU/SCVTF/UCVTF (vector, fixed-point), SQSHL/UQSHL/
 // SQSHLU (vector, immediate), SQABS/SQNEG (vector), SQADD/SQSUB/UQADD/UQSUB
-// (scalar S/D), SRSHR/URSHR (scalar), FCVT[NMAP][SU] (SIMD scalar), FCVT to
+// (scalar S/D), SQXTN/UQXTN/SQXTUN (scalar), SRSHR/URSHR (scalar), FCVT[NMAP][SU] (SIMD scalar), FCVT to
 // and from half precision; and two that a differential probe (every encoding
 // on fixed register contents, native Linux vs ish) found wrong: FMSUB/FNMSUB
 // with Ra = 9..11, which the SSHLL/USHLL decoder's mask swallowed (Structure
@@ -66,6 +66,12 @@ static const struct { const char *name; uint64_t hi, lo; } expected[] = {
     {"pmull .8h in place", 0x0b3807e904ae03a9ull, 0x02ec009900aa0033ull},
     {"pmull2 .8h in place", 0x003b1313183a1c2full, 0x1f2c15370ca60fa5ull},
     {"pmull .1q in place", 0x0b3723d2b9558e40ull, 0x55ffcd9966883333ull},
+    {"sqxtn h,s", 0x0000000000000000ull, 0x0000000000000001ull},
+    {"sqxtn s,d", 0x0000000000000000ull, 0x000000007fffffffull},
+    {"sqxtn b,h", 0x0000000000000000ull, 0x0000000000000064ull},
+    {"uqxtn h,s", 0x0000000000000000ull, 0x0000000000000005ull},
+    {"sqxtun h,s", 0x0000000000000000ull, 0x0000000000000001ull},
+    {"sqxtun s,d", 0x0000000000000000ull, 0x00000000ffffffffull},
 };
 static int fail;
 static void pr(const char *name, V v) {
@@ -147,6 +153,12 @@ int main(void) {
     RUN2("pmull .8h in place", "mov v0.16b, v1.16b\n pmull v0.8h, v0.8b, v2.8b", p1, p2);
     RUN2("pmull2 .8h in place", "mov v0.16b, v2.16b\n pmull2 v0.8h, v1.16b, v0.16b", p1, p2);
     RUN2("pmull .1q in place", "mov v0.16b, v1.16b\n pmull v0.1q, v0.1d, v2.1d", p1, p2);
+    RUN1("sqxtn h,s", "sqxtn h0, s1", is);
+    RUN1("sqxtn s,d", "sqxtn s0, d1", ls);
+    RUN1("sqxtn b,h", "sqxtn b0, h1", hh);
+    RUN1("uqxtn h,s", "uqxtn h0, s1", is2);
+    RUN1("sqxtun h,s", "sqxtun h0, s1", is);
+    RUN1("sqxtun s,d", "sqxtun s0, d1", ls2);
     puts(fail ? "FAIL" : "PASS");
     return fail;
 }
