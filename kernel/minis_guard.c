@@ -1,7 +1,6 @@
 // Minis for Windows: the file deletion guard's production hook. See
 // minis_guard.h for the protocol.
 #ifdef _WIN32
-#include <windows.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -11,6 +10,7 @@
 
 #include "fs/fake.h"
 #include "kernel/minis_guard.h"
+#include "platform/windows/guard_pipe.h"
 
 #define MG_MAX_ROOTS 64
 #define MG_MAX_CACHE 32
@@ -40,7 +40,7 @@ static int mg_cache_next;
 static pthread_mutex_t mg_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint64_t mg_now_ms(void) {
-    return GetTickCount64();
+    return px_guard_now_ms();
 }
 
 // `prefix` covers `path`: equal, or path continues with '/'.
@@ -157,82 +157,11 @@ static bool mg_request_line(char *buf, size_t cap, const char *kind, const struc
     return ok;
 }
 
-// Waits for an overlapped operation, polling the guest task's abort state.
-// 1 done, 0 failed, -2 aborted, -3 timed out.
-static int mg_wait(HANDLE pipe, OVERLAPPED *ov, DWORD *got, uint64_t deadline) {
-    for (;;) {
-        DWORD w = WaitForSingleObject(ov->hEvent, 250);
-        if (w == WAIT_OBJECT_0)
-            return GetOverlappedResult(pipe, ov, got, FALSE) ? 1 : 0;
-        if (w != WAIT_TIMEOUT)
-            return 0;
-        if (fakefs_guard_should_abort()) {
-            CancelIoEx(pipe, ov);
-            GetOverlappedResult(pipe, ov, got, TRUE);
-            return -2;
-        }
-        if (mg_now_ms() >= deadline) {
-            CancelIoEx(pipe, ov);
-            GetOverlappedResult(pipe, ov, got, TRUE);
-            return -3;
-        }
-    }
-}
-
-// One question. 0 with `answer` filled, -2 aborted, -1 the app was not reached
-// or did not answer.
+// One question over the pipe (platform/windows/guard_pipe.c, built against
+// the real Windows headers, which fakefs sources cannot include). 0 with
+// `answer` filled, -2 aborted, -1 the app was not reached or did not answer.
 static int mg_ask(const char *line, char *answer, size_t cap) {
-    HANDLE pipe = INVALID_HANDLE_VALUE;
-    for (int tries = 0; tries < 20; tries++) {
-        pipe = CreateFileA(mg_pipe, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
-        if (pipe != INVALID_HANDLE_VALUE)
-            break;
-        if (GetLastError() != ERROR_PIPE_BUSY)
-            return -1;
-        if (fakefs_guard_should_abort())
-            return -2;
-        WaitNamedPipeA(mg_pipe, 250);
-    }
-    if (pipe == INVALID_HANDLE_VALUE)
-        return -1;
-    OVERLAPPED ov = {0};
-    ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
-    uint64_t deadline = mg_now_ms() + MG_ANSWER_LIMIT_MS;
-    int result = -1;
-    DWORD got = 0, len = (DWORD) strlen(line);
-    if (!WriteFile(pipe, line, len, NULL, &ov) && GetLastError() != ERROR_IO_PENDING)
-        goto out;
-    int w = mg_wait(pipe, &ov, &got, deadline);
-    if (w != 1 || got != len) {
-        result = w == -2 ? -2 : -1;
-        goto out;
-    }
-    size_t at = 0;
-    while (at + 1 < cap) {
-        ResetEvent(ov.hEvent);
-        got = 0;
-        if (!ReadFile(pipe, answer + at, (DWORD) (cap - 1 - at), NULL, &ov) && GetLastError() != ERROR_IO_PENDING)
-            break;
-        w = mg_wait(pipe, &ov, &got, deadline);
-        if (w == -2) {
-            result = -2;
-            goto out;
-        }
-        if (w != 1)
-            break;
-        at += got;
-        answer[at] = '\0';
-        if (memchr(answer, '\n', at) != NULL) {
-            result = 0;
-            break;
-        }
-        if (got == 0)
-            break;
-    }
-out:
-    CloseHandle(ov.hEvent);
-    CloseHandle(pipe);
-    return result;
+    return px_guard_ask(mg_pipe, line, answer, cap, MG_ANSWER_LIMIT_MS, fakefs_guard_should_abort);
 }
 
 // The integer after `"key":` in `json`, or `fallback`.
