@@ -573,6 +573,21 @@ else
     echo "failed to build regress_jit_hoist" >&2
     status=1
 fi
+# A process above the fastmem window (a static Go binary's heap is at 2^38):
+# a guest register's window check remembered across the TLB slow path, and
+# the live-flags TLB hit test's shift (51469d54). A host fault in native code
+# shows as a guest SIGSEGV (rc 139).
+echo
+echo "########## JIT fastmem accesses above the window ##########"
+if "$CC_GUEST" -static -O2 -Wall -o "$GUEST_ROOT/tmp/regress_jit_fastmem" tests/regress/regress_jit_fastmem.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_jit_fastmem 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^PASS' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=} (139: a host fault in native code)"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_jit_fastmem"
+else
+    echo "failed to build regress_jit_fastmem" >&2
+    status=1
+fi
 # The issue's own trigger: busybox ash's `shift`, hot.
 out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/sh -c \
     'f() { shift; }; i=0; while [ $i -lt 200 ]; do f a b c d e; i=$((i+1)); done; echo shift-ok' < /dev/null 2>/dev/null; echo "rc=$?")

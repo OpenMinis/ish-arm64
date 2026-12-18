@@ -1314,7 +1314,10 @@ static void TLB_LOOKUP_INLINE(struct em *e, unsigned bytes, bool write, unsigned
             put(e, 0x91000000u | ((bytes - 1) << 10) | (T_P << 5) | T_Q);   // add x12, x8, #(bytes-1)
             put(e, 0xAA000000u | (T_Q << 16) | (T_P << 5) | T_P);           // orr x8, x8, x12
         }
-        put(e, 0xD36CFC00u | (T_P << 5) | T_P);                             // lsr x8, x8, #12
+        // 0xD34C…: immr 12. (0xD36C… was lsr #44, which took any page within
+        // 16 TB above the entry's for a hit: Go's heap above the window read
+        // and wrote the wrong pages.)
+        put(e, 0xD34CFC00u | (T_P << 5) | T_P);                             // lsr x8, x8, #12
         branch_stub(e, spos, 3);                                            // cbnz x8, stub
     } else
 #endif
@@ -1337,20 +1340,24 @@ static void TLB_LOOKUP_INLINE(struct em *e, unsigned bytes, bool write, unsigned
 // The window checks of guest address register ra (no flags touched); returns
 // the slow path's oop entry.
 // g: the guest register ra holds (-1: a computed address). fastmem checks a
-// guest register once per segment: the alias has SBA_GUARD on both sides, so
+// guest register, not the address: the alias has SBA_GUARD on both sides, so
 // an access at a bounded distance from a register the check passed faults
-// into the TLB path if it leaves the window (jit_fastmem_fault()); a write to
-// the register forgets the check (emit_insn()).
+// into the TLB path if it leaves the window (jit_fastmem_fault()). e->chk
+// holds the registers a loop block's hoisted check (emit_segment()) has
+// passed, whose accesses need no check: that check fails into the gadgets.
+// A check here cannot be remembered the same way: when it fails, the slow
+// path does the access through the TLB and comes back to the stream, so a
+// later access on the same register, skipped as "checked", would reach
+// x30 + register beyond the guards (a Go heap at 2^38 did: a host fault, the
+// block restarted from its start, the stack corrupted). A write to the
+// register forgets a hoisted check (emit_insn()).
 static unsigned window_check(struct em *e, int ra, int g, unsigned bytes, bool write, unsigned spos) {
     uint8_t role = set_role(e, ROLE_SBA);
     unsigned k = e->noop++, nat = 0;
     e->oop[k].addr = 0;
     if (fastmem) {
-        if (g >= 0) {
-            if (e->chk >> g & 1)
-                goto done;
-            e->chk |= 1ull << g;
-        }
+        if (g >= 0 && (e->chk >> g & 1))
+            goto done;
         // Below SBA_SPAN, the alias's own protection does the rest: a page
         // the guest may not access this way faults (jit_fastmem_fault()).
         put(e, 0xD363FC0Au | (uint32_t) ra << 5);              // lsr x10, xa, #35
