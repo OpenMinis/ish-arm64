@@ -218,6 +218,7 @@ static inline int sock_flags_from_real(int real) {
 #define IP_RETOPTS_ 7
 #define IP_PKTINFO_ 8
 #define IP_MTU_DISCOVER_ 10
+#define IP_RECVERR_ 11
 #define IP_RECVTTL_ 12
 #define IP_RECVTOS_ 13
 #define IP_MULTICAST_IF_ 32
@@ -243,6 +244,7 @@ static inline int sock_flags_from_real(int real) {
 #define IPV6_DROP_MEMBERSHIP_ 21
 #define IPV6_V6ONLY_ 26
 #define IPV6_RECVPKTINFO_ 49
+#define IPV6_RECVERR_ 25
 #define IPV6_PKTINFO_ 50
 #define IPV6_TCLASS_ 67
 #define ICMP6_FILTER_ 1
@@ -309,6 +311,12 @@ static inline int sock_opt_to_real(int fake, int level) {
             // a flag on both sides; the cmsg it asks for is translated in
             // recvmsg (sock_cmsgs_to_guest)
             case IP_PKTINFO_: return IP_RECVPKTINFO_HOST;
+            // Linux queues send errors for MSG_ERRQUEUE; Darwin has no such
+            // queue, errors come back from the next call as they do without
+            // it. glibc's resolver sets it on every UDP socket and gives the
+            // server up if that fails (DNS over UDP failed on Ubuntu guests,
+            // while musl's resolver, which does not set it, worked).
+            case IP_RECVERR_: return 0;
         } break;
         case IPPROTO_IPV6: switch (fake) {
             case IPV6_UNICAST_HOPS_: return IPV6_UNICAST_HOPS;
@@ -324,6 +332,7 @@ static inline int sock_opt_to_real(int fake, int level) {
             case IPV6_ADD_MEMBERSHIP_: return IPV6_JOIN_GROUP;
             case IPV6_DROP_MEMBERSHIP_: return IPV6_LEAVE_GROUP;
             case IPV6_RECVPKTINFO_: return IPV6_RECVPKTINFO_HOST;
+            case IPV6_RECVERR_: return 0;   // as IP_RECVERR
         } break;
     }
     return -1;
