@@ -745,6 +745,12 @@ static __uint128_t pmull64_full(uint64_t a, uint64_t b) {
 }
 
 void pmull_helper(uint8_t *rd, uint8_t *rn, uint8_t *rm, uint32_t Q, uint32_t size) {
+    // Vd may be Vn or Vm (`pmull v0.8h, v0.8b, v2.8b`): read both before writing
+    uint8_t n_copy[16], m_copy[16];
+    memcpy(n_copy, rn, 16);
+    memcpy(m_copy, rm, 16);
+    rn = n_copy;
+    rm = m_copy;
     if (size == 0) {
         // 8-bit polynomial multiply: 8 pairs of bytes -> 8 halfwords
         uint16_t *dst = (uint16_t *)rd;

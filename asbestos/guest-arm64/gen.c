@@ -4725,7 +4725,10 @@ static int gen_simd_fp(struct gen_state *state, uint32_t insn) {
     // Q at bit 30: 0=lower half (SSHLL/USHLL), 1=upper half (SSHLL2/USHLL2)
     // U at bit 29 distinguishes signed/unsigned
     // immh determines size: 0001=B->H, 001x=H->S, 01xx=S->D
-    if ((insn & 0x8f80fc00) == 0x0f00a400) {
+    // (0x9f…: bit 28 too, or FMSUB/FNMSUB with Ra = 9..11 - bits 15:10 =
+    // 1010 01 - decoded as a shift left long; Geekbench 7's Structure from
+    // Motion failed its essential-matrix check on that)
+    if ((insn & 0x9f80fc00) == 0x0f00a400) {
         uint32_t Q = (insn >> 30) & 1;
         uint32_t U = (insn >> 29) & 1;
         uint32_t immh = (insn >> 19) & 0xf;
@@ -6025,7 +6028,9 @@ skip_three_different:
     // Pattern: sf 0 0 1 1 1 1 0 type 1 rmode opcode 0 0 0 0 0 0 Rn Rd
     // Fixed bits: 30-29=00, 28-24=11110, 21=1, 15-10=000000
     // Mask: 0x7f20fc00 checks fixed bits
-    if ((insn & 0x7f20fc00) == 0x1e200000) {
+    // (type 11 is half precision, which the gadgets below would take for
+    // single: not advertised, so undefined; type 10 is FMOV Xd, Vn.D[1])
+    if ((insn & 0x7f20fc00) == 0x1e200000 && ((insn >> 22) & 3) != 3) {
         uint32_t sf = (insn >> 31) & 1;
         uint32_t type = (insn >> 22) & 3;
         uint32_t rmode = (insn >> 19) & 3;

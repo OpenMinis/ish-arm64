@@ -603,7 +603,7 @@ fi
 # The SIMD/FP instructions Geekbench 7 uses that the decoder lacked, against native results.
 echo
 echo "########## SIMD/FP coverage for Geekbench 7 ##########"
-if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_simd_gb7" tests/regress/regress_simd_gb7.c; then
+if "$CC_GUEST" -static -O1 -march=armv8-a+crypto -o "$GUEST_ROOT/tmp/regress_simd_gb7" tests/regress/regress_simd_gb7.c; then
     out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_simd_gb7 2>/dev/null; echo "rc=$?")
     echo "$out" | grep -v '^rc='
     echo "$out" | grep -q '^PASS' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=} (132: illegal instruction)"; status=1; }

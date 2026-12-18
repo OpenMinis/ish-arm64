@@ -3,8 +3,12 @@
 // the binary): FCVTZS/FCVTZU/SCVTF/UCVTF (vector, fixed-point), SQSHL/UQSHL/
 // SQSHLU (vector, immediate), SQABS/SQNEG (vector), SQADD/SQSUB/UQADD/UQSUB
 // (scalar S/D), SRSHR/URSHR (scalar), FCVT[NMAP][SU] (SIMD scalar), FCVT to
-// and from half precision. Each is run on fixed inputs and compared with the
-// value the same program printed under the hypervisor engine (native
+// and from half precision; and two that a differential probe (every encoding
+// on fixed register contents, native Linux vs ish) found wrong: FMSUB/FNMSUB
+// with Ra = 9..11, which the SSHLL/USHLL decoder's mask swallowed (Structure
+// from Motion's essential-matrix check failed), and PMULL with Vd = Vn (the
+// helper wrote over its input). Each is run on fixed inputs and compared with
+// the value the same program printed under the hypervisor engine (native
 // execution), so the gadgets are checked for correctness, not just presence.
 #include <stdio.h>
 #include <stdint.h>
@@ -55,6 +59,13 @@ static const struct { const char *name; uint64_t hi, lo; } expected[] = {
     {"sqneg .8b", 0x0000000000000000ull, 0xfd0032ce7f8101ffull},
     {"sqabs .2d", 0x7fffffffffff0000ull, 0x0123456789abcdefull},
     {"sqneg .2d", 0x8000000000000001ull, 0xffffffff00000000ull},
+    {"fmsub s Ra=9", 0x0000000000000000ull, 0x00000000bd4ccccdull},
+    {"fnmsub s Ra=9", 0x0000000000000000ull, 0x00000000be800000ull},
+    {"fmsub d Ra=9", 0x0000000000000000ull, 0xbfcb698fe69270b0ull},
+    {"fnmsub d Ra=10", 0x0000000000000000ull, 0x3fcb698fe69270b0ull},
+    {"pmull .8h in place", 0x0b3807e904ae03a9ull, 0x02ec009900aa0033ull},
+    {"pmull2 .8h in place", 0x003b1313183a1c2full, 0x1f2c15370ca60fa5ull},
+    {"pmull .1q in place", 0x0b3723d2b9558e40ull, 0x55ffcd9966883333ull},
 };
 static int fail;
 static void pr(const char *name, V v) {
@@ -70,7 +81,7 @@ static void pr(const char *name, V v) {
     printf("FAIL %s: no expected value\n", name); fail = 1;
 }
 #define RUN1(name, insn, in) do { V o = {{0xdeadbeefdeadbeefull, 0xdeadbeefdeadbeefull}}; __asm__ volatile("ldr q1, [%1]\n ldr q0, [%0]\n " insn "\n str q0, [%0]" :: "r"(&o), "r"(&in) : "v0","v1","memory"); pr(name, o); } while (0)
-#define RUN2(name, insn, a, b) do { V o = {{0xdeadbeefdeadbeefull, 0xdeadbeefdeadbeefull}}; __asm__ volatile("ldr q1, [%1]\n ldr q2, [%2]\n ldr q0, [%0]\n " insn "\n str q0, [%0]" :: "r"(&o), "r"(&a), "r"(&b) : "v0","v1","v2","memory"); pr(name, o); } while (0)
+#define RUN2(name, insn, a, b) do { V o = {{0xdeadbeefdeadbeefull, 0xdeadbeefdeadbeefull}}; __asm__ volatile("ldr q1, [%1]\n ldr q2, [%2]\n ldr q0, [%0]\n " insn "\n str q0, [%0]" :: "r"(&o), "r"(&a), "r"(&b) : "v0","v1","v2","v9","v10","memory"); pr(name, o); } while (0)
 int main(void) {
     V fs = {.f = {1.5f, -2.75f, 1e9f, -0.001f}};
     V fs2 = {.f = {-1.5f, 2.75f, 3.0f, 1e-3f}};
@@ -126,6 +137,16 @@ int main(void) {
     RUN1("sqneg .8b", "sqneg v0.8b, v1.8b", bb);
     RUN1("sqabs .2d", "sqabs v0.2d, v1.2d", ls);
     RUN1("sqneg .2d", "sqneg v0.2d, v1.2d", ls2);
+    // decoder masks: FMSUB/FNMSUB with Ra = 9 were taken for SSHLL/USHLL; PMULL in place
+    V nine = {.f = {0.1f, 9.0f, 10.0f, 11.0f}}, nined = {.d = {0.1, 9.0}};
+    V p1 = {.u = {0x8877665544332211ull, 0x01ffeeddccbbaa99ull}}, p2 = {.u = {0x17131d0d0b070503ull, 0x3b352f2b29251f1dull}};
+    RUN2("fmsub s Ra=9", "ldr q9, [%2]\n fmsub s0, s1, s2, s9", fs, nine);
+    RUN2("fnmsub s Ra=9", "ldr q9, [%2]\n fnmsub s0, s1, s2, s9", fs2, nine);
+    RUN2("fmsub d Ra=9", "ldr q9, [%2]\n fmsub d0, d1, d2, d9", fd, nined);
+    RUN2("fnmsub d Ra=10", "ldr q10, [%2]\n fnmsub d0, d1, d2, d10", fd, nined);
+    RUN2("pmull .8h in place", "mov v0.16b, v1.16b\n pmull v0.8h, v0.8b, v2.8b", p1, p2);
+    RUN2("pmull2 .8h in place", "mov v0.16b, v2.16b\n pmull2 v0.8h, v1.16b, v0.16b", p1, p2);
+    RUN2("pmull .1q in place", "mov v0.16b, v1.16b\n pmull v0.1q, v0.1d, v2.1d", p1, p2);
     puts(fail ? "FAIL" : "PASS");
     return fail;
 }
