@@ -1,6 +1,7 @@
 // Minis for Windows: the file deletion guard's production hook. See
 // minis_guard.h for the protocol.
 #ifdef _WIN32
+#define ISH_INTERNAL // fs/fake.h: the guard hooks
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
