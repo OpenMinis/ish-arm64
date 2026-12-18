@@ -1332,3 +1332,64 @@ void zip2_helper(uint8_t *rd, uint8_t *rn, uint8_t *rm, int size, int Q) {
         for (int i = 8; i < 16; i++) rd[i] = 0;
     }
 }
+
+/*
+ * Saturating shift left by immediate (SQSHL / UQSHL / SQSHLU, vector) and
+ * SQABS / SQNEG (vector): what the Geekbench 7 workloads use beyond the
+ * shift and unary gadgets above. Code stream as the other shift helpers:
+ * rd, rn, amount, esize, Q.
+ */
+static inline int64_t sat_s(__int128 v, int bits) {
+    __int128 hi = ((__int128) 1 << (bits - 1)) - 1, lo = -((__int128) 1 << (bits - 1));
+    return v > hi ? (int64_t) hi : v < lo ? (int64_t) lo : (int64_t) v;
+}
+static inline uint64_t sat_u(unsigned __int128 v, int bits) {
+    unsigned __int128 hi = ((unsigned __int128) 1 << bits) - 1;
+    return v > hi ? (uint64_t) hi : (uint64_t) v;
+}
+static inline int64_t lane_s(const uint8_t *p, int esize, int i) {
+    switch (esize) {
+    case 0: return ((const int8_t *) p)[i];
+    case 1: return ((const int16_t *) p)[i];
+    case 2: return ((const int32_t *) p)[i];
+    default: return ((const int64_t *) p)[i];
+    }
+}
+static inline uint64_t lane_u(const uint8_t *p, int esize, int i) {
+    switch (esize) {
+    case 0: return ((const uint8_t *) p)[i];
+    case 1: return ((const uint16_t *) p)[i];
+    case 2: return ((const uint32_t *) p)[i];
+    default: return ((const uint64_t *) p)[i];
+    }
+}
+static inline void lane_set(uint8_t *p, int esize, int i, uint64_t v) {
+    switch (esize) {
+    case 0: ((uint8_t *) p)[i] = (uint8_t) v; break;
+    case 1: ((uint16_t *) p)[i] = (uint16_t) v; break;
+    case 2: ((uint32_t *) p)[i] = (uint32_t) v; break;
+    default: ((uint64_t *) p)[i] = v; break;
+    }
+}
+// kind: 0 SQSHL, 1 UQSHL, 2 SQSHLU, 3 SQABS, 4 SQNEG
+static void sat_vec(uint8_t *rd, const uint8_t *rn, int amount, int esize, int Q, int kind) {
+    int bits = 8 << esize, count = (Q ? 16 : 8) >> esize;
+    uint8_t out[16] = {0};
+    for (int i = 0; i < count; i++) {
+        uint64_t r;
+        switch (kind) {
+        case 0: r = (uint64_t) sat_s((__int128) lane_s(rn, esize, i) << amount, bits); break;
+        case 1: r = sat_u((unsigned __int128) lane_u(rn, esize, i) << amount, bits); break;
+        case 2: { int64_t v = lane_s(rn, esize, i); r = v < 0 ? 0 : sat_u((unsigned __int128) (uint64_t) v << amount, bits); break; }
+        case 3: { int64_t v = lane_s(rn, esize, i); r = (uint64_t) sat_s(v < 0 ? -(__int128) v : (__int128) v, bits); break; }
+        default: r = (uint64_t) sat_s(-(__int128) lane_s(rn, esize, i), bits); break;
+        }
+        lane_set(out, esize, i, r);
+    }
+    memcpy(rd, out, 16);
+}
+void sqshl_imm_helper(uint8_t *rd, uint8_t *rn, int amount, int esize, int Q) { sat_vec(rd, rn, amount, esize, Q, 0); }
+void uqshl_imm_helper(uint8_t *rd, uint8_t *rn, int amount, int esize, int Q) { sat_vec(rd, rn, amount, esize, Q, 1); }
+void sqshlu_imm_helper(uint8_t *rd, uint8_t *rn, int amount, int esize, int Q) { sat_vec(rd, rn, amount, esize, Q, 2); }
+void sqabs_helper(uint8_t *rd, uint8_t *rn, int amount, int esize, int Q) { (void) amount; sat_vec(rd, rn, 0, esize, Q, 3); }
+void sqneg_helper(uint8_t *rd, uint8_t *rn, int amount, int esize, int Q) { (void) amount; sat_vec(rd, rn, 0, esize, Q, 4); }

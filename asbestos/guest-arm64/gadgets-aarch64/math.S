@@ -16064,3 +16064,237 @@ make_widening_accum umlsl, umlsl
     fcvtxn2 v1.4s, v0.2d
     str q1, [x14]
     gret
+
+// ---- Geekbench 7 coverage: scalar saturating add/sub, rounding shift right,
+// SIMD-scalar rounding converts, half-precision FCVT, vector fixed-point
+// converts, saturating shift left, SQABS/SQNEG ----
+
+// SQADD/SQSUB/UQADD/UQSUB Sd, Sn, Sm / Dd, Dn, Dm: make_fp2_scalar's shape
+// (type 0 = S, 1 = D)
+make_fp2_scalar sqadd, sqadd, sqadd
+make_fp2_scalar sqsub, sqsub, sqsub
+make_fp2_scalar uqadd, uqadd, uqadd
+make_fp2_scalar uqsub, uqsub, uqsub
+
+// SRSHR/URSHR Dd, Dn, #shift: the register form with a negative shift
+// Code stream: [gadget addr][rd | rn<<8 | shift<<16 | esize<<24]
+.macro make_rshr_imm_scalar name, insn
+.gadget \name\()_imm_scalar
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #8
+    add x13, _cpu, #CPU_fp
+    lsl x14, x9, #4
+    add x14, x13, x14       // &Vd
+    lsl x15, x10, #4
+    add x15, x13, x15       // &Vn
+    ldr d0, [x15]
+    neg x11, x11
+    fmov d1, x11
+    \insn d0, d0, d1
+    str d0, [x14]
+    str xzr, [x14, #8]
+    gret
+.endm
+make_rshr_imm_scalar srshr, srshl
+make_rshr_imm_scalar urshr, urshl
+
+// FCVT[NMAP][SU] Sd, Sn / Dd, Dn (the integer lands in the SIMD register)
+// Code stream: [gadget addr][rd | rn<<8 | sz<<16]
+.macro make_fcvt_simd_scalar name, insn
+.gadget \name\()_simd_scalar
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #1
+    add x13, _cpu, #CPU_fp
+    lsl x14, x9, #4
+    add x14, x13, x14       // &Vd
+    lsl x15, x10, #4
+    add x15, x13, x15       // &Vn
+    cbnz x11, 1f
+    ldr s0, [x15]
+    \insn s0, s0
+    str s0, [x14]
+    str wzr, [x14, #4]
+    str xzr, [x14, #8]
+    gret
+1:  ldr d0, [x15]
+    \insn d0, d0
+    str d0, [x14]
+    str xzr, [x14, #8]
+    gret
+.endm
+make_fcvt_simd_scalar fcvtns, fcvtns
+make_fcvt_simd_scalar fcvtnu, fcvtnu
+make_fcvt_simd_scalar fcvtms, fcvtms
+make_fcvt_simd_scalar fcvtmu, fcvtmu
+make_fcvt_simd_scalar fcvtas, fcvtas
+make_fcvt_simd_scalar fcvtau, fcvtau
+make_fcvt_simd_scalar fcvtps, fcvtps
+make_fcvt_simd_scalar fcvtpu, fcvtpu
+
+// FCVT with half precision: mode 0 Sd, Hn; 1 Dd, Hn; 2 Hd, Sn; 3 Hd, Dn
+// Code stream: [gadget addr][rd | rn<<8 | mode<<16]
+.gadget fcvt_half_scalar
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #2
+    add x13, _cpu, #CPU_fp
+    lsl x14, x9, #4
+    add x14, x13, x14       // &Vd
+    lsl x15, x10, #4
+    add x15, x13, x15       // &Vn
+    str xzr, [x14, #8]
+    cmp x11, #1
+    b.eq 1f
+    b.hi 2f
+    ldr h0, [x15]
+    fcvt s0, h0
+    str s0, [x14]
+    str wzr, [x14, #4]
+    gret
+1:  ldr h0, [x15]
+    fcvt d0, h0
+    str d0, [x14]
+    gret
+2:  cmp x11, #3
+    b.eq 3f
+    ldr s0, [x15]
+    fcvt h0, s0
+    b 4f
+3:  ldr d0, [x15]
+    fcvt h0, d0
+4:  str h0, [x14]
+    strh wzr, [x14, #2]
+    str wzr, [x14, #4]
+    gret
+
+// FCVTZS/FCVTZU/SCVTF/UCVTF (vector, fixed-point), .2s/.4s/.2d: scaling by
+// 2^fbits is exact, so FP -> int is fmul then the integer convert, and
+// int -> FP is the convert then fmul by 2^-fbits (one rounding either way,
+// as the instruction).
+// Code stream: [gadget addr][rd | rn<<8 | fbits<<16 | esize<<24 | Q<<28]
+.macro make_fcvt_fixpt_vec name, insn, to_int
+.gadget \name\()_fixpt_vec
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #8   // fbits
+    ubfx x12, x8, #24, #4   // esize (2 or 3)
+    ubfx x17, x8, #28, #1   // Q
+    add x13, _cpu, #CPU_fp
+    lsl x14, x9, #4
+    add x14, x13, x14       // &Vd
+    lsl x15, x10, #4
+    add x15, x13, x15       // &Vn
+    ldr q0, [x15]
+    cmp x12, #3
+    b.eq 3f
+    // single: exponent 127 +/- fbits
+.if \to_int
+    add x16, x11, #127
+.else
+    mov x16, #127
+    sub x16, x16, x11
+.endif
+    lsl x16, x16, #23
+    dup v1.4s, w16
+    cbz x17, 2f
+.if \to_int
+    fmul v0.4s, v0.4s, v1.4s
+    \insn v0.4s, v0.4s
+.else
+    \insn v0.4s, v0.4s
+    fmul v0.4s, v0.4s, v1.4s
+.endif
+    str q0, [x14]
+    gret
+2:
+.if \to_int
+    fmul v0.2s, v0.2s, v1.2s
+    \insn v0.2s, v0.2s
+.else
+    \insn v0.2s, v0.2s
+    fmul v0.2s, v0.2s, v1.2s
+.endif
+    str d0, [x14]
+    str xzr, [x14, #8]
+    gret
+3:  // double: exponent 1023 +/- fbits
+.if \to_int
+    add x16, x11, #1023
+.else
+    mov x16, #1023
+    sub x16, x16, x11
+.endif
+    lsl x16, x16, #52
+    dup v1.2d, x16
+.if \to_int
+    fmul v0.2d, v0.2d, v1.2d
+    \insn v0.2d, v0.2d
+.else
+    \insn v0.2d, v0.2d
+    fmul v0.2d, v0.2d, v1.2d
+.endif
+    str q0, [x14]
+    gret
+.endm
+make_fcvt_fixpt_vec fcvtzs, fcvtzs, 1
+make_fcvt_fixpt_vec fcvtzu, fcvtzu, 1
+make_fcvt_fixpt_vec scvtf, scvtf, 0
+make_fcvt_fixpt_vec ucvtf, ucvtf, 0
+
+// A vector gadget on a C helper(rd, rn, amount, esize, Q) (sshr_imm_vec's shape)
+// Code stream: [gadget addr][rd | rn<<8 | amount<<16 | esize<<24 | Q<<28]
+.macro make_helper_vec name, helper
+.gadget \name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #8
+    ubfx x12, x8, #24, #4
+    ubfx x17, x8, #28, #1
+    add x13, _cpu, #CPU_fp
+    lsl x14, x9, #4
+    add x14, x13, x14
+    lsl x15, x10, #4
+    add x15, x13, x15
+    stp x19, x20, [sp, #-0x60]!
+    stp x21, x22, [sp, #0x10]
+    stp x23, x24, [sp, #0x20]
+    stp x25, x26, [sp, #0x30]
+    stp x27, x28, [sp, #0x40]
+    str lr, [sp, #0x50]
+    mov x19, x14
+    mov x20, x11
+    mov x21, x12
+    mov x22, x17
+    save_c
+    mov x0, x14
+    mov x1, x15
+    mov w2, w20
+    mov w3, w21
+    mov w4, w22
+    bl NAME(\helper)
+    restore_c
+    ldr lr, [sp, #0x50]
+    ldp x27, x28, [sp, #0x40]
+    ldp x25, x26, [sp, #0x30]
+    ldp x23, x24, [sp, #0x20]
+    ldp x21, x22, [sp, #0x10]
+    ldp x19, x20, [sp], #0x60
+    gret
+.endm
+make_helper_vec sqshl_imm_vec, sqshl_imm_helper
+make_helper_vec uqshl_imm_vec, uqshl_imm_helper
+make_helper_vec sqshlu_imm_vec, sqshlu_imm_helper
+make_helper_vec sqabs_vec, sqabs_helper
+make_helper_vec sqneg_vec, sqneg_helper

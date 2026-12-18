@@ -616,6 +616,30 @@ extern void gadget_fmaxnm_scalar(void);   // FMAXNM Sn, Sm, Sd / Dn, Dm, Dd
 extern void gadget_fminnm_scalar(void);   // FMINNM Sn, Sm, Sd / Dn, Dm, Dd
 extern void gadget_fnmul_scalar(void);     // FNMUL Sn, Sm, Sd / Dn, Dm, Dd
 extern void gadget_fabd_scalar(void);      // FABD Sn, Sm, Sd / Dn, Dm, Dd (scalar)
+extern void gadget_sqadd_scalar(void);     // SQADD Sd, Sn, Sm / Dd, Dn, Dm (saturating; type 0 = S, 1 = D)
+extern void gadget_sqsub_scalar(void);     // SQSUB
+extern void gadget_uqadd_scalar(void);     // UQADD
+extern void gadget_uqsub_scalar(void);     // UQSUB
+extern void gadget_srshr_imm_scalar(void); // SRSHR Dd, Dn, #shift (rounding)
+extern void gadget_urshr_imm_scalar(void); // URSHR Dd, Dn, #shift
+extern void gadget_fcvtns_simd_scalar(void); // FCVTNS Sd, Sn / Dd, Dn (result in the SIMD register)
+extern void gadget_fcvtnu_simd_scalar(void);
+extern void gadget_fcvtms_simd_scalar(void);
+extern void gadget_fcvtmu_simd_scalar(void);
+extern void gadget_fcvtas_simd_scalar(void);
+extern void gadget_fcvtau_simd_scalar(void);
+extern void gadget_fcvtps_simd_scalar(void);
+extern void gadget_fcvtpu_simd_scalar(void);
+extern void gadget_fcvt_half_scalar(void); // FCVT between half and single/double (mode 0 h>s, 1 h>d, 2 s>h, 3 d>h)
+extern void gadget_fcvtzs_fixpt_vec(void); // FCVTZS Vd, Vn, #fbits (.2s/.4s/.2d)
+extern void gadget_fcvtzu_fixpt_vec(void);
+extern void gadget_scvtf_fixpt_vec(void);  // SCVTF Vd, Vn, #fbits
+extern void gadget_ucvtf_fixpt_vec(void);
+extern void gadget_sqshl_imm_vec(void);    // SQSHL Vd, Vn, #shift (saturating shift left)
+extern void gadget_uqshl_imm_vec(void);    // UQSHL Vd, Vn, #shift
+extern void gadget_sqshlu_imm_vec(void);   // SQSHLU Vd, Vn, #shift (signed to unsigned)
+extern void gadget_sqabs_vec(void);        // SQABS Vd, Vn
+extern void gadget_sqneg_vec(void);        // SQNEG Vd, Vn
 extern void gadget_fcmeq_scalar(void);     // FCMEQ Sd, Sn, Sm / Dd, Dn, Dm (scalar, register)
 extern void gadget_fcmge_scalar(void);     // FCMGE (scalar, register)
 extern void gadget_fcmgt_scalar(void);     // FCMGT (scalar, register)
@@ -6210,7 +6234,8 @@ skip_three_different:
         // Validate: ftype 0=single, 1=double; opcode must be valid
         // We handle all common dp1 ops via a generic gadget that re-executes
         // the instruction natively on the host (with emulated FP reg operands)
-        if (ftype <= 1 && opcode <= 15) {
+        // (opcode 000111 is FCVT to half precision: gadget_fcvt_half_scalar, below)
+        if (ftype <= 1 && opcode <= 15 && opcode != 7) {
             gen(state, (uintptr_t) gadget_fp_dp1);
             // Pack: rd | rn<<8 | ftype<<16 | opcode<<20
             gen(state, rd | (rn << 8) | (ftype << 16) | (opcode << 20));
@@ -6729,6 +6754,15 @@ skip_three_different:
             // CMEQ d, d, d (compare equal)
             gadget = gadget_cmeq_scalar_i64;
         }
+        // SQADD/UQADD (opcode 00001), SQSUB/UQSUB (00101): S and D (type 0/1 in
+        // the gadget); B and H stay undefined
+        if (!gadget && (opcode == 0x01 || opcode == 0x05) && sz >= 2) {
+            void *sat = opcode == 0x01 ? (U ? gadget_uqadd_scalar : gadget_sqadd_scalar)
+                                       : (U ? gadget_uqsub_scalar : gadget_sqsub_scalar);
+            gen(state, (uintptr_t) sat);
+            gen(state, Rd | (Rn << 8) | (Rm << 16) | ((sz & 1) << 24));
+            return 1;
+        }
 
         if (gadget) {
             gen(state, (uintptr_t) gadget);
@@ -6988,6 +7022,10 @@ skip_three_different:
             else if (esize == 1) shift = 32 - immhb;
             else shift = 16 - immhb;
             gadget = gadget_ushr_imm_scalar;
+        } else if (opcode == 0x04 && esize == 3) {
+            // SRSHR/URSHR (scalar) - rounding shift right; only D exists
+            shift = 128 - immhb;
+            gadget = U ? gadget_urshr_imm_scalar : gadget_srshr_imm_scalar;
         } else if (U == 0 && opcode == 0x02) {
             // SSRA (scalar) - signed shift right and accumulate
             if (esize == 3) shift = 128 - immhb;
@@ -7036,6 +7074,98 @@ skip_three_different:
         if (gadget) {
             gen(state, (uintptr_t) gadget);
             gen(state, rd | (rn << 8) | (shift << 16) | (esize << 24));
+            return 1;
+        }
+    }
+
+    // FCVT[NMAP][SU] (scalar, integer) - SIMD scalar form, as FCVTZ[SU] above
+    // Encoding: 01 U 11110 size 10000 opcode 10 Rn Rd; size = 0 sz: NS/MS/AS
+    // (opcode 11010/11011/11100), size = 1 sz: PS (opcode 11010)
+    if ((insn & 0xdfbffc00) == 0x5e21a800 || (insn & 0xdfbffc00) == 0x5e21b800 ||
+            (insn & 0xdfbffc00) == 0x5e21c800 || (insn & 0xdfbffc00) == 0x5ea1a800) {
+        uint32_t rd = insn & 0x1f;
+        uint32_t rn = (insn >> 5) & 0x1f;
+        uint32_t sz = (insn >> 22) & 1;
+        uint32_t U = (insn >> 29) & 1;
+        void *gadget;
+        if (insn & (1u << 23))
+            gadget = U ? gadget_fcvtpu_simd_scalar : gadget_fcvtps_simd_scalar;
+        else if (((insn >> 12) & 0x1f) == 0x1c)
+            gadget = U ? gadget_fcvtau_simd_scalar : gadget_fcvtas_simd_scalar;
+        else if (insn & (1u << 12))
+            gadget = U ? gadget_fcvtmu_simd_scalar : gadget_fcvtms_simd_scalar;
+        else
+            gadget = U ? gadget_fcvtnu_simd_scalar : gadget_fcvtns_simd_scalar;
+        gen(state, (uintptr_t) gadget);
+        gen(state, rd | (rn << 8) | (sz << 16));
+        return 1;
+    }
+
+    // FCVT to and from half precision (FP data-processing 1 source, which
+    // gadget_fp_dp1 handles for single and double): ftype 11 opcode 000100
+    // (Sd, Hn) / 000101 (Dd, Hn); ftype 00/01 opcode 000111 (Hd, Sn / Hd, Dn)
+    if ((insn & 0xff207c00) == 0x1e204000) {
+        uint32_t ftype = (insn >> 22) & 3;
+        uint32_t opcode = (insn >> 15) & 0x3f;
+        uint32_t rn = (insn >> 5) & 0x1f;
+        uint32_t rd = insn & 0x1f;
+        int mode = -1;
+        if (ftype == 3 && opcode == 4) mode = 0;
+        else if (ftype == 3 && opcode == 5) mode = 1;
+        else if (ftype == 0 && opcode == 7) mode = 2;
+        else if (ftype == 1 && opcode == 7) mode = 3;
+        if (mode >= 0) {
+            gen(state, (uintptr_t) gadget_fcvt_half_scalar);
+            gen(state, rd | (rn << 8) | ((uint32_t) mode << 16));
+            return 1;
+        }
+    }
+
+    // AdvSIMD shift by immediate, the forms above do not cover:
+    //   0 Q U 011110 immh immb opcode 1 Rn Rd (immh != 0)
+    //   opcode 11100 SCVTF/UCVTF (vector, fixed-point), 11111 FCVTZS/FCVTZU
+    //   (vector, fixed-point): 32-bit (immh 01xx) and 64-bit (immh 1xxx) lanes
+    //   opcode 01110 SQSHL (U=0) / UQSHL (U=1), 01100 SQSHLU (U=1): saturating
+    //   shift left
+    if ((insn & 0x9f800400) == 0x0f000400 && ((insn >> 19) & 0xf) != 0) {
+        uint32_t Q = (insn >> 30) & 1;
+        uint32_t U = (insn >> 29) & 1;
+        uint32_t immh = (insn >> 19) & 0xf;
+        uint32_t immhb = (insn >> 16) & 0x7f;
+        uint32_t opcode = (insn >> 11) & 0x1f;
+        uint32_t rd = insn & 0x1f;
+        uint32_t rn = (insn >> 5) & 0x1f;
+        uint32_t esize = immh & 8 ? 3 : immh & 4 ? 2 : immh & 2 ? 1 : 0;
+        uint32_t ebits = 8u << esize;
+        void *gadget = NULL;
+        uint32_t amount = 0;
+        if ((opcode == 0x1c || opcode == 0x1f) && esize >= 2 && !(esize == 3 && Q == 0)) {
+            amount = 2 * ebits - immhb;   // fbits
+            if (opcode == 0x1c)
+                gadget = U ? gadget_ucvtf_fixpt_vec : gadget_scvtf_fixpt_vec;
+            else
+                gadget = U ? gadget_fcvtzu_fixpt_vec : gadget_fcvtzs_fixpt_vec;
+        } else if ((opcode == 0x0e || (opcode == 0x0c && U)) && !(esize == 3 && Q == 0)) {
+            amount = immhb - ebits;       // a left shift
+            gadget = opcode == 0x0c ? gadget_sqshlu_imm_vec : U ? gadget_uqshl_imm_vec : gadget_sqshl_imm_vec;
+        }
+        if (gadget) {
+            gen(state, (uintptr_t) gadget);
+            gen(state, rd | (rn << 8) | (amount << 16) | (esize << 24) | (Q << 28));
+            return 1;
+        }
+    }
+
+    // SQABS/SQNEG (vector) - two-register misc, opcode 00111, as ABS/NEG
+    if ((insn & 0xbf3ffc00) == 0x0e207800 || (insn & 0xbf3ffc00) == 0x2e207800) {
+        uint32_t Q = (insn >> 30) & 1;
+        uint32_t U = (insn >> 29) & 1;
+        uint32_t size = (insn >> 22) & 0x3;
+        uint32_t rn = (insn >> 5) & 0x1f;
+        uint32_t rd = insn & 0x1f;
+        if (!(size == 3 && Q == 0)) {
+            gen(state, (uintptr_t) (U ? gadget_sqneg_vec : gadget_sqabs_vec));
+            gen(state, rd | (rn << 8) | (0u << 16) | (size << 24) | (Q << 28));
             return 1;
         }
     }
