@@ -33,10 +33,15 @@
 // whose 120 MB region otherwise fills in a long session and leaves everything
 // compiled after that to the gadgets until the app is restarted. Not in an
 // AOT-only build (ISH_JIT_NO_EMIT): it has no region to fill.
+// -DISH_JIT_FLUSH=0/1 overrides it, so a Mac can build what an iOS runtime-JIT
+// build has (-DISH_MAC_OPT=0 -DISH_JIT_FLUSH=1) and read its abi: Minis's
+// packaging check compares that with the abi its AOT images were recorded for.
+#ifndef ISH_JIT_FLUSH
 #if ISH_OPT || (defined(__APPLE__) && TARGET_OS_IPHONE && !defined(ISH_JIT_NO_EMIT))
 #define ISH_JIT_FLUSH 1
 #else
 #define ISH_JIT_FLUSH 0
+#endif
 #endif
 // the shadow window (kernel/sba.h) is for the ARM64 guest, on macOS and on
 // Linux arm64 hosts
