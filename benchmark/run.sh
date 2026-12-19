@@ -558,6 +558,31 @@ COMPAT_TESTS=(
     "AICLIs|claude --version|claude --version"
     "AICLIs|claude -p (no-auth)|claude -p hi 2>&1 | grep -qi \"not logged in\\|login\""
     "AICLIs|codex --version|codex --version"
+
+    # Real-program checks for what kept coming back in the fix history
+    # (poll/epoll, tty/pty, signals and timers, threads and futexes, /proc,
+    # AF_UNIX and fd passing), each the way a user runs it. The browser rows
+    # are the headless Chromium/Firefox work (455e5d16): screenshot and
+    # --dump-dom into `grep -q`, whose early exit once hung the emulator in a
+    # crashpad SIGPIPE. pty.fork's parent read for ever once the child exited;
+    # the /proc/self/fd and SCM_RIGHTS rows are #637 and the sandbox's checks.
+    "Regress|chromium headless shot|rm -f /tmp/_cs.png; chromium-browser --headless --no-sandbox --disable-gpu --window-size=400,300 --screenshot=/tmp/_cs.png 'data:text/html,<h1>ish</h1>' >/dev/null 2>&1; [ \"\$(dd if=/tmp/_cs.png bs=1 skip=1 count=3 2>/dev/null)\" = PNG ]; r=\$?; rm -f /tmp/_cs.png; exit \$r"
+    "Regress|chromium --dump-dom|chromium-browser --headless --no-sandbox --disable-gpu --dump-dom 'data:text/html,<p>ish-dom-ok</p>' 2>/dev/null | grep -q ish-dom-ok"
+    "Regress|firefox headless shot|rm -f /tmp/_fs.png; firefox-esr --headless --screenshot /tmp/_fs.png 'data:text/html,<h1>ish</h1>' >/dev/null 2>&1; [ \"\$(dd if=/tmp/_fs.png bs=1 skip=1 count=3 2>/dev/null)\" = PNG ]; r=\$?; rm -f /tmp/_fs.png; exit \$r"
+    "Regress|asyncio subprocess|python3 /tmp/compat_asyncio_subprocess.py"
+    "Regress|30 piped children|python3 -c 'import subprocess as s; ps = [s.Popen([\"echo\", str(i)], stdout=s.PIPE) for i in range(30)]; assert [int(p.communicate()[0]) for p in ps] == list(range(30))'"
+    "Regress|pty.fork + tty|python3 /tmp/compat_pty_fork.py"
+    "Regress|tmux send/capture|S=/tmp/_tm.sock; tmux -S \$S new -d -s t -x 80 -y 24 sh && sleep 1 && tmux -S \$S send -t t 'echo tm-ok | tr a-z A-Z' Enter && sleep 2 && tmux -S \$S capture-pane -p -t t | grep -qx TM-OK; r=\$?; tmux -S \$S kill-server 2>/dev/null; rm -f \$S; exit \$r"
+    "Regress|setitimer SIGALRM|python3 -c 'import signal, time; signal.signal(signal.SIGALRM, lambda *a: print(\"alarm\")); signal.setitimer(signal.ITIMER_REAL, 0.2); time.sleep(3)' | grep -qx alarm"
+    "Regress|kill bg job, wait 143|sleep 30 & kill \$!; wait \$!; [ \$? -eq 143 ]"
+    "Regress|node worker_threads|node -e 'const {Worker} = require(\"worker_threads\"); new Worker(\"require(\\\"worker_threads\\\").parentPort.postMessage(6*7)\", {eval: true}).on(\"message\", m => console.log(m))' | grep -qx 42"
+    "Regress|py threads + futex|python3 /tmp/compat_threads_lock.py"
+    "Regress|/proc fd scan vs exits|for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do (ls /proc/self/fd >/dev/null; true) & ls /proc/*/fd >/dev/null 2>&1; done; wait; ls -l /proc/self/fd/ | grep -q ' 0 ->'"
+    "Regress|/proc/self/fd of a pipe|echo magic-ok | cat /proc/self/fd/0 | grep -qx magic-ok && [ \"\$(stat -L -c %F /proc/self/fd/0 </dev/null)\" != '' ]"
+    "Regress|SCM_RIGHTS fd passing|python3 -c 'import socket, os; a, b = socket.socketpair(); r, w = os.pipe(); socket.send_fds(a, [b\"x\"], [w]); m, f, _, _ = socket.recv_fds(b, 1, 1); os.write(f[0], b\"ok\"); assert os.read(r, 2) == b\"ok\"'"
+    "Regress|AF_UNIX path socket|python3 /tmp/compat_unix_socket.py"
+    "Regress|sqlite3 WAL file db|rm -f /tmp/_w.db*; sqlite3 /tmp/_w.db 'PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(1),(2);' >/dev/null && sqlite3 /tmp/_w.db 'SELECT count(*) FROM t' | grep -qx 2; r=\$?; rm -f /tmp/_w.db*; exit \$r"
+    "Regress|git commit + clone|rm -rf /tmp/_g1 /tmp/_g2; git init -q /tmp/_g1 && git -C /tmp/_g1 -c safe.directory='*' -c user.email=t@t -c user.name=t commit -q --allow-empty -m ish-git-ok && git -c safe.directory='*' clone -q /tmp/_g1 /tmp/_g2 2>/dev/null && git -C /tmp/_g2 -c safe.directory='*' log --oneline | grep -q ish-git-ok; r=\$?; rm -rf /tmp/_g1 /tmp/_g2; exit \$r"
 )
 
 # Binary name → Alpine package mapping for auto-install
@@ -587,6 +612,7 @@ _pkg_for() {
         gpg) echo gnupg;; strace) echo strace;;
         gdb) echo gdb;; lsof) echo lsof;; valgrind) echo valgrind;;
         ltrace) echo ltrace;; screen) echo screen;; tmux) echo tmux;;
+        chromium-browser) echo chromium font-dejavu;; firefox-esr) echo firefox-esr font-dejavu;;
         *) echo "";;
     esac
 }
@@ -600,7 +626,7 @@ _ensure_packages() {
 
     # Collect unique binary names that need packages
     local missing_pkgs="" checked=""
-    local all_bins="file xz zstd rsync fmt numfmt column jq bc gcc g++ make cmake m4 ld as ar nm objdump strip readelf pkg-config autoconf automake bison flex clang python3 pip3 node npm go gh perl ruby php lua5.4 bash git hg svn curl wget ssh socat dig nano vim ed sqlite3 openssl ffmpeg convert gm sox gpg strace gdb lsof valgrind ltrace screen tmux"
+    local all_bins="file xz zstd rsync fmt numfmt column jq bc gcc g++ make cmake m4 ld as ar nm objdump strip readelf pkg-config autoconf automake bison flex clang python3 pip3 node npm go gh perl ruby php lua5.4 bash git hg svn curl wget ssh socat dig nano vim ed sqlite3 openssl ffmpeg convert gm sox gpg strace gdb lsof valgrind ltrace screen tmux chromium-browser firefox-esr"
 
     for bin in $all_bins; do
         local pkg
@@ -688,7 +714,7 @@ suite_compat() {
     # Push test assets used by COMPAT_TESTS into both rootfs (e.g. the bun
     # language/stdlib conformance script). Deployed to both archs; x86 will
     # still FAIL the bun test since bun isn't installed there.
-    for asset in bun_lang_test.js; do
+    for asset in bun_lang_test.js compat_asyncio_subprocess.py compat_pty_fork.py compat_threads_lock.py compat_unix_socket.py; do
         [ -f "$ASSETS_DIR/$asset" ] || continue
         has_arch x86 && { cat "$ASSETS_DIR/$asset" | timeout 10 "$ISH_X86" -f "$FAKEFS_X86" /bin/sh -c "cat > /tmp/$asset" 2>/dev/null || true; }
         has_arch arm64 && { cat "$ASSETS_DIR/$asset" | timeout 10 "$ISH_ARM64" -f "$FAKEFS_ARM64" /bin/sh -c "cat > /tmp/$asset" 2>/dev/null || true; }
@@ -718,6 +744,8 @@ suite_compat() {
             "bun lang+stdlib")              t=20 ;;    # JIT compile + lang/stdlib conformance, no network (~1s measured)
             "codex --version")              t=20 ;;    # Rust binary, no network
             "claude -p (no-auth)")          t=30 ;;    # JIT + network diagnostics
+            "chromium headless shot"|"chromium --dump-dom"|"firefox headless shot")
+                                            t=60 ;;    # browser start-up, 3-10s measured
             # "claude --version" keeps the 15s default (measured ~3-5s)
         esac
         # COMPAT_TIMEOUT_SCALE=2 for slow hosts (an x86 guest under Rosetta)
