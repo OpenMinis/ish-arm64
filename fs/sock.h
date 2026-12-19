@@ -70,19 +70,28 @@ struct msghdr64_ {
 };
 #endif
 
+// The guest's struct cmsghdr. Linux's cmsg_len is a size_t (musl and glibc
+// on 64-bit put a socklen_t and 4 bytes of padding there, which is the same
+// thing little-endian), so on a 64-bit guest the header is 16 bytes, the data
+// starts at 16, and every message is aligned to 8; on a 32-bit guest it is
+// 12, 12 and 4. sizeof(struct cmsghdr_) is that header on both.
 struct cmsghdr_ {
+#ifdef GUEST_64BIT
+    qword_t len;
+#else
     dword_t len;
+#endif
     int_t level;
     int_t type;
     uint8_t data[];
 };
 #define SCM_RIGHTS_ 1
-// copied and ported from musl
-#define CMSG_LEN_(cmsg) (((cmsg)->len + sizeof(dword_t) - 1) & ~(dword_t)(sizeof(dword_t) - 1))
-#define CMSG_NEXT_(cmsg) ((uint8_t *)(cmsg) + CMSG_LEN_(cmsg))
-#define CMSG_NXTHDR_(cmsg, mhdr_end) ((cmsg)->len < sizeof (struct cmsghdr_) || \
-        CMSG_LEN_(cmsg) + sizeof(struct cmsghdr_) >= (size_t) (mhdr_end - (uint8_t *)(cmsg)) \
-        ? NULL : (struct cmsghdr_ *)CMSG_NEXT_(cmsg))
+#define CMSG_ALIGN_(len) (((len) + sizeof(addr_t) - 1) & ~(sizeof(addr_t) - 1))
+// as Linux's __cmsg_nxthdr: the next header, if a whole one fits before the
+// end. The caller has checked that cmsg->len fits (sys_sendmsg does).
+#define CMSG_NXTHDR_(cmsg, mhdr_end) \
+        (CMSG_ALIGN_((size_t) (cmsg)->len) + sizeof(struct cmsghdr_) > (size_t) ((mhdr_end) - (uint8_t *) (cmsg)) \
+        ? NULL : (struct cmsghdr_ *) ((uint8_t *) (cmsg) + CMSG_ALIGN_((size_t) (cmsg)->len)))
 
 struct scm {
     struct list queue;
@@ -166,6 +175,7 @@ static inline int sock_type_to_real(int type, int protocol) {
 #define MSG_DONTWAIT_ 0x40
 #define MSG_EOR_    0x80
 #define MSG_WAITALL_ 0x100
+#define MSG_CMSG_CLOEXEC_ 0x40000000
 
 static inline int sock_flags_to_real(int fake) {
     int real = 0;
@@ -176,7 +186,7 @@ static inline int sock_flags_to_real(int fake) {
     if (fake & MSG_DONTWAIT_) real |= MSG_DONTWAIT;
     if (fake & MSG_EOR_) real |= MSG_EOR;
     if (fake & MSG_WAITALL_) real |= MSG_WAITALL;
-    if (fake & ~(MSG_OOB_|MSG_PEEK_|MSG_CTRUNC_|MSG_TRUNC_|MSG_DONTWAIT_|MSG_EOR_|MSG_WAITALL_))
+    if (fake & ~(MSG_OOB_|MSG_PEEK_|MSG_CTRUNC_|MSG_TRUNC_|MSG_DONTWAIT_|MSG_EOR_|MSG_WAITALL_|MSG_CMSG_CLOEXEC_))
         TRACE("unimplemented socket flags %d\n", fake);
     return real;
 }

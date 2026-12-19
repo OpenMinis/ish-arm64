@@ -1901,7 +1901,7 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
 #endif
 
     // msg_control
-    uint8_t msg_control_buf[2048];
+    uint8_t msg_control_buf[2048] __attribute__((aligned(8)));
     uint8_t *msg_control = NULL;
     if (msg_fake.msg_control != 0) {
         if (msg_fake.msg_controllen > sizeof(msg_control_buf)) {
@@ -1919,19 +1919,31 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     struct scm *scm = NULL;
     char real_msg_control[CMSG_SPACE(sizeof(int))]; // only used if actually sending an fd
     if (sock->socket.domain == AF_LOCAL_ && msg_control != NULL && msg_fake.msg_controllen >= sizeof(struct cmsghdr_)) {
-        // figure out how many file descriptors we're sending
+        // figure out how many file descriptors we're sending. Each message
+        // must fit what is left of the buffer (Linux's CMSG_OK), and each fd
+        // must be open, or nothing is sent.
         uint8_t *mhdr_end = msg_control + msg_fake.msg_controllen;
         unsigned num_fds = 0;
         struct cmsghdr_ *cmsg;
         for (cmsg = (void *) msg_control; cmsg != NULL; cmsg = CMSG_NXTHDR_(cmsg, mhdr_end)) {
+            err = _EINVAL;
+            if (cmsg->len < sizeof(struct cmsghdr_) || cmsg->len > (size_t) (mhdr_end - (uint8_t *) cmsg))
+                goto out_free_iov;
             if (cmsg->level != SOL_SOCKET_)
                 continue;
             if (cmsg->type != SCM_RIGHTS_)
-                return _EINVAL;
-            num_fds += (cmsg->len - sizeof(struct cmsghdr_)) / sizeof(fd_t);
+                goto out_free_iov;
+            fd_t *fds = (void *) cmsg->data;
+            unsigned n = (unsigned) ((cmsg->len - sizeof(struct cmsghdr_)) / sizeof(fd_t));
+            err = _EBADF;
+            for (unsigned i = 0; i < n; i++)
+                if (f_get(fds[i]) == NULL)
+                    goto out_free_iov;
+            num_fds += n;
         }
+        err = _EINVAL;
         if (num_fds > 253) // *magic*
-            return _EINVAL;
+            goto out_free_iov;
 
         if (num_fds > 0) {
             // send one (1) real fd and put the rest in a struct scm
@@ -1957,7 +1969,7 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
                 if (cmsg->level != SOL_SOCKET_)
                     continue;
                 fd_t *fds = (void *) cmsg->data;
-                for (unsigned i = 0; i < (cmsg->len - sizeof(struct cmsghdr_)) / sizeof(fd_t); i++) {
+                for (unsigned i = 0; i < (unsigned) ((cmsg->len - sizeof(struct cmsghdr_)) / sizeof(fd_t)); i++) {
                     STRACE(" sending fd %d", fds[i]);
                     scm->fds[fd_i++] = fd_retain(f_get(fds[i]));
                 }
@@ -2108,7 +2120,10 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     // only used if needed: room for one (1) fd, or for the control messages
     // of a datagram socket (sock_cmsgs_to_guest)
     char real_msg_control[256] __attribute__((aligned(8))) = {};
-    if (msg_fake.msg_controllen != 0) {
+    // a local socket always takes the placeholder fd, even when the guest
+    // has no room: otherwise the host drops it, the queued struct scm stays,
+    // and the next recvmsg with a buffer gets this message's fds
+    if (msg_fake.msg_controllen != 0 || sock->socket.domain == AF_LOCAL_) {
         msg.msg_control = real_msg_control;
         msg.msg_controllen = sizeof(real_msg_control);
     } else {
@@ -2239,19 +2254,39 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
             return err;
         }
 
-        uint8_t msg_control[sizeof(struct cmsghdr_) + scm->num_fds * sizeof(fd_t)];
-        struct cmsghdr_ *cmsg = (void *) msg_control;
-        cmsg->len = sizeof(msg_control);
-        cmsg->level = SOL_SOCKET_;
-        cmsg->type = SCM_RIGHTS_;
-        fd_t *fds = (void *) cmsg->data;
-        for (unsigned i = 0; i < scm->num_fds; i++) {
-            fds[i] = f_install(scm->fds[i], 0);
-            STRACE(" receiving fd %d", fds[i]);
+        // as Linux's scm_detach_fds: as many fds as the guest's buffer has
+        // room for after the header, the rest closed and MSG_CTRUNC set;
+        // msg_controllen is the space the message takes, up to the buffer
+        unsigned fit = 0;
+        if (msg_fake.msg_control != 0 && guest_controllen >= sizeof(struct cmsghdr_))
+            fit = (unsigned) ((guest_controllen - sizeof(struct cmsghdr_)) / sizeof(fd_t));
+        if (fit > scm->num_fds)
+            fit = scm->num_fds;
+        if (fit < scm->num_fds)
+            cmsg_flags |= MSG_CTRUNC_;
+        if (fit > 0) {
+            uint8_t msg_control[sizeof(struct cmsghdr_) + fit * sizeof(fd_t)] __attribute__((aligned(8)));
+            struct cmsghdr_ *cmsg = (void *) msg_control;
+            cmsg->len = sizeof(msg_control);
+            cmsg->level = SOL_SOCKET_;
+            cmsg->type = SCM_RIGHTS_;
+            fd_t *fds = (void *) cmsg->data;
+            int install_flags = (flags & MSG_CMSG_CLOEXEC_) ? O_CLOEXEC_ : 0;
+            for (unsigned i = 0; i < fit; i++) {
+                fds[i] = f_install(scm->fds[i], install_flags);
+                STRACE(" receiving fd %d", fds[i]);
+            }
+            // the installed ones belong to the table now; scm_free closes the rest
+            memmove(scm->fds, scm->fds + fit, (scm->num_fds - fit) * sizeof(scm->fds[0]));
+            scm->num_fds -= fit;
+            size_t space = CMSG_ALIGN_(sizeof(msg_control));
+            msg_fake.msg_controllen = space < guest_controllen ? (uint_t) space : guest_controllen;
+            if (user_write(msg_fake.msg_control, cmsg, cmsg->len)) {
+                scm_free(scm);
+                return _EFAULT;
+            }
         }
-        if (user_write(msg_fake.msg_control, cmsg, cmsg->len))
-            return _EFAULT;
-        msg_fake.msg_controllen = msg.msg_controllen;
+        scm_free(scm);
     }
 
     // by now the iovecs and scm have been freed so we can return
@@ -2267,7 +2302,13 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     msg_fake.msg_namelen = msg.msg_namelen;
 
     // msg_flags (changed)
-    msg_fake.msg_flags = sock_flags_from_real(msg.msg_flags) | cmsg_flags;
+    // only the flags recvmsg reports: Darwin echoes MSG_DONTWAIT, which the
+    // wait loop above adds; MSG_CTRUNC on a local socket is about ish's own
+    // buffer for the placeholder fd, the guest's comes from cmsg_flags
+    int out_flags = msg.msg_flags & (MSG_OOB | MSG_TRUNC | MSG_EOR | MSG_CTRUNC);
+    if (sock->socket.domain == AF_LOCAL_)
+        out_flags &= ~MSG_CTRUNC;
+    msg_fake.msg_flags = sock_flags_from_real(out_flags) | cmsg_flags;
 
     // Write back the updated msghdr to guest memory
 #ifdef GUEST_64BIT

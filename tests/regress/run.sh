@@ -600,6 +600,31 @@ else
     echo "failed to build regress_ip_recverr" >&2
     status=1
 fi
+# SCM_RIGHTS on a 64-bit guest: the cmsghdr layout, several fds, truncation,
+# MSG_CMSG_CLOEXEC and bad input (OpenMinis/OpenMinis#637).
+echo
+echo "########## SCM_RIGHTS fd passing ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_scm_rights" tests/regress/regress_scm_rights.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_scm_rights 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^PASS' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_scm_rights"
+else
+    echo "failed to build regress_scm_rights" >&2
+    status=1
+fi
+# eventfd: the counter, EFD_SEMAPHORE, and pread/pwrite as ESPIPE (not a host crash).
+echo
+echo "########## eventfd ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_eventfd" tests/regress/regress_eventfd.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_eventfd 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^PASS' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=} (139: the emulator crashed)"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_eventfd"
+else
+    echo "failed to build regress_eventfd" >&2
+    status=1
+fi
 # The SIMD/FP instructions Geekbench 7 uses that the decoder lacked, against native results.
 echo
 echo "########## SIMD/FP coverage for Geekbench 7 ##########"

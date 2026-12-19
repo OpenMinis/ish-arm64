@@ -588,6 +588,11 @@ dword_t sys_pread(fd_t f, addr_t buf_addr, dword_t size, off_t_ off) {
     ssize_t res;
     if (fd->ops->pread) {
         res = fd->ops->pread(fd, buf, size, off);
+    } else if (!fd->ops->lseek || !fd->ops->read) {
+        // an eventfd, pipe or socket: as sys_preadv (this used to call a
+        // NULL lseek and take the whole emulator down)
+        res = _ESPIPE;
+        goto out;
     } else {
         off_t_ saved_off = fd->ops->lseek(fd, 0, LSEEK_CUR);
         if ((res = fd->ops->lseek(fd, off, LSEEK_SET)) < 0) {
@@ -627,6 +632,8 @@ dword_t sys_pwrite(fd_t f, addr_t buf_addr, dword_t size, off_t_ off) {
     ssize_t res;
     if (fd->ops->pwrite) {
         res = fd->ops->pwrite(fd, buf, size, off);
+    } else if (!fd->ops->lseek || !fd->ops->write) {
+        res = _ESPIPE;
     } else {
         off_t_ saved_off = fd->ops->lseek(fd, 0, LSEEK_CUR);
         if ((res = fd->ops->lseek(fd, off, LSEEK_SET)) >= 0) {
