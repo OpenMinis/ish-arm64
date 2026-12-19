@@ -142,6 +142,23 @@ static void deliver_signal_unlocked(struct task *task, struct sighand *sighand, 
     }
 }
 
+// [T-ish-sigframe-fail-deadlock] A signal frame that cannot be written (the
+// stack or altstack is unmapped) ends in SIGSEGV, as Linux's force_sigsegv:
+// unblocked, and back to the default action when SIGSEGV itself could not be
+// delivered, so it kills instead of failing on the same stack for ever. Runs
+// under current->sighand->lock (receive_signals holds it): deliver_signal
+// would take it again and hang the thread, and the whole emulator with it
+// once exit_group waits for that lock (Chromium's crashpad handler, killed by
+// SIGPIPE with a dead stack, left `chromium --dump-dom | grep -q` hanging).
+static void force_sigsegv_locked(int sig) {
+    struct sighand *sighand = current->sighand;
+    struct sigaction_ *segv = &sighand->action[SIGSEGV_];
+    if (sig == SIGSEGV_ || segv->handler == SIG_IGN_)
+        *segv = (struct sigaction_) {.handler = SIG_DFL_};
+    sigset_del(&current->blocked, SIGSEGV_);
+    deliver_signal_unlocked(current, sighand, SIGSEGV_, SIGINFO_NIL);
+}
+
 // [T-netfs-host-call] Whether `task` has a signal pending that will end it:
 // SIGKILL, or an unblocked signal whose action is the default "terminate".
 // netfs checks this before every host call, under sighand->lock, after it has
@@ -655,7 +672,8 @@ static void setup_frame_x86_64(struct sigaction_ *action, struct siginfo_ *info)
 
     if (user_write(sp, &frame, sizeof(frame))) {
         printk("failed to install frame for %d at %#llx\n", info->sig, (unsigned long long) sp);
-        deliver_signal(current, SIGSEGV_, SIGINFO_NIL);
+        force_sigsegv_locked(info->sig);
+        return;
     }
 
     cpu->rsp = sp;
@@ -919,7 +937,8 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
     // install frame
     if (user_write(sp, &frame, frame_size)) {
         printk("failed to install frame for %d at %#x\n", info->sig, sp);
-        deliver_signal(current, SIGSEGV_, SIGINFO_NIL);
+        force_sigsegv_locked(info->sig);
+        return;
     }
 
 #if defined(GUEST_ARM64)

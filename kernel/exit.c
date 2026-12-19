@@ -165,10 +165,18 @@ noreturn void do_exit(int status) {
         // cleanup handler must NOT release again.
         current->mm_release_deferred = false;
     }
-    if (current->files != NULL) {
-        fdtable_release(current->files);
-        current->files = NULL;
-    }
+    // As mm above: detached under general_lock, released outside it.
+    // /proc/<pid>/fd readers take general_lock to read task->files and their
+    // own reference; released with no lock they read a freed or NULL table
+    // (a host SIGSEGV in proc_pid_fds_readdir, 1 run in 6 of `claude -p`,
+    // which scans /proc/self/fd while its children exit). Not pids_lock:
+    // do_exit_group holds that while it waits for us to get through here.
+    lock(&current->general_lock);
+    struct fdtable *exit_files = current->files;
+    current->files = NULL;
+    unlock(&current->general_lock);
+    if (exit_files != NULL)
+        fdtable_release(exit_files);
     if (current->fs != NULL) {
         fs_info_release(current->fs);
         current->fs = NULL;

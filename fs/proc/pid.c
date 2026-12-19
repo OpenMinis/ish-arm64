@@ -28,6 +28,17 @@ static void proc_put_task(struct task *UNUSED(task)) {
     unlock(&pids_lock);
 }
 
+// The task's fd table with a reference of the caller's own, or NULL once
+// do_exit has detached it (under general_lock). Called with pids_lock held.
+static struct fdtable *proc_task_files(struct task *task) {
+    lock(&task->general_lock);
+    struct fdtable *files = task->files;
+    if (files != NULL)
+        files->refcount++;
+    unlock(&task->general_lock);
+    return files;
+}
+
 static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     struct task *task = proc_get_task(entry);
     if (task == NULL)
@@ -331,9 +342,10 @@ static bool proc_pid_fds_readdir(struct proc_dir_entry *meta, struct proc_entry 
     // pids_lock). Other paths take files->lock and then pids_lock (e.g. via
     // proc_entry_stat); holding both here in the opposite order deadlocked
     // claude-cli startup when 20+ bun workers scan /proc/self/fd at once.
-    struct fdtable *files = task->files;
-    files->refcount++;
+    struct fdtable *files = proc_task_files(task);
     proc_put_task(task); // releases pids_lock
+    if (files == NULL) // exiting: do_exit detached it
+        return false;
     lock(&files->lock);
     while (*index < files->size && files->files[*index] == NULL)
         (*index)++;
@@ -369,12 +381,17 @@ static int proc_pid_fd_readlink(struct proc_entry *entry, char *buf) {
     // during claude-cli startup when 20+ bun worker threads all scan
     // /proc/self/fd concurrently. Also: fd may be NULL if another thread
     // closed the descriptor (return ENOENT, not a host crash).
-    lock(&task->files->lock);
-    struct fd *fd = fdtable_get(task->files, entry->fd);
-    if (fd != NULL)
-        fd = fd_retain(fd);
-    unlock(&task->files->lock);
+    struct fdtable *files = proc_task_files(task);
     proc_put_task(task); // releases pids_lock
+    struct fd *fd = NULL;
+    if (files != NULL) {
+        lock(&files->lock);
+        fd = fdtable_get(files, entry->fd);
+        if (fd != NULL)
+            fd = fd_retain(fd);
+        unlock(&files->lock);
+        fdtable_release(files);
+    }
     if (fd == NULL)
         return _ENOENT;
     int err = generic_getpath(fd, buf);
@@ -409,12 +426,17 @@ struct fd *proc_magic_fd(struct fd *at, const char *path_raw) {
             struct task *task = proc_get_task(&entry);
             if (task == NULL)
                 return NULL;
-            lock(&task->files->lock);
-            struct fd *fd = fdtable_get(task->files, fd_no);
-            if (fd != NULL)
-                fd = fd_retain(fd);
-            unlock(&task->files->lock);
+            struct fdtable *files = proc_task_files(task);
             proc_put_task(task);
+            struct fd *fd = NULL;
+            if (files != NULL) {
+                lock(&files->lock);
+                fd = fdtable_get(files, fd_no);
+                if (fd != NULL)
+                    fd = fd_retain(fd);
+                unlock(&files->lock);
+                fdtable_release(files);
+            }
             if (fd == NULL)
                 return NULL;
             char target[MAX_PATH];
@@ -457,9 +479,10 @@ static int proc_pid_fdinfo_show(struct proc_entry *entry, struct proc_data *buf)
     if (task == NULL)
         return _ESRCH;
     // Same lock order as the fd/ readdir: drop pids_lock before files->lock.
-    struct fdtable *files = task->files;
-    files->refcount++;
+    struct fdtable *files = proc_task_files(task);
     proc_put_task(task);
+    if (files == NULL)
+        return _ESRCH;
     lock(&files->lock);
     struct fd *fd = fdtable_get(files, entry->fd);
     bool cloexec = false;

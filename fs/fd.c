@@ -145,7 +145,9 @@ static int fdtable_expand(struct fdtable *table, fd_t max) {
 }
 
 struct fd *fdtable_get(struct fdtable *table, fd_t f) {
-    if (f < 0 || (unsigned) f >= current->files->size)
+    // table's own size: callers pass other tables too (procfs reads another
+    // task's, do_exit closes its own after detaching it from current).
+    if (f < 0 || (unsigned) f >= table->size)
         return NULL;
     return table->files[f];
 }

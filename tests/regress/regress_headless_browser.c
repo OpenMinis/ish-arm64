@@ -17,10 +17,13 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -258,6 +261,42 @@ static void proc_fd_links(void) {
     close(p[1]);
 }
 
+// A signal whose frame cannot be written (its altstack is unmapped) ends the
+// process with SIGSEGV. iSH queued that SIGSEGV with the signal lock already
+// held and hung the thread, then the whole emulator at exit: Chromium's
+// crashpad handler did it on SIGPIPE under `chromium --dump-dom | grep -q`.
+static void on_usr1(int sig) { (void) sig; }
+static void bad_sigframe(void) {
+    for (int segv_handler = 0; segv_handler < 2; segv_handler++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            size_t size = 64 * 1024;
+            void *alt = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            stack_t ss = {.ss_sp = alt, .ss_size = size};
+            sigaltstack(&ss, NULL);
+            munmap(alt, size);
+            struct sigaction sa = {.sa_handler = on_usr1, .sa_flags = SA_ONSTACK};
+            sigaction(SIGUSR1, &sa, NULL);
+            if (segv_handler) // its frame fails too: then the default action
+                sigaction(SIGSEGV, &sa, NULL);
+            raise(SIGUSR1);
+            _exit(0);
+        }
+        int status = 0;
+        for (int i = 0; i < 100 && waitpid(pid, &status, WNOHANG) == 0; i++)
+            usleep(50000);
+        if (waitpid(pid, &status, WNOHANG) == 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            CHECK(0, "bad signal frame: the process hangs");
+            continue;
+        }
+        CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV,
+                segv_handler ? "bad signal frame, SIGSEGV handled too: killed by SIGSEGV"
+                             : "bad signal frame: killed by SIGSEGV");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     credentials();
@@ -266,6 +305,7 @@ int main(void) {
     pi_mutex();
     oneway_socketpair();
     proc_fd_links();
+    bad_sigframe();
     printf("%s\n", fails ? "FAIL" : "PASS");
     return fails != 0;
 }

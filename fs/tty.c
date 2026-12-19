@@ -413,6 +413,26 @@ static bool pty_is_half_closed_master(struct tty *tty) {
     return half_closed;
 }
 
+// Whether a read must stop: 1 with *err set, 0 to go on. A master whose
+// slave side is gone reads EIO and a hung-up terminal reads end-of-file, as on
+// Linux. Asked again after every wakeup: tty_hangup sets hung_up and wakes the
+// reader, and a session leader's reference to its controlling slave stays
+// until it is reaped, so the slave's refcount alone did not tell a reader
+// already waiting (pty.fork's parent read for ever once the child exited).
+static int tty_read_hung_up(struct tty *tty, int *err) {
+    bool master_gone = tty->driver == &pty_master &&
+        (tty->hung_up || pty_is_half_closed_master(tty));
+    if (master_gone) {
+        *err = _EIO;
+        return 1;
+    }
+    if (tty->hung_up) {
+        *err = 0;
+        return 1;
+    }
+    return 0;
+}
+
 static bool tty_is_current(struct tty *tty) {
     lock(&current->group->lock);
     bool is_current = current->group->tty == tty;
@@ -444,7 +464,7 @@ static ssize_t tty_read(struct fd *fd, void *buf, size_t bufsize) {
     struct tty *tty = fd->tty;
     lock(&pids_lock);
     lock(&tty->lock);
-    if (tty->hung_up || pty_is_half_closed_master(tty)) {
+    if (tty_read_hung_up(tty, &err)) {
         unlock(&pids_lock);
         goto error;
     }
@@ -476,8 +496,7 @@ static ssize_t tty_read(struct fd *fd, void *buf, size_t bufsize) {
     if (tty->termios.lflags & ICANON_) {
         size_t canon_size;
         while ((canon_size = tty_canon_size(tty)) == (size_t) -1) {
-            err = _EIO;
-            if (pty_is_half_closed_master(tty))
+            if (tty_read_hung_up(tty, &err))
                 goto error;
             err = _EAGAIN;
             if (fd->flags & O_NONBLOCK_)
@@ -505,8 +524,7 @@ static ssize_t tty_read(struct fd *fd, void *buf, size_t bufsize) {
             timeout_ptr = NULL;
 
         while (tty->bufsize < min) {
-            err = _EIO;
-            if (pty_is_half_closed_master(tty))
+            if (tty_read_hung_up(tty, &err))
                 goto error;
             err = _EAGAIN;
             if (fd->flags & O_NONBLOCK_)
