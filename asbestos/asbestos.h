@@ -13,9 +13,6 @@
 struct asbestos {
     // there is one asbestos per address space
     struct mmu *mmu;
-#if defined(ISH_JIT) && ISH_JIT_FLUSH
-    struct list all_link;   // every asbestos, for a flush of the JIT code region
-#endif
     size_t mem_used;
     size_t num_blocks;
 
@@ -53,6 +50,15 @@ struct asbestos {
     wrlock_t jetsam_lock;
 #ifdef ISH_JIT
     void *jit_ctxs;             // guest-arm64/jit.c: per-module contexts of this address space
+#endif
+#if defined(ISH_JIT) && ISH_JIT_FLUSH
+    // Every asbestos, for a flush of the JIT code region. Last on purpose:
+    // jit_abi() hashes offsetof(struct asbestos, invalidate_gen), and a field
+    // that only a runtime-JIT build has would move it, giving that build
+    // another abi than the AOT-only one, so every AOT image recorded for one
+    // was rejected by the other (OpenMinis#675: the sideload *-jit IPAs ran
+    // gadgets only). Nothing hashed may follow a build-dependent field.
+    struct list all_link;
 #endif
 };
 
