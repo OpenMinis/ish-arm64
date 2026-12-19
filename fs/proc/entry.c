@@ -30,6 +30,13 @@ int proc_entry_stat(struct proc_entry *entry, struct statbuf *stat) {
         stat->uid = task->uid;
         stat->gid = task->gid;
     } // else the memset above will have initialized memory to zero, which is the root uid/gid
+    // as procfs: 1 for a file or link, 2 for a directory (its . and ..),
+    // more where Linux counts subdirectories that programs rely on. It was
+    // 0, and Chromium's zygote, which checks that /proc/self/task has 3
+    // (2 + one thread) before it forks, crashed on its CHECK.
+    stat->nlink = 1;
+    if (S_ISDIR(stat->mode))
+        stat->nlink = entry->meta->nlink ? entry->meta->nlink(task) : 2;
 
     unlock(&pids_lock);
 

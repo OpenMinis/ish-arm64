@@ -625,6 +625,20 @@ else
     echo "failed to build regress_eventfd" >&2
     status=1
 fi
+# What headless Chromium and Firefox need: SO_PASSCRED/SCM_CREDENTIALS,
+# /proc/self/task's link count, the CPU-time clocks, PI futexes, poll of a
+# one-way socketpair, and /proc/self/fd/N of a pipe.
+echo
+echo "########## headless browser kernel features ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_headless_browser" tests/regress/regress_headless_browser.c -lpthread; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_headless_browser 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^PASS$' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_headless_browser"
+else
+    echo "failed to build regress_headless_browser" >&2
+    status=1
+fi
 # The SIMD/FP instructions Geekbench 7 uses that the decoder lacked, against native results.
 echo
 echo "########## SIMD/FP coverage for Geekbench 7 ##########"

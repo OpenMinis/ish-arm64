@@ -8,8 +8,15 @@
 #define FUTEX_REQUEUE_ 3
 #define FUTEX_CMP_REQUEUE_ 4
 #define FUTEX_WAKE_OP_ 5
+#define FUTEX_LOCK_PI_ 6
+#define FUTEX_UNLOCK_PI_ 7
+#define FUTEX_TRYLOCK_PI_ 8
 #define FUTEX_WAIT_BITSET_ 9
 #define FUTEX_WAKE_BITSET_ 10
+#define FUTEX_LOCK_PI2_ 13
+#define FUTEX_WAITERS_ 0x80000000u
+#define FUTEX_OWNER_DIED_ 0x40000000u
+#define FUTEX_TID_MASK_ 0x3fffffffu
 #define FUTEX_PRIVATE_FLAG_ 128
 #define FUTEX_CLOCK_REALTIME_ 256
 #define FUTEX_CMD_MASK_ ~(FUTEX_PRIVATE_FLAG_ | FUTEX_CLOCK_REALTIME_)
@@ -546,6 +553,134 @@ static int futex_wake_op(addr_t uaddr, dword_t wake_max1, addr_t uaddr2,
     return total;
 }
 
+// Priority-inheritance futexes (FUTEX_LOCK_PI and friends), which musl uses
+// for PTHREAD_PRIO_INHERIT mutexes. The word holds the owner's tid, with
+// FUTEX_WAITERS set while someone sleeps on it so the owner's unlock comes
+// to the kernel. These returned EINVAL, and musl's lock then slept forever
+// on a dummy word: Chromium's threads hung on their first contended PI lock.
+// No priority boosting (iSH has no priorities to boost): a waiter sets
+// FUTEX_WAITERS and sleeps in futex_wait on exactly the value it saw, so an
+// unlock in between makes the wait return at once, and a woken waiter
+// retries the acquire rather than being handed the lock.
+
+// Is anyone queued on uaddr? Called with futex_lock held.
+static bool futex_pi_has_waiters(addr_t uaddr) {
+    struct futex *f = futex_get_unlocked(uaddr);
+    if (f == NULL)
+        return false;
+    bool waiters = !list_empty(&f->queue);
+    futex_put_unlocked(f);
+    return waiters;
+}
+
+// One attempt to take the lock. 0 if taken, _EAGAIN with *seen set to the
+// word (FUTEX_WAITERS now set in it) if someone else owns it.
+static int futex_pi_try(addr_t uaddr, bool set_waiters, dword_t *seen) {
+    dword_t tid = current->pid & FUTEX_TID_MASK_;
+    lock(&futex_lock);
+    read_wrlock(&current->mem->lock);
+    uint32_t *ptr = mem_ptr(current->mem, uaddr, MEM_WRITE);
+    int err;
+    if (ptr == NULL) {
+        err = _EFAULT;
+        goto out;
+    }
+    for (;;) {
+        uint32_t old = __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
+        uint32_t owner = old & FUTEX_TID_MASK_;
+        uint32_t new;
+        if (owner == tid) {
+            err = _EDEADLK;
+            break;
+        }
+        if (owner == 0) {
+            new = tid | (old & FUTEX_OWNER_DIED_) |
+                (futex_pi_has_waiters(uaddr) ? FUTEX_WAITERS_ : 0);
+            if (__atomic_compare_exchange_n(ptr, &old, new, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+                err = 0;
+                break;
+            }
+            continue;
+        }
+        if (!set_waiters) {
+            err = _EAGAIN;
+            break;
+        }
+        new = old | FUTEX_WAITERS_;
+        if (new == old || __atomic_compare_exchange_n(ptr, &old, new, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            *seen = new;
+            err = _EAGAIN;
+            break;
+        }
+    }
+out:
+    read_wrunlock(&current->mem->lock);
+    unlock(&futex_lock);
+    return err;
+}
+
+// deadline: absolute, on CLOCK_REALTIME if realtime else CLOCK_MONOTONIC;
+// NULL to wait for ever
+static int futex_lock_pi(addr_t uaddr, struct timespec *deadline, bool realtime) {
+    for (;;) {
+        dword_t seen;
+        int err = futex_pi_try(uaddr, true, &seen);
+        if (err != _EAGAIN)
+            return err;
+        struct timespec rel, *timeout = NULL;
+        if (deadline != NULL) {
+            struct timespec now;
+            clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
+            rel.tv_sec = deadline->tv_sec - now.tv_sec;
+            rel.tv_nsec = deadline->tv_nsec - now.tv_nsec;
+            if (rel.tv_nsec < 0) {
+                rel.tv_sec--;
+                rel.tv_nsec += 1000000000;
+            }
+            if (rel.tv_sec < 0)
+                return _ETIMEDOUT;
+            timeout = &rel;
+        }
+        err = futex_wait(uaddr, seen, timeout);
+        if (err == _ETIMEDOUT || err == _EINTR || err == _EFAULT)
+            return err;
+        // woken, or the word changed under us: try again
+    }
+}
+
+static int futex_unlock_pi(addr_t uaddr) {
+    dword_t tid = current->pid & FUTEX_TID_MASK_;
+    lock(&futex_lock);
+    read_wrlock(&current->mem->lock);
+    uint32_t *ptr = mem_ptr(current->mem, uaddr, MEM_WRITE);
+    if (ptr == NULL) {
+        read_wrunlock(&current->mem->lock);
+        unlock(&futex_lock);
+        return _EFAULT;
+    }
+    uint32_t old = __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
+    if ((old & FUTEX_TID_MASK_) != tid) {
+        read_wrunlock(&current->mem->lock);
+        unlock(&futex_lock);
+        return _EPERM;
+    }
+    struct futex *f = futex_get_unlocked(uaddr);
+    if (f == NULL) {
+        read_wrunlock(&current->mem->lock);
+        unlock(&futex_lock);
+        return _ENOMEM;
+    }
+    // Waiters still queued after the one woken keep FUTEX_WAITERS set, so
+    // the next owner's unlock comes here too. Only the owner may change the
+    // word while it is owned, so a plain store is enough.
+    futex_wake_queue(f, 1);
+    __atomic_store_n(ptr, list_empty(&f->queue) ? 0 : FUTEX_WAITERS_, __ATOMIC_SEQ_CST);
+    futex_put_unlocked(f);
+    read_wrunlock(&current->mem->lock);
+    unlock(&futex_lock);
+    return 0;
+}
+
 dword_t sys_futex(addr_t uaddr, dword_t op, dword_t val, addr_t timeout_or_val2, addr_t uaddr2, dword_t val3) {
     if (!(op & FUTEX_PRIVATE_FLAG_)) {
         STRACE("!FUTEX_PRIVATE ");
@@ -583,6 +718,30 @@ dword_t sys_futex(addr_t uaddr, dword_t op, dword_t val, addr_t timeout_or_val2,
         }
     }
     switch (cmd) {
+        case FUTEX_LOCK_PI_:
+        case FUTEX_LOCK_PI2_: {
+            // An absolute deadline: FUTEX_LOCK_PI's on CLOCK_REALTIME,
+            // FUTEX_LOCK_PI2's on CLOCK_MONOTONIC unless FUTEX_CLOCK_REALTIME.
+            STRACE("futex(FUTEX_LOCK_PI, %#x)", uaddr);
+            struct timespec deadline;
+            if (timeout_or_val2) {
+                struct timespec_ t;
+                if (user_get(timeout_or_val2, t))
+                    return _EFAULT;
+                deadline.tv_sec = t.sec;
+                deadline.tv_nsec = t.nsec;
+            }
+            bool realtime = cmd == FUTEX_LOCK_PI_ || (op & FUTEX_CLOCK_REALTIME_);
+            return futex_lock_pi(uaddr, timeout_or_val2 ? &deadline : NULL, realtime);
+        }
+        case FUTEX_TRYLOCK_PI_: {
+            STRACE("futex(FUTEX_TRYLOCK_PI, %#x)", uaddr);
+            dword_t seen;
+            return futex_pi_try(uaddr, false, &seen);
+        }
+        case FUTEX_UNLOCK_PI_:
+            STRACE("futex(FUTEX_UNLOCK_PI, %#x)", uaddr);
+            return futex_unlock_pi(uaddr);
         case FUTEX_WAIT_:
             STRACE("futex(FUTEX_WAIT, %#x, %d, 0x%x {%ds %dns}) = ...\n", uaddr, val, timeout_or_val2, timeout.tv_sec, timeout.tv_nsec);
             return futex_wait(uaddr, val, timeout_or_val2 ? &timeout : NULL);

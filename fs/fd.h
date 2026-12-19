@@ -92,6 +92,7 @@ struct fd {
                 uid_t_ uid;
                 uid_t_ gid;
             } unix_cred;
+            bool unix_passcred; // SO_PASSCRED
         } socket;
 
         // See app/Pasteboard.m

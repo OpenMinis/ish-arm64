@@ -86,6 +86,7 @@ struct cmsghdr_ {
     uint8_t data[];
 };
 #define SCM_RIGHTS_ 1
+#define SCM_CREDENTIALS_ 2
 #define CMSG_ALIGN_(len) (((len) + sizeof(addr_t) - 1) & ~(sizeof(addr_t) - 1))
 // as Linux's __cmsg_nxthdr: the next header, if a whole one fits before the
 // end. The caller has checked that cmsg->len fits (sys_sendmsg does).
@@ -95,6 +96,10 @@ struct cmsghdr_ {
 
 struct scm {
     struct list queue;
+    // SCM_CREDENTIALS: given by the sender, or its own when either end set
+    // SO_PASSCRED (then a message may carry credentials and no fds)
+    bool has_cred;
+    struct ucred_ cred;
     unsigned num_fds;
     struct fd *fds[];
 };
@@ -215,6 +220,7 @@ static inline int sock_flags_from_real(int real) {
 #define SO_KEEPALIVE_ 9
 #define SO_LINGER_ 13
 #define SO_REUSEPORT_ 15
+#define SO_PASSCRED_ 16
 #define SO_PEERCRED_ 17
 #define SO_BINDTODEVICE_ 25
 #define SO_TIMESTAMP_ 29

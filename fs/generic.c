@@ -35,6 +35,15 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     if (flags & O_RDWR_ && flags & O_WRONLY_)
         return ERR_PTR(_EINVAL);
 
+    // /proc/self/fd/N of a pipe or socket: the open file itself (sharing
+    // its description, where Linux would make a new one on the same pipe)
+    if (!(flags & O_NOFOLLOW_)) {
+        extern struct fd *proc_magic_fd(struct fd *at, const char *path_raw);
+        struct fd *fd = proc_magic_fd(at, path_raw);
+        if (fd != NULL)
+            return fd;
+    }
+
     // TODO really, really, seriously reconsider what I'm doing with the strings
     char path[MAX_PATH];
     // O_NOFOLLOW has to be honored here rather than by handing the flag to the

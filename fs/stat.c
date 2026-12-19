@@ -78,6 +78,16 @@ struct stat_x86_64 stat_convert_x86_64(struct statbuf stat) {
 }
 
 int generic_statat(struct fd *at, const char *path_raw, struct statbuf *stat, bool follow_links) {
+    if (follow_links) {
+        extern struct fd *proc_magic_fd(struct fd *at, const char *path_raw);
+        struct fd *fd = proc_magic_fd(at, path_raw);
+        if (fd != NULL) {
+            memset(stat, 0, sizeof(*stat));
+            int err = fd->mount->fs->fstat(fd, stat);
+            fd_close(fd);
+            return err;
+        }
+    }
     char path[MAX_PATH];
     int err = path_normalize(at, path_raw, path, follow_links ? N_SYMLINK_FOLLOW : N_SYMLINK_NOFOLLOW);
     if (err < 0)

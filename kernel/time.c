@@ -2,6 +2,10 @@
 #define _GNU_SOURCE
 #include <sys/resource.h>
 #endif
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
+#include <pthread.h>
 #include "debug.h"
 #include <time.h>
 #include <signal.h>
@@ -13,6 +17,7 @@
 #include "kernel/time.h"
 #include "kernel/diag.h"
 #include "fs/poll.h"
+#include "kernel/task.h"
 
 #define TIMER_ABSTIME_ (1 << 0)
 
@@ -63,11 +68,81 @@ dword_t sys_stime(addr_t UNUSED(time)) {
     return _EPERM;
 }
 
+// CPU time of a guest thread. Guest threads are host threads, so this is
+// the host thread's CPU clock.
+static int thread_cputime(struct task *task, struct timespec *ts) {
+#ifndef _WIN32
+    if (task == current)
+        return clock_gettime(CLOCK_THREAD_CPUTIME_ID, ts) < 0 ? errno_map() : 0;
+#endif
+#if defined(__APPLE__)
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    // pthread_mach_thread_np does not hand over a port right; nothing to free
+    if (thread_info(pthread_mach_thread_np(task->thread), THREAD_BASIC_INFO,
+                    (thread_info_t) &info, &count) != KERN_SUCCESS)
+        return _EINVAL;
+    uint64_t us = (uint64_t) (info.user_time.seconds + info.system_time.seconds) * 1000000 +
+        info.user_time.microseconds + info.system_time.microseconds;
+    ts->tv_sec = us / 1000000;
+    ts->tv_nsec = (us % 1000000) * 1000;
+    return 0;
+#elif defined(__linux__)
+    clockid_t id;
+    if (pthread_getcpuclockid(task->thread, &id) != 0 || clock_gettime(id, ts) < 0)
+        return _EINVAL;
+    return 0;
+#else
+    if (task != current)
+        return _EINVAL;
+    struct rusage_ rusage = rusage_get_current();
+    uint64_t us = (uint64_t) (rusage.utime.sec + rusage.stime.sec) * 1000000 +
+        rusage.utime.usec + rusage.stime.usec;
+    ts->tv_sec = us / 1000000;
+    ts->tv_nsec = (us % 1000000) * 1000;
+    return 0;
+#endif
+}
+
+// The CPU-time clocks: CLOCK_THREAD_CPUTIME_ID and the ones
+// clock_getcpuclockid/pthread_getcpuclockid make, which encode a pid or tid
+// as ~id << 3 | per-thread bit (4) | kind (0 prof, 1 virt, 2 sched). Linux
+// returns EINVAL for the rest. 1 if the clock is not a CPU clock.
+static int cpu_clock_gettime(int_t clock, struct timespec *ts) {
+    if (clock == CLOCK_THREAD_CPUTIME_ID_)
+        return thread_cputime(current, ts);
+    if (clock >= 0)
+        return 1;
+    if ((clock & 7) == 7)
+        return _EINVAL; // the fd-based dynamic clocks, which ish has none of
+    pid_t_ id = ~(clock >> 3);
+    if (id == 0)
+        id = current->pid;
+    lock(&pids_lock);
+    struct task *task = pid_get_task(id);
+    int err = _EINVAL;
+    if (task != NULL && !task->zombie) {
+        if (clock & 4) {
+            err = thread_cputime(task, ts);
+        } else if (task->group == current->group) {
+            // a process clock: as CLOCK_PROCESS_CPUTIME_ID, the caller's
+            err = thread_cputime(current, ts);
+        }
+    }
+    unlock(&pids_lock);
+    return err;
+}
+
 dword_t sys_clock_gettime(dword_t clock, addr_t tp) {
     STRACE("clock_gettime(%d, 0x%x)", clock, tp);
 
     struct timespec ts;
-    if (clock == CLOCK_PROCESS_CPUTIME_ID_) {
+    int cpu = cpu_clock_gettime((int_t) clock, &ts);
+    if (cpu < 0)
+        return cpu;
+    if (cpu == 0) {
+        // done
+    } else if (clock == CLOCK_PROCESS_CPUTIME_ID_) {
         // FIXME this is thread usage, not process usage
         struct rusage_ rusage = rusage_get_current();
         ts.tv_sec = rusage.utime.sec;
@@ -90,13 +165,23 @@ dword_t sys_clock_gettime(dword_t clock, addr_t tp) {
 
 dword_t sys_clock_getres(dword_t clock, addr_t res_addr) {
     STRACE("clock_getres(%d, %#x)", clock, res_addr);
-    clockid_t clock_id;
-    if (clockid_to_real(clock, &clock_id)) return _EINVAL;
-
     struct timespec res;
-    int err = clock_getres(clock_id, &res);
-    if (err < 0)
-        return errno_map();
+    struct timespec scratch;
+    int cpu = clock == CLOCK_PROCESS_CPUTIME_ID_ ? 0 : cpu_clock_gettime((int_t) clock, &scratch);
+    if (cpu < 0)
+        return cpu;
+    if (cpu == 0) {
+        res.tv_sec = 0; // as Linux: the CPU clocks have 1 ns resolution
+        res.tv_nsec = 1;
+    } else {
+        clockid_t clock_id;
+        if (clockid_to_real(clock, &clock_id)) return _EINVAL;
+        int err = clock_getres(clock_id, &res);
+        if (err < 0)
+            return errno_map();
+    }
+    if (res_addr == 0)
+        return 0;
     struct timespec_ t;
     t.sec = res.tv_sec;
     t.nsec = res.tv_nsec;

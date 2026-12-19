@@ -13,6 +13,10 @@
 #include <sys/mman.h>
 #include <sys/xattr.h>
 #include <sys/file.h>
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <sys/un.h>
+#endif
 #include <sys/statvfs.h>
 #include <poll.h>
 
@@ -359,6 +363,41 @@ int realfs_poll(struct fd *fd) {
 #if defined(__APPLE__)
     // this is the "WTF is apple smoking" section
 
+    // Darwin builds poll() on kqueue and reports POLLHUP for a socket when
+    // either direction is at EOF: after shutdown(SHUT_WR) on it, or the
+    // peer's shutdown(SHUT_RD). Linux reports it only when both are, or the
+    // peer is gone. Chromium makes its sandbox IPC socketpair one-way with
+    // exactly those two shutdowns, and its handler thread takes POLLHUP to
+    // mean the other side died: it quit at once, and every renderer request
+    // after that waited for ever. So ask about each direction on its own and
+    // keep POLLHUP only when both are shut. Darwin also drops POLLOUT next to
+    // POLLHUP, so take POLLOUT from the write-side answer. Only for AF_UNIX:
+    // a TCP socket whose peer has closed polls writable without EOF even
+    // after its own SHUT_RDWR, so this would lose a real hangup (xnet's
+    // failed connections are exactly that).
+    if (p.revents & POLLHUP) {
+        struct sockaddr_storage name;
+        socklen_t name_len = sizeof(name);
+        if (getsockname(fd->real_fd, (struct sockaddr *) &name, &name_len) == 0 &&
+                name.ss_family == AF_UNIX) {
+            struct pollfd r = {.fd = fd->real_fd, .events = p.events & (POLLIN | POLLPRI)};
+            struct pollfd w = {.fd = fd->real_fd, .events = POLLOUT};
+            if (r.events == 0 || poll(&r, 1, 0) < 0)
+                r.revents = 0;
+            if (poll(&w, 1, 0) < 0)
+                w.revents = 0;
+            bool rd_eof = r.revents & POLLHUP, wr_eof = w.revents & POLLHUP;
+            int revents = (r.revents & (POLLIN | POLLPRI | POLLERR)) | (w.revents & (POLLOUT | POLLERR));
+            if (wr_eof)
+                revents |= POLLOUT; // as Linux: a shut write side polls writable, and writes fail with EPIPE
+            if (rd_eof && wr_eof)
+                revents |= POLLHUP;
+            p.revents = revents & (p.events | POLLHUP | POLLERR);
+            if (p.revents == 0)
+                return 0;
+        }
+    }
+
     // https://github.com/apple/darwin-xnu/blob/a449c6a3b8014d9406c2ddbdc81795da24aa7443/bsd/kern/sys_generic.c#L1856
     if (p.revents & POLLHUP)
         p.revents |= POLLOUT;
@@ -632,8 +671,59 @@ int realfs_symlink(struct mount *mount, const char *target, const char *link) {
     return err;
 }
 
+#ifndef _WIN32
+// A socket node, which a guest AF_UNIX bind() makes at its path (the socket
+// itself is a host one under sock_tmp_prefix). Darwin lets only root mknod a
+// socket, so every such bind on a real-directory rootfs was EPERM (Chromium's
+// ProcessSingleton, Python's forkserver). A host socket bound there and
+// closed leaves the same node. It is bound from inside the parent directory,
+// so only the last component has to fit in sun_path.
+static int realfs_mknod_socket(struct mount *mount, const char *path, mode_t_ mode) {
+    const char *rel = fix_path(path);
+    const char *slash = strrchr(rel, '/');
+    const char *name = slash ? slash + 1 : rel;
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    if (strlen(name) >= sizeof(addr.sun_path))
+        return _ENAMETOOLONG;
+    strcpy(addr.sun_path, name);
+
+    int dir_fd = mount->root_fd;
+    if (slash != NULL) {
+        char dir[MAX_PATH];
+        size_t dir_len = (size_t) (slash - rel);
+        if (dir_len >= sizeof(dir))
+            return _ENAMETOOLONG;
+        memcpy(dir, rel, dir_len);
+        dir[dir_len] = '\0';
+        dir_fd = openat(mount->root_fd, dir_len ? dir : ".", O_RDONLY | O_DIRECTORY);
+        if (dir_fd < 0)
+            return errno_map();
+    }
+    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    int err = 0;
+    if (sock < 0) {
+        err = errno_map();
+    } else {
+        lock_fchdir(dir_fd);
+        if (bind(sock, (struct sockaddr *) &addr, sizeof(addr)) < 0)
+            err = errno_map();
+        unlock_fchdir();
+        close(sock);
+    }
+    if (err == 0)
+        fchmodat(dir_fd, name, mode & 07777 & ~S_IFMT, 0);
+    if (dir_fd != mount->root_fd)
+        close(dir_fd);
+    return err;
+}
+#endif
+
 int realfs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev_t_ UNUSED(dev)) {
     int err;
+#ifndef _WIN32
+    if (S_ISSOCK(mode))
+        return realfs_mknod_socket(mount, path, mode);
+#endif
     if (S_ISFIFO(mode)) {
         lock_fchdir(mount->root_fd);
         err = mkfifo(fix_path(path), mode & ~S_IFMT);

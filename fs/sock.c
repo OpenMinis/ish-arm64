@@ -829,7 +829,7 @@ int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
 }
 
 static void fill_cred(struct ucred_ *cred) {
-    cred->pid = current->pid;
+    cred->pid = current->tgid; // Linux's ucred.pid is the process, not the thread
     cred->uid = current->euid;
     cred->gid = current->egid;
 }
@@ -1192,6 +1192,9 @@ int_t sys_socketpair(dword_t domain, dword_t type, dword_t protocol, addr_t sock
         lock(&peer_lock);
         sock1->socket.unix_peer = sock2;
         sock2->socket.unix_peer = sock1;
+        // SO_PEERCRED on either end names the process that made the pair
+        fill_cred(&sock1->socket.unix_cred);
+        fill_cred(&sock2->socket.unix_cred);
         unlock(&peer_lock);
     }
     if (sock1 != NULL)
@@ -1574,6 +1577,18 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     if (user_read(value_addr, value, value_len))
         return _EFAULT;
 
+    // SO_PASSCRED: kept by ish (Darwin has no per-message credentials), and
+    // used by sendmsg/recvmsg on local sockets. Crashpad, Chromium's crash
+    // handler, sets it on its socketpair and stops at once if it fails.
+    if (level == SOL_SOCKET_ && option == SO_PASSCRED_) {
+        if (value_len < sizeof(int32_t))
+            return _EINVAL;
+        int32_t on;
+        memcpy(&on, value, sizeof(on));
+        sock->socket.unix_passcred = on != 0;
+        return 0;
+    }
+
     // A netlink fd is a host socketpair: buffer sizes and SOL_NETLINK
     // options (iproute2 sets SO_SNDBUF/SO_RCVBUF and gives up if they fail)
     // mean nothing to it, so they are accepted and dropped. The receive
@@ -1712,6 +1727,12 @@ int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
             *value_p = sock->socket.type;
         else if (option == SO_PROTOCOL_)
             *value_p = sock->socket.protocol;
+    } else if (level == SOL_SOCKET_ && option == SO_PASSCRED_) {
+        if (value_len < sizeof(int32_t))
+            return _EINVAL;
+        int32_t on = sock->socket.unix_passcred;
+        memcpy(value, &on, sizeof(on));
+        value_len = sizeof(on);
     } else if (level == SOL_SOCKET_ && option == SO_PEERCRED_) {
         struct ucred_ *cred = (struct ucred_ *) value;
         if (value_len != sizeof(*cred))
@@ -1924,19 +1945,37 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
 
     struct scm *scm = NULL;
     char real_msg_control[CMSG_SPACE(sizeof(int))]; // only used if actually sending an fd
-    if (sock->socket.domain == AF_LOCAL_ && msg_control != NULL && msg_fake.msg_controllen >= sizeof(struct cmsghdr_)) {
-        // figure out how many file descriptors we're sending. Each message
-        // must fit what is left of the buffer (Linux's CMSG_OK), and each fd
-        // must be open, or nothing is sent.
-        uint8_t *mhdr_end = msg_control + msg_fake.msg_controllen;
+    if (sock->socket.domain == AF_LOCAL_) {
+        // figure out how many file descriptors we're sending, and whether
+        // credentials were given. Each message must fit what is left of the
+        // buffer (Linux's CMSG_OK), and each fd must be open, or nothing is
+        // sent.
+        uint8_t *mhdr_end = msg_control != NULL && msg_fake.msg_controllen >= sizeof(struct cmsghdr_)
+                ? msg_control + msg_fake.msg_controllen : NULL;
         unsigned num_fds = 0;
+        bool explicit_cred = false;
+        struct ucred_ cred;
         struct cmsghdr_ *cmsg;
-        for (cmsg = (void *) msg_control; cmsg != NULL; cmsg = CMSG_NXTHDR_(cmsg, mhdr_end)) {
+        for (cmsg = mhdr_end ? (void *) msg_control : NULL; cmsg != NULL; cmsg = CMSG_NXTHDR_(cmsg, mhdr_end)) {
             err = _EINVAL;
             if (cmsg->len < sizeof(struct cmsghdr_) || cmsg->len > (size_t) (mhdr_end - (uint8_t *) cmsg))
                 goto out_free_iov;
             if (cmsg->level != SOL_SOCKET_)
                 continue;
+            if (cmsg->type == SCM_CREDENTIALS_) {
+                // as Linux's __scm_creds: exactly a struct ucred, naming the
+                // caller (its tgid and one of its uids and gids) unless root
+                if (cmsg->len != sizeof(struct cmsghdr_) + sizeof(struct ucred_))
+                    goto out_free_iov;
+                memcpy(&cred, cmsg->data, sizeof(cred));
+                err = _EPERM;
+                if (current->euid != 0 && (cred.pid != current->tgid ||
+                        (cred.uid != current->uid && cred.uid != current->euid && cred.uid != current->suid) ||
+                        (cred.gid != current->gid && cred.gid != current->egid && cred.gid != current->sgid)))
+                    goto out_free_iov;
+                explicit_cred = true;
+                continue;
+            }
             if (cmsg->type != SCM_RIGHTS_)
                 goto out_free_iov;
             fd_t *fds = (void *) cmsg->data;
@@ -1951,7 +1990,17 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
         if (num_fds > 253) // *magic*
             goto out_free_iov;
 
-        if (num_fds > 0) {
+        // as Linux's unix_maybe_add_creds: a message carries the sender's
+        // credentials when it gave them, or when either end set SO_PASSCRED
+        bool want_cred = explicit_cred || sock->socket.unix_passcred;
+        if (!want_cred) {
+            lock(&peer_lock);
+            struct fd *peer = sock->socket.unix_peer;
+            want_cred = peer != NULL && peer->socket.unix_passcred;
+            unlock(&peer_lock);
+        }
+
+        if (num_fds > 0 || want_cred) {
             // send one (1) real fd and put the rest in a struct scm
             static int real_fd = -1;
             if (real_fd == -1) {
@@ -1970,9 +2019,14 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
             scm = malloc(sizeof(struct scm) + num_fds * sizeof(struct fd *));
             list_init(&scm->queue);
             scm->num_fds = num_fds;
+            scm->has_cred = want_cred;
+            if (explicit_cred)
+                scm->cred = cred;
+            else
+                fill_cred(&scm->cred);
             unsigned fd_i = 0;
-            for (cmsg = (void *) msg_control; cmsg != NULL; cmsg = CMSG_NXTHDR_(cmsg, mhdr_end)) {
-                if (cmsg->level != SOL_SOCKET_)
+            for (cmsg = mhdr_end ? (void *) msg_control : NULL; cmsg != NULL; cmsg = CMSG_NXTHDR_(cmsg, mhdr_end)) {
+                if (cmsg->level != SOL_SOCKET_ || cmsg->type != SCM_RIGHTS_)
                     continue;
                 fd_t *fds = (void *) cmsg->data;
                 for (unsigned i = 0; i < (unsigned) ((cmsg->len - sizeof(struct cmsghdr_)) / sizeof(fd_t)); i++) {
@@ -1985,13 +2039,22 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
             struct fd *peer = sock->socket.unix_peer;
             if (peer == NULL) {
                 unlock(&peer_lock);
-                err = _EPIPE;
-                goto out_free_scm;
+                if (num_fds > 0) {
+                    err = _EPIPE;
+                    goto out_free_scm;
+                }
+                // credentials alone, on a socket with no peer to queue them
+                // on (an unconnected datagram socket): the data goes without
+                scm_free(scm);
+                scm = NULL;
+                msg.msg_control = NULL;
+                msg.msg_controllen = 0;
+            } else {
+                lock(&peer->lock);
+                list_add_tail(&peer->socket.unix_scm, &scm->queue);
+                unlock(&peer->lock);
+                unlock(&peer_lock);
             }
-            lock(&peer->lock);
-            list_add_tail(&peer->socket.unix_scm, &scm->queue);
-            unlock(&peer->lock);
-            unlock(&peer_lock);
         }
     }
 
@@ -2244,56 +2307,104 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
             return err;
     }
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    struct scm *scm = NULL;
     if (sock->socket.domain == AF_LOCAL_ && cmsg != NULL &&
             cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
         int dummy_fd = ((int *) CMSG_DATA(cmsg))[0];
         close(dummy_fd);
 
         lock(&sock->lock);
-        assert(!list_empty(&sock->socket.unix_scm));
-        struct scm *scm = list_first_entry(&sock->socket.unix_scm, struct scm, queue);
-        list_remove(&scm->queue);
+        // empty only if a placeholder's message was read some other way
+        // (read() drops the control data): better no fds than a crash
+        if (!list_empty(&sock->socket.unix_scm)) {
+            scm = list_first_entry(&sock->socket.unix_scm, struct scm, queue);
+            list_remove(&scm->queue);
+        }
         unlock(&sock->lock);
 
         if (res < 0) {
-            scm_free(scm);
+            if (scm != NULL)
+                scm_free(scm);
             return err;
         }
-
-        // as Linux's scm_detach_fds: as many fds as the guest's buffer has
-        // room for after the header, the rest closed and MSG_CTRUNC set;
-        // msg_controllen is the space the message takes, up to the buffer
-        unsigned fit = 0;
-        if (msg_fake.msg_control != 0 && guest_controllen >= sizeof(struct cmsghdr_))
-            fit = (unsigned) ((guest_controllen - sizeof(struct cmsghdr_)) / sizeof(fd_t));
-        if (fit > scm->num_fds)
-            fit = scm->num_fds;
-        if (fit < scm->num_fds)
-            cmsg_flags |= MSG_CTRUNC_;
-        if (fit > 0) {
-            uint8_t msg_control[sizeof(struct cmsghdr_) + fit * sizeof(fd_t)] __attribute__((aligned(8)));
-            struct cmsghdr_ *cmsg = (void *) msg_control;
-            cmsg->len = sizeof(msg_control);
-            cmsg->level = SOL_SOCKET_;
-            cmsg->type = SCM_RIGHTS_;
-            fd_t *fds = (void *) cmsg->data;
-            int install_flags = (flags & MSG_CMSG_CLOEXEC_) ? O_CLOEXEC_ : 0;
-            for (unsigned i = 0; i < fit; i++) {
-                fds[i] = f_install(scm->fds[i], install_flags);
-                STRACE(" receiving fd %d", fds[i]);
+    }
+    if (sock->socket.domain == AF_LOCAL_ && res >= 0 && (scm != NULL || sock->socket.unix_passcred)) {
+        // as Linux's scm_recv: SCM_CREDENTIALS first if this end set
+        // SO_PASSCRED (a message sent without any says pid 0, the overflow
+        // uid and gid), then as many fds as the rest of the guest's buffer
+        // has room for after a header (scm_detach_fds), the others closed;
+        // what does not fit sets MSG_CTRUNC. msg_controllen is the space
+        // used, up to the buffer.
+        size_t used = 0;
+        bool have_buf = msg_fake.msg_control != 0;
+        if (sock->socket.unix_passcred) {
+            struct ucred_ cred = {.pid = 0, .uid = 65534, .gid = 65534};
+            if (scm != NULL && scm->has_cred) {
+                cred = scm->cred;
+            } else {
+                // Data written with write()/send() comes without an scm:
+                // those paths go round sendmsg. Linux gives the writer's
+                // credentials; the peer's, from when the pair was made, are
+                // the nearest ish knows.
+                lock(&peer_lock);
+                if (sock->socket.unix_peer != NULL)
+                    cred = sock->socket.unix_peer->socket.unix_cred;
+                unlock(&peer_lock);
             }
-            // the installed ones belong to the table now; scm_free closes the rest
-            memmove(scm->fds, scm->fds + fit, (scm->num_fds - fit) * sizeof(scm->fds[0]));
-            scm->num_fds -= fit;
-            size_t space = CMSG_ALIGN_(sizeof(msg_control));
-            msg_fake.msg_controllen = space < guest_controllen ? (uint_t) space : guest_controllen;
-            if (user_write(msg_fake.msg_control, cmsg, cmsg->len)) {
-                scm_free(scm);
-                return _EFAULT;
+            uint8_t cred_msg[sizeof(struct cmsghdr_) + sizeof(struct ucred_)] __attribute__((aligned(8)));
+            struct cmsghdr_ *c = (void *) cred_msg;
+            c->len = sizeof(cred_msg);
+            c->level = SOL_SOCKET_;
+            c->type = SCM_CREDENTIALS_;
+            memcpy(c->data, &cred, sizeof(cred));
+            if (have_buf && guest_controllen >= sizeof(cred_msg)) {
+                if (user_write(msg_fake.msg_control, cred_msg, sizeof(cred_msg))) {
+                    if (scm != NULL)
+                        scm_free(scm);
+                    return _EFAULT;
+                }
+                used = CMSG_ALIGN_(sizeof(cred_msg));
+                if (used > guest_controllen)
+                    used = guest_controllen;
+            } else {
+                cmsg_flags |= MSG_CTRUNC_;
             }
         }
-        scm_free(scm);
+        if (scm != NULL && scm->num_fds > 0) {
+            unsigned fit = 0;
+            if (have_buf && guest_controllen >= used + sizeof(struct cmsghdr_))
+                fit = (unsigned) ((guest_controllen - used - sizeof(struct cmsghdr_)) / sizeof(fd_t));
+            if (fit > scm->num_fds)
+                fit = scm->num_fds;
+            if (fit < scm->num_fds)
+                cmsg_flags |= MSG_CTRUNC_;
+            if (fit > 0) {
+                uint8_t msg_control[sizeof(struct cmsghdr_) + fit * sizeof(fd_t)] __attribute__((aligned(8)));
+                struct cmsghdr_ *c = (void *) msg_control;
+                c->len = sizeof(msg_control);
+                c->level = SOL_SOCKET_;
+                c->type = SCM_RIGHTS_;
+                fd_t *fds = (void *) c->data;
+                int install_flags = (flags & MSG_CMSG_CLOEXEC_) ? O_CLOEXEC_ : 0;
+                for (unsigned i = 0; i < fit; i++) {
+                    fds[i] = f_install(scm->fds[i], install_flags);
+                    STRACE(" receiving fd %d", fds[i]);
+                }
+                // the installed ones belong to the table now; scm_free closes the rest
+                memmove(scm->fds, scm->fds + fit, (scm->num_fds - fit) * sizeof(scm->fds[0]));
+                scm->num_fds -= fit;
+                if (user_write(msg_fake.msg_control + used, c, c->len)) {
+                    scm_free(scm);
+                    return _EFAULT;
+                }
+                size_t space = CMSG_ALIGN_(sizeof(msg_control));
+                used += space < guest_controllen - used ? space : guest_controllen - used;
+            }
+        }
+        msg_fake.msg_controllen = (uint_t) used;
     }
+    if (scm != NULL)
+        scm_free(scm);
 
     // by now the iovecs and scm have been freed so we can return
     if (res < 0)

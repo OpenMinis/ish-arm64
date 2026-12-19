@@ -8,6 +8,7 @@
 #include "kernel/fs.h"
 #include "kernel/vdso.h"
 #include "util/sync.h"
+#include "fs/path.h"
 
 static void proc_pid_getname(struct proc_entry *entry, char *buf) {
     sprintf(buf, "%d", entry->pid);
@@ -381,6 +382,73 @@ static int proc_pid_fd_readlink(struct proc_entry *entry, char *buf) {
     return err;
 }
 
+// The open file a path names when its last component is a /proc/<pid>/fd/N
+// (or /proc/<pid>/task/<tid>/fd/N) link, reached directly or through links
+// such as /dev/stdin, whose target has no path of its own: a pipe, socket,
+// eventfd and the like, listed as unknown:[...]. Linux follows these magic
+// links to the file itself; iSH followed their text, so stat and open of
+// /proc/self/fd/0 on a pipe were ENOENT (Chromium's sandbox ProcUtil CHECKs
+// fstatat of every /proc/self/fd entry, and bash's <(...) opens /dev/fd/N).
+// NULL when the path is anything else, or when the target has a real path,
+// which the normal walk already follows. A retained fd otherwise.
+struct fd *proc_magic_fd(struct fd *at, const char *path_raw) {
+    char path[MAX_PATH];
+    if (path_normalize(at, path_raw, path, N_SYMLINK_NOFOLLOW) < 0)
+        return NULL;
+    for (int hops = 0; hops < 8; hops++) {
+        char trimmed[MAX_PATH];
+        strcpy(trimmed, path);
+        struct mount *mount = find_mount_and_trim_path(trimmed);
+        if (mount->fs == &procfs) {
+            mount_release(mount);
+            int pid, tid, fd_no, len = 0;
+            if (!(sscanf(trimmed, "/%d/fd/%d%n", &pid, &fd_no, &len) == 2 && trimmed[len] == '\0') &&
+                    !(sscanf(trimmed, "/%d/task/%d/fd/%d%n", &pid, &tid, &fd_no, &len) == 3 && trimmed[len] == '\0'))
+                return NULL;
+            struct proc_entry entry = {.pid = pid, .fd = fd_no};
+            struct task *task = proc_get_task(&entry);
+            if (task == NULL)
+                return NULL;
+            lock(&task->files->lock);
+            struct fd *fd = fdtable_get(task->files, fd_no);
+            if (fd != NULL)
+                fd = fd_retain(fd);
+            unlock(&task->files->lock);
+            proc_put_task(task);
+            if (fd == NULL)
+                return NULL;
+            char target[MAX_PATH];
+            if (generic_getpath(fd, target) >= 0 && target[0] == '/') {
+                fd_close(fd);
+                return NULL;
+            }
+            return fd;
+        }
+        // another link on the way (/dev/stdin -> /proc/self/fd/0)
+        char target[MAX_PATH];
+        int n = mount->fs->readlink ? mount->fs->readlink(mount, trimmed, target, sizeof(target) - 1) : _EINVAL;
+        mount_release(mount);
+        if (n < 0)
+            return NULL;
+        target[n] = '\0';
+        char next[MAX_PATH];
+        if (target[0] == '/') {
+            strcpy(next, target);
+        } else {
+            char *slash = strrchr(path, '/');
+            size_t dir_len = slash ? (size_t) (slash - path) : 0;
+            if (dir_len + 1 + strlen(target) + 1 > sizeof(next))
+                return NULL;
+            memcpy(next, path, dir_len);
+            next[dir_len] = '/';
+            strcpy(next + dir_len + 1, target);
+        }
+        if (path_normalize(AT_PWD, next, path, N_SYMLINK_NOFOLLOW) < 0)
+            return NULL;
+    }
+    return NULL;
+}
+
 // /proc/<pid>/fdinfo/<n>: the position, the open flags (O_CLOEXEC included
 // when the descriptor has it), the mount ID that /proc/<pid>/mountinfo lists
 // and the inode, as Linux writes them.
@@ -451,6 +519,18 @@ static bool proc_pid_task_readdir(struct proc_entry *entry, unsigned long *index
     return !(*index)++;
 }
 
+// 2 + the number of threads, as Linux (sandbox::ThreadHelpers::
+// IsSingleThreaded counts them this way)
+static unsigned proc_pid_task_nlink(struct task *task) {
+    unsigned n = 0;
+    if (task != NULL && task->group != NULL) {
+        struct task *t;
+        list_for_each_entry(&task->group->threads, t, group_links)
+            n++;
+    }
+    return 2 + (n ? n : 1);
+}
+
 static int proc_pid_cwd_readlink(struct proc_entry *entry, char *buf) {
     struct task *task = proc_get_task(entry);
     if (task == NULL)
@@ -475,7 +555,7 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     {"mountinfo", .show = proc_show_mountinfo},
     {"stat", .show = proc_pid_stat_show},
     {"statm", .show = proc_pid_statm_show},
-    {"task", S_IFDIR, .readdir = proc_pid_task_readdir},
+    {"task", S_IFDIR, .readdir = proc_pid_task_readdir, .nlink = proc_pid_task_nlink},
 });
 
 struct proc_dir_entry proc_pid = {NULL, S_IFDIR,
