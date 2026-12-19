@@ -240,8 +240,46 @@ static void bad_input(void) {
     close(sv[1]);
 }
 
+// a name buffer on a connected stream socket: Linux writes no address and
+// says 0 (ish decoded the untouched buffer and failed with EINVAL, so
+// Python's socket.recv_fds, which always passes one, never worked)
+static void name_buffer(void) {
+    int sv[2], p[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    pipe(p);
+    send_fds(sv[0], &p[1], 1, 0);
+    char b[8], name[128];
+    struct iovec iov = { b, sizeof b };
+    union { struct cmsghdr c; char buf[64]; } u;
+    struct msghdr mh = { .msg_name = name, .msg_namelen = sizeof name, .msg_iov = &iov, .msg_iovlen = 1,
+                         .msg_control = u.buf, .msg_controllen = CMSG_LEN(4 * sizeof(int)) };
+    memset(name, 0x5a, sizeof name);
+    errno = 0;
+    ssize_t n = recvmsg(sv[1], &mh, 0);
+    CHECK(n == 1, "recvmsg with a name buffer: %zd errno %d", n, errno);
+    CHECK(mh.msg_namelen == 0, "msg_namelen %u, want 0", (unsigned) mh.msg_namelen);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
+    CHECK(c != NULL && c->cmsg_type == SCM_RIGHTS, "no fd with a name buffer");
+    if (c != NULL) {
+        int fd;
+        memcpy(&fd, CMSG_DATA(c), sizeof fd);
+        CHECK(same_pipe(fd, p[0]), "the fd is not the pipe");
+        close(fd);
+    }
+    write(sv[0], "y", 1);
+    socklen_t len = sizeof name;
+    errno = 0;
+    n = recvfrom(sv[1], b, sizeof b, 0, (void *) name, &len);
+    CHECK(n == 1 && len == 0, "recvfrom with an address buffer: %zd errno %d len %u", n, errno, (unsigned) len);
+    close(p[0]);
+    close(p[1]);
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(void) {
     issue_637();
+    name_buffer();
     three_in_one();
     three_messages();
     datagram();

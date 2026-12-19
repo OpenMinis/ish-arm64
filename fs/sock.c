@@ -744,6 +744,12 @@ static int sockaddr_read(addr_t sockaddr_addr, void *sockaddr, uint_t *sockaddr_
 }
 
 static int sockaddr_write(addr_t sockaddr_addr, void *sockaddr, uint_t buffer_len, uint_t *sockaddr_len) {
+    // no address: recvmsg/recvfrom on a connected stream socket, where
+    // Darwin leaves the buffer as it was and says 0. Linux says 0 too; the
+    // buffer used to be decoded anyway and its stale family was EINVAL
+    // (Python's socket.recv_fds, which always passes a name buffer)
+    if (*sockaddr_len == 0)
+        return 0;
     struct sockaddr *real_addr = sockaddr;
     struct sockaddr_ *fake_addr = sockaddr;
     fake_addr->family = sock_family_from_real(real_addr->sa_family);
