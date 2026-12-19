@@ -943,6 +943,7 @@ void state_dump_init(void); // kernel/state_dump.c
 
 #ifdef _WIN32
 #include "kernel/serve.h"
+#include "kernel/minis_guard.h"
 #endif
 
 int main(int argc, char *const argv[]) {
@@ -1169,6 +1170,10 @@ int main(int argc, char *const argv[]) {
     test_guard_install();
     test_restat_install();
 #ifdef _WIN32
+    // Minis's own delete guard (kernel/minis_guard.c); a test guard wins.
+    // Nothing is printed: ish.exe's stderr is the command's output.
+    if (getenv("ISH_TEST_GUARD") == NULL)
+        minis_guard_install();
     if (ish_serve_mode)
         serve_main();
 #endif
