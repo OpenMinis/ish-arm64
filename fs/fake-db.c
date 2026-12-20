@@ -177,6 +177,15 @@ void db_exec_reset(struct fakefs_db *fs, sqlite3_stmt *stmt) {
 static _Thread_local int db_lock_depth;
 int db_lock_depth_current(void) { return db_lock_depth; }
 
+// ISH_SYSCALL_TIMES lives in libish (kernel/sctimes.c), and the iOS File
+// Provider extension links libfakefs without it: these weak stand-ins keep the
+// spans below off there. Wherever libish is linked its definitions win (the
+// kernel's references to sctimes_task_exit pull sctimes.o in).
+__attribute__((weak)) int sctimes_on = 0;
+__attribute__((weak)) bool sctimes_init(void) { return false; }
+__attribute__((weak)) void sctimes_begin(struct sct_mark *UNUSED(m)) {}
+__attribute__((weak)) void sctimes_end(const struct sct_mark *UNUSED(m), unsigned UNUSED(nr)) {}
+
 // The spans of ISH_SYSCALL_TIMES: waiting for the mutex, BEGIN, COMMIT
 #define SCT_SPAN(nr, stmt) do { \
         struct sct_mark _m; \
