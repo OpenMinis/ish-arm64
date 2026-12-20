@@ -4,6 +4,10 @@
 #include "fs/stat.h"
 #include "misc.h"
 
+// Named in proc_dir_entry.nlink below; without this the first mention would
+// be inside a parameter list, a type of its own that no caller can pass.
+struct task;
+
 struct proc_entry {
     struct proc_dir_entry *meta;
     unsigned long index;
