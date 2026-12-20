@@ -1,6 +1,15 @@
 #ifndef MISC_H
 #define MISC_H
 
+// The 64-bit guests share the kernel's 64-bit layouts (addr_t, stack_t, the
+// signal frame...). meson passes -DGUEST_64BIT=1 with -DGUEST_ARM64/X86_64;
+// builds that name only the guest (the iOS app targets' Xcode settings,
+// Minis's deps/ish) get it here, or the app's own sources would see 32-bit
+// layouts of the structs libish shares with them.
+#if (defined(GUEST_ARM64) || defined(GUEST_X86_64)) && !defined(GUEST_64BIT)
+#define GUEST_64BIT 1
+#endif
+
 #ifdef __KERNEL__
 #include <linux/types.h>
 #else
