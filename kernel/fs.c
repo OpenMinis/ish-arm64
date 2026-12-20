@@ -1,4 +1,5 @@
 #include "debug.h"
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include "kernel/calls.h"
@@ -10,6 +11,7 @@
 #include "fs/path.h"
 #include "fs/dev.h"
 #include "fs/real.h"
+#include "fs/xattr.h"
 
 static struct fd *at_fd(fd_t f) {
     if (f == AT_FDCWD_)
@@ -152,8 +154,12 @@ dword_t sys_unlink(addr_t path_addr) {
     return sys_unlinkat(AT_FDCWD_, path_addr, 0);
 }
 
+#define RENAME_NOREPLACE_ 1
 dword_t sys_renameat2(fd_t src_at_f, addr_t src_addr, fd_t dst_at_f, addr_t dst_addr, int_t flags) {
-    if (flags != 0)
+    // RENAME_NOREPLACE is kept; RENAME_EXCHANGE and RENAME_WHITEOUT are not
+    // (EINVAL, which callers such as Go's x/sys users take as "unsupported"
+    // and fall back from).
+    if (flags & ~RENAME_NOREPLACE_)
         return _EINVAL;
     char src[MAX_PATH];
     if (user_read_string(src_addr, src, sizeof(src)))
@@ -168,7 +174,7 @@ dword_t sys_renameat2(fd_t src_at_f, addr_t src_addr, fd_t dst_at_f, addr_t dst_
     struct fd *dst_at = at_fd(dst_at_f);
     if (dst_at == NULL)
         return _EBADF;
-    return generic_renameat(src_at, src, dst_at, dst);
+    return generic_renameat2(src_at, src, dst_at, dst, flags & RENAME_NOREPLACE_);
 }
 
 dword_t sys_renameat(fd_t src_at_f, addr_t src_addr, fd_t dst_at_f, addr_t dst_addr) {
@@ -1532,9 +1538,379 @@ dword_t sys_copy_file_range(fd_t in_fd, addr_t in_off_addr, fd_t out_fd,
     return total;
 }
 
-dword_t sys_xattr_stub(addr_t UNUSED(path_addr), addr_t UNUSED(name_addr),
-        addr_t UNUSED(value_addr), dword_t UNUSED(size), dword_t UNUSED(flags)) {
+// [xattr] Extended attribute syscalls (setxattr ... fremovexattr), backed by
+// the kernel's own store (fs/xattr.c). They used to answer EOPNOTSUPP, and
+// programs that clear a secret file's POSIX ACL and then require getxattr to
+// say ENODATA (asc's web session cache) failed closed.
+//
+// Namespaces as on Linux: user.* (regular files and directories, read/write
+// permission on the file), trusted.* (root only; hidden from others'
+// listxattr), security.*, and of system.* only the two POSIX ACL names; any
+// other name is EOPNOTSUPP. A POSIX ACL is checked for its format; setting an
+// access ACL updates the file's mode bits as Linux does, and an ACL of the
+// three base entries only is not kept (it is the mode). The named entries of
+// an ACL are stored but not enforced on access.
+struct xattr_target {
+    struct mount *mount;
+    char path[MAX_PATH];
+    struct fd *fd;
+    bool release_mount;
+    bool close_fd;
+    struct statbuf stat;
+};
+
+static void xattr_target_release(struct xattr_target *t) {
+    if (t->release_mount)
+        mount_release(t->mount);
+    if (t->close_fd)
+        fd_close(t->fd);
+}
+
+static int xattr_target_path(addr_t path_addr, bool follow, struct xattr_target *t) {
+    char raw[MAX_PATH];
+    if (user_read_string(path_addr, raw, sizeof(raw)))
+        return _EFAULT;
+    if (follow) {
+        extern struct fd *proc_magic_fd(struct fd *at, const char *path_raw);
+        struct fd *fd = proc_magic_fd(AT_PWD, raw);
+        if (fd != NULL) {
+            t->fd = fd;
+            t->close_fd = true;
+            t->mount = fd->mount;
+            int err = fd->mount->fs->fstat(fd, &t->stat);
+            if (err < 0)
+                xattr_target_release(t);
+            return err;
+        }
+    }
+    int err = path_normalize(AT_PWD, raw, t->path, follow ? N_SYMLINK_FOLLOW : N_SYMLINK_NOFOLLOW);
+    if (err < 0)
+        return err;
+    t->mount = find_mount_and_trim_path(t->path);
+    t->release_mount = true;
+    err = t->mount->fs->stat(t->mount, t->path, &t->stat);
+    if (err < 0)
+        xattr_target_release(t);
+    return err;
+}
+
+static int xattr_target_fd(fd_t f, struct xattr_target *t) {
+    struct fd *fd = f_get(f);
+    if (fd == NULL)
+        return _EBADF;
+    if (fd->mount == NULL || fd->mount->fs->fstat == NULL)
+        return _ENOTSUP;
+    t->fd = fd;
+    t->mount = fd->mount;
+    return fd->mount->fs->fstat(fd, &t->stat);
+}
+
+#define XATTR_ACL_ACCESS "system.posix_acl_access"
+#define XATTR_ACL_DEFAULT "system.posix_acl_default"
+
+enum xattr_ns { XATTR_NS_USER, XATTR_NS_TRUSTED, XATTR_NS_SECURITY, XATTR_NS_ACL };
+
+// Reads and classifies the name. Too long or empty: ERANGE; a bare prefix:
+// EINVAL; an unknown namespace: EOPNOTSUPP.
+static int xattr_read_name(addr_t name_addr, char *name, enum xattr_ns *ns) {
+    if (user_read_string(name_addr, name, XATTR_NAME_MAX_ + 1))
+        return _EFAULT;
+    if (memchr(name, '\0', XATTR_NAME_MAX_ + 1) == NULL || name[0] == '\0')
+        return _ERANGE;
+    static const struct { const char *prefix; enum xattr_ns ns; } spaces[] = {
+        {"user.", XATTR_NS_USER}, {"trusted.", XATTR_NS_TRUSTED}, {"security.", XATTR_NS_SECURITY},
+    };
+    for (size_t i = 0; i < sizeof(spaces) / sizeof(spaces[0]); i++) {
+        size_t n = strlen(spaces[i].prefix);
+        if (strncmp(name, spaces[i].prefix, n) == 0) {
+            if (name[n] == '\0')
+                return _EINVAL;
+            *ns = spaces[i].ns;
+            return 0;
+        }
+    }
+    if (strcmp(name, XATTR_ACL_ACCESS) == 0 || strcmp(name, XATTR_ACL_DEFAULT) == 0) {
+        *ns = XATTR_NS_ACL;
+        return 0;
+    }
     return _ENOTSUP;
+}
+
+static bool xattr_in_group(uid_t_ gid) {
+    if (current->egid == gid)
+        return true;
+    for (unsigned i = 0; i < current->ngroups; i++)
+        if (current->groups[i] == gid)
+            return true;
+    return false;
+}
+
+// want: 4 read, 2 write, as in the mode bits.
+static bool xattr_may(const struct statbuf *st, unsigned want) {
+    if (superuser())
+        return true;
+    unsigned bits = st->mode;
+    if (current->euid == st->uid)
+        bits >>= 6;
+    else if (xattr_in_group(st->gid))
+        bits >>= 3;
+    return (bits & want) == want;
+}
+
+// Linux's xattr_permission. Reading a name the file cannot carry is ENODATA,
+// writing it EPERM.
+static int xattr_permission(const struct xattr_target *t, enum xattr_ns ns, const char *name, bool write) {
+    if (write && (t->mount->flags & MS_READONLY_))
+        return _EROFS;
+    switch (ns) {
+        case XATTR_NS_TRUSTED:
+            if (!superuser())
+                return write ? _EPERM : _ENODATA;
+            return 0;
+        case XATTR_NS_USER:
+            if (!S_ISREG(t->stat.mode) && !S_ISDIR(t->stat.mode))
+                return write ? _EPERM : _ENODATA;
+            if (!xattr_may(&t->stat, write ? 2 : 4))
+                return _EACCES;
+            return 0;
+        case XATTR_NS_ACL:
+            if (strcmp(name, XATTR_ACL_DEFAULT) == 0 && !S_ISDIR(t->stat.mode))
+                return write ? _EACCES : _ENODATA;
+            if (write && !superuser() && current->euid != t->stat.uid)
+                return _EPERM;
+            return 0;
+        case XATTR_NS_SECURITY:
+            if (write && !superuser() && current->euid != t->stat.uid)
+                return _EPERM;
+            return 0;
+    }
+    return 0;
+}
+
+// POSIX ACL xattr format (linux/posix_acl_xattr.h): a 4-byte version 2
+// header, then 8-byte entries {u16 tag, u16 perm, u32 id}.
+#define ACL_USER_OBJ_ 0x01
+#define ACL_USER_ 0x02
+#define ACL_GROUP_OBJ_ 0x04
+#define ACL_GROUP_ 0x08
+#define ACL_MASK_ 0x10
+#define ACL_OTHER_ 0x20
+
+// Checks the ACL; for an access ACL, *mode_out gets the mode bits it implies
+// and *extended whether it says more than the mode does.
+static int xattr_acl_parse(const char *value, size_t size, bool access, mode_t_ mode, mode_t_ *mode_out, bool *extended) {
+    if (size < 4 || (size - 4) % 8 != 0)
+        return _EINVAL;
+    uint32_t version;
+    memcpy(&version, value, 4);
+    if (version != 2)
+        return _EINVAL;
+    size_t count = (size - 4) / 8;
+    int user_obj = -1, group_obj = -1, mask = -1, other = -1;
+    bool named = false;
+    for (size_t i = 0; i < count; i++) {
+        uint16_t tag, perm;
+        memcpy(&tag, value + 4 + i * 8, 2);
+        memcpy(&perm, value + 4 + i * 8 + 2, 2);
+        if (perm & ~7)
+            return _EINVAL;
+        switch (tag) {
+            case ACL_USER_OBJ_: if (user_obj >= 0) return _EINVAL; user_obj = perm; break;
+            case ACL_GROUP_OBJ_: if (group_obj >= 0) return _EINVAL; group_obj = perm; break;
+            case ACL_MASK_: if (mask >= 0) return _EINVAL; mask = perm; break;
+            case ACL_OTHER_: if (other >= 0) return _EINVAL; other = perm; break;
+            case ACL_USER_: case ACL_GROUP_: named = true; break;
+            default: return _EINVAL;
+        }
+    }
+    // An empty default ACL is allowed (it removes it); anything else needs
+    // the three base entries, and named entries need a mask.
+    if (count == 0 && !access)
+        return 0;
+    if (user_obj < 0 || group_obj < 0 || other < 0 || (named && mask < 0))
+        return _EINVAL;
+    *extended = named || mask >= 0;
+    if (access) {
+        int group_bits = mask >= 0 ? mask : group_obj;
+        *mode_out = (mode & ~0777) | (user_obj << 6) | (group_bits << 3) | other;
+    }
+    return 0;
+}
+
+static int xattr_set_mode(struct xattr_target *t, mode_t_ mode) {
+    struct attr attr = make_attr(mode, mode & ~S_IFMT);
+    if (t->fd != NULL)
+        return generic_fsetattr(t->fd, attr);
+    if (t->mount->fs->setattr == NULL)
+        return _EPERM;
+    int err = t->mount->fs->setattr(t->mount, t->path, attr);
+    if (err >= 0)
+        path_cache_invalidate();
+    return err;
+}
+
+static dword_t xattr_set(struct xattr_target *t, addr_t name_addr, addr_t value_addr, dword_t size, dword_t flags) {
+    char name[XATTR_NAME_MAX_ + 1];
+    enum xattr_ns ns;
+    int err;
+    if (flags & ~(XATTR_CREATE_ | XATTR_REPLACE_))
+        return _EINVAL;
+    if ((err = xattr_read_name(name_addr, name, &ns)) < 0)
+        return err;
+    if (size > XATTR_SIZE_MAX_)
+        return _E2BIG;
+    if ((err = xattr_permission(t, ns, name, true)) < 0)
+        return err;
+    char *value = NULL;
+    if (size > 0) {
+        value = malloc(size);
+        if (value == NULL)
+            return _ENOMEM;
+        if (user_read(value_addr, value, size)) {
+            free(value);
+            return _EFAULT;
+        }
+    }
+    if (ns == XATTR_NS_ACL) {
+        bool access = strcmp(name, XATTR_ACL_ACCESS) == 0;
+        mode_t_ mode = t->stat.mode;
+        bool extended = false;
+        err = xattr_acl_parse(value, size, access, t->stat.mode, &mode, &extended);
+        if (err == 0 && access && (mode & 0777) != (t->stat.mode & 0777))
+            err = xattr_set_mode(t, mode);
+        // A base-only ACL is the mode itself; an empty default ACL removes it.
+        if (err == 0 && ((access && !extended) || (!access && size == 4))) {
+            if (flags & XATTR_CREATE_ && xattr_store_get(t->mount, t->stat.inode, name, NULL, 0) >= 0)
+                err = _EEXIST;
+            else
+                xattr_store_remove(t->mount, t->stat.inode, name);
+            free(value);
+            return err;
+        }
+        if (err < 0) {
+            free(value);
+            return err;
+        }
+    }
+    err = xattr_store_set(t->mount, t->stat.inode, name, value, size, flags);
+    free(value);
+    return err;
+}
+
+static dword_t xattr_get(struct xattr_target *t, addr_t name_addr, addr_t value_addr, dword_t size) {
+    char name[XATTR_NAME_MAX_ + 1];
+    enum xattr_ns ns;
+    int err;
+    if ((err = xattr_read_name(name_addr, name, &ns)) < 0)
+        return err;
+    if ((err = xattr_permission(t, ns, name, false)) < 0)
+        return err;
+    if (size > XATTR_SIZE_MAX_)
+        size = XATTR_SIZE_MAX_;
+    if (size == 0)
+        return xattr_store_get(t->mount, t->stat.inode, name, NULL, 0);
+    char *value = malloc(size);
+    if (value == NULL)
+        return _ENOMEM;
+    ssize_t res = xattr_store_get(t->mount, t->stat.inode, name, value, size);
+    if (res > 0 && user_write(value_addr, value, res))
+        res = _EFAULT;
+    free(value);
+    return res;
+}
+
+static bool xattr_visible_to_current(const char *name) {
+    return superuser() || strncmp(name, "trusted.", 8) != 0;
+}
+
+static dword_t xattr_list(struct xattr_target *t, addr_t list_addr, dword_t size) {
+    if (size > XATTR_LIST_MAX_)
+        size = XATTR_LIST_MAX_;
+    if (size == 0)
+        return xattr_store_list(t->mount, t->stat.inode, NULL, 0, xattr_visible_to_current);
+    char *list = malloc(size);
+    if (list == NULL)
+        return _ENOMEM;
+    ssize_t res = xattr_store_list(t->mount, t->stat.inode, list, size, xattr_visible_to_current);
+    if (res > 0 && user_write(list_addr, list, res))
+        res = _EFAULT;
+    free(list);
+    return res;
+}
+
+static dword_t xattr_remove(struct xattr_target *t, addr_t name_addr) {
+    char name[XATTR_NAME_MAX_ + 1];
+    enum xattr_ns ns;
+    int err;
+    if ((err = xattr_read_name(name_addr, name, &ns)) < 0)
+        return err;
+    if ((err = xattr_permission(t, ns, name, true)) < 0)
+        return err;
+    return xattr_store_remove(t->mount, t->stat.inode, name);
+}
+
+#define XATTR_PATH_CALL(follow, call) \
+    struct xattr_target t = {}; \
+    int err = xattr_target_path(path_addr, follow, &t); \
+    if (err < 0) \
+        return err; \
+    dword_t res = call; \
+    xattr_target_release(&t); \
+    return res
+#define XATTR_FD_CALL(call) \
+    struct xattr_target t = {}; \
+    int err = xattr_target_fd(f, &t); \
+    if (err < 0) \
+        return err; \
+    return call
+
+dword_t sys_setxattr(addr_t path_addr, addr_t name_addr, addr_t value_addr, dword_t size, dword_t flags) {
+    STRACE("setxattr(0x%x, 0x%x, 0x%x, %u, %u)", path_addr, name_addr, value_addr, size, flags);
+    XATTR_PATH_CALL(true, xattr_set(&t, name_addr, value_addr, size, flags));
+}
+dword_t sys_lsetxattr(addr_t path_addr, addr_t name_addr, addr_t value_addr, dword_t size, dword_t flags) {
+    STRACE("lsetxattr(0x%x, 0x%x, 0x%x, %u, %u)", path_addr, name_addr, value_addr, size, flags);
+    XATTR_PATH_CALL(false, xattr_set(&t, name_addr, value_addr, size, flags));
+}
+dword_t sys_fsetxattr(fd_t f, addr_t name_addr, addr_t value_addr, dword_t size, dword_t flags) {
+    STRACE("fsetxattr(%d, 0x%x, 0x%x, %u, %u)", f, name_addr, value_addr, size, flags);
+    XATTR_FD_CALL(xattr_set(&t, name_addr, value_addr, size, flags));
+}
+dword_t sys_getxattr(addr_t path_addr, addr_t name_addr, addr_t value_addr, dword_t size) {
+    STRACE("getxattr(0x%x, 0x%x, 0x%x, %u)", path_addr, name_addr, value_addr, size);
+    XATTR_PATH_CALL(true, xattr_get(&t, name_addr, value_addr, size));
+}
+dword_t sys_lgetxattr(addr_t path_addr, addr_t name_addr, addr_t value_addr, dword_t size) {
+    STRACE("lgetxattr(0x%x, 0x%x, 0x%x, %u)", path_addr, name_addr, value_addr, size);
+    XATTR_PATH_CALL(false, xattr_get(&t, name_addr, value_addr, size));
+}
+dword_t sys_fgetxattr(fd_t f, addr_t name_addr, addr_t value_addr, dword_t size) {
+    STRACE("fgetxattr(%d, 0x%x, 0x%x, %u)", f, name_addr, value_addr, size);
+    XATTR_FD_CALL(xattr_get(&t, name_addr, value_addr, size));
+}
+dword_t sys_listxattr(addr_t path_addr, addr_t list_addr, dword_t size) {
+    STRACE("listxattr(0x%x, 0x%x, %u)", path_addr, list_addr, size);
+    XATTR_PATH_CALL(true, xattr_list(&t, list_addr, size));
+}
+dword_t sys_llistxattr(addr_t path_addr, addr_t list_addr, dword_t size) {
+    STRACE("llistxattr(0x%x, 0x%x, %u)", path_addr, list_addr, size);
+    XATTR_PATH_CALL(false, xattr_list(&t, list_addr, size));
+}
+dword_t sys_flistxattr(fd_t f, addr_t list_addr, dword_t size) {
+    STRACE("flistxattr(%d, 0x%x, %u)", f, list_addr, size);
+    XATTR_FD_CALL(xattr_list(&t, list_addr, size));
+}
+dword_t sys_removexattr(addr_t path_addr, addr_t name_addr) {
+    STRACE("removexattr(0x%x, 0x%x)", path_addr, name_addr);
+    XATTR_PATH_CALL(true, xattr_remove(&t, name_addr));
+}
+dword_t sys_lremovexattr(addr_t path_addr, addr_t name_addr) {
+    STRACE("lremovexattr(0x%x, 0x%x)", path_addr, name_addr);
+    XATTR_PATH_CALL(false, xattr_remove(&t, name_addr));
+}
+dword_t sys_fremovexattr(fd_t f, addr_t name_addr) {
+    STRACE("fremovexattr(%d, 0x%x)", f, name_addr);
+    XATTR_FD_CALL(xattr_remove(&t, name_addr));
 }
 
 #ifdef GUEST_64BIT

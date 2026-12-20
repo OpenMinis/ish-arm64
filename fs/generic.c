@@ -7,6 +7,7 @@
 #include "fs/inode.h"
 #include "fs/path.h"
 #include "fs/dev.h"
+#include "fs/xattr.h"
 #include "kernel/task.h"
 #include "kernel/errno.h"
 
@@ -198,6 +199,20 @@ int generic_linkat(struct fd *src_at, const char *src_raw, struct fd *dst_at, co
     return err;
 }
 
+// [xattr] The file at `path` loses its last name if it is removed: its
+// extended attributes must go with it (fs/xattr.h). Looked up only while any
+// attribute is set anywhere, so unlink and rename cost nothing otherwise. A
+// file still open keeps its attributes until then on Linux; here they go
+// with the last name.
+static bool xattr_victim(struct mount *mount, const char *path, struct statbuf *stat) {
+    if (!xattr_store_in_use())
+        return false;
+    memset(stat, 0, sizeof(*stat));
+    if (mount->fs->stat(mount, path, stat) < 0)
+        return false;
+    return S_ISDIR(stat->mode) || stat->nlink <= 1;
+}
+
 int generic_unlinkat(struct fd *at, const char *path_raw) {
     char path[MAX_PATH];
     /* Include N_PARENT_DIR_WRITE so path_normalize checks write permission
@@ -208,9 +223,13 @@ int generic_unlinkat(struct fd *at, const char *path_raw) {
     if (err < 0)
         return err;
     struct mount *mount = find_mount_and_trim_path(path);
+    struct statbuf victim;
+    bool forget = xattr_victim(mount, path, &victim);
     err = _EPERM;
     if (mount->fs->unlink)
         err = mount->fs->unlink(mount, path);
+    if (forget && err == 0)
+        xattr_store_forget(mount, victim.inode);
     // Linux answers unlink() on a directory with EISDIR; the macOS host says
     // EPERM. musl's remove() falls back to rmdir only on EISDIR, so with EPERM
     // remove() - and Java's File.delete() - never deletes a directory (AGP's
@@ -226,7 +245,19 @@ int generic_unlinkat(struct fd *at, const char *path_raw) {
     return err;
 }
 
+// [renameat2] RENAME_NOREPLACE: no filesystem here offers an atomic
+// no-replace rename to build on, so the destination is checked and then
+// renamed to. No-replace renames take this lock, so two of them cannot both
+// see a free name and race for it. A plain rename, a create or the host
+// writing that name in between can still be overwritten; plain renames stay
+// off the lock because one on a network folder can take seconds.
+static lock_t noreplace_lock = LOCK_INITIALIZER;
+
 int generic_renameat(struct fd *src_at, const char *src_raw, struct fd *dst_at, const char *dst_raw) {
+    return generic_renameat2(src_at, src_raw, dst_at, dst_raw, false);
+}
+
+int generic_renameat2(struct fd *src_at, const char *src_raw, struct fd *dst_at, const char *dst_raw, bool noreplace) {
     char src[MAX_PATH];
     /* Rename removes the src from its parent directory, so we also need
      * write permission on src's parent — not just dst's. */
@@ -241,12 +272,27 @@ int generic_renameat(struct fd *src_at, const char *src_raw, struct fd *dst_at, 
         return _EBUSY;
     struct mount *mount = find_mount_and_trim_path(src);
     struct mount *dst_mount = find_mount_and_trim_path(dst);
+    if (noreplace)
+        lock(&noreplace_lock);
+    struct statbuf victim;
+    bool forget = mount == dst_mount && xattr_victim(dst_mount, dst, &victim);
+    struct statbuf existing;
     if (mount != dst_mount)
         err = _EXDEV;
     else if (mount->fs->rename == NULL)
         err = _EPERM;
+    else if (noreplace && mount->fs->stat(mount, dst, &existing) == 0)
+        err = _EEXIST;
     else
         err = mount->fs->rename(mount, src, dst);
+    if (noreplace)
+        unlock(&noreplace_lock);
+    // The file renamed over is gone, unless src was another link to it.
+    if (forget && err == 0) {
+        struct statbuf now;
+        if (mount->fs->stat(mount, dst, &now) < 0 || now.inode != victim.inode)
+            xattr_store_forget(mount, victim.inode);
+    }
     path_cache_invalidate();
     mount_release(mount);
     mount_release(dst_mount);
@@ -350,9 +396,13 @@ int generic_rmdirat(struct fd *at, const char *path_raw) {
     if (contains_mount_point(path))
         return _EBUSY;
     struct mount *mount = find_mount_and_trim_path(path);
+    struct statbuf victim;
+    bool forget = xattr_victim(mount, path, &victim);
     err = _EPERM;
     if (mount->fs->rmdir)
         err = mount->fs->rmdir(mount, path);
+    if (forget && err == 0)
+        xattr_store_forget(mount, victim.inode);
     path_cache_invalidate();
     mount_release(mount);
     return err;
