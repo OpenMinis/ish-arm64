@@ -10,9 +10,10 @@ PRODUCT_APP_GROUP_IDENTIFIER = group.$(ROOT_BUNDLE_IDENTIFIER).arm64
 MARKETING_VERSION = 2.1.0
 
 // Build number must increase across the whole app regardless of marketing
-// version; 805 was the last one used. Overridden here (not in the shared
-// Project*.xcconfig) so the x86 app is unaffected.
-CURRENT_PROJECT_VERSION = 806
+// version; 809 went to App Store Connect on 2026-12-20 (2.1.0 from 95f2924c,
+// Xcode's upload numbering moved it on from 806). Overridden here (not in the
+// shared Project*.xcconfig) so the x86 app is unaffected.
+CURRENT_PROJECT_VERSION = 809
 
 // Link meson-built libraries directly from the arm64 meson build dir.
 // These are NOT in the Frameworks build phase to prevent Xcode from
