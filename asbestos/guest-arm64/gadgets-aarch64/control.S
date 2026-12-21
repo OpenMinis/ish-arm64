@@ -1514,3 +1514,136 @@ make_fused_subs_reg_bcond le, le
     str x8, [_cpu, #CPU_pc]     // guest PC = LR (emulate ret)
     mvn w0, wzr                 // INT_NONE
     b fiber_exit                // back to dispatch loop (handles chain/timer)
+
+// [T-ish-cset-fast] CSET / CSINC with the condition in the gadget, one per
+// condition: the generic csinc gadget tested rn and rm for xzr, went
+// through a jump table on the condition and came back. cset (csinc rd,
+// xzr, xzr, cond) and csinc with register sources are the hot forms
+// (Skia's bounds checks: cmp / cset / cmp / cset). Parameters as csinc:
+// rd | rn << 8 | rm << 16; rn, rm != 31 for the csinc forms.
+.macro make_cset name, cond
+.gadget cset_\name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    load_flags
+    and x9, x8, #0x1f
+    csinc x17, xzr, xzr, \cond
+    add x14, _cpu, #CPU_x0
+    str x17, [x14, x9, lsl #3]
+    gret
+.gadget csinc_64_\name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #5
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x10, lsl #3]
+    ldr x16, [x14, x11, lsl #3]
+    load_flags
+    csinc x17, x15, x16, \cond
+    str x17, [x14, x9, lsl #3]
+    gret
+.gadget csinc_32_\name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #5
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x10, lsl #3]
+    ldr x16, [x14, x11, lsl #3]
+    load_flags
+    csinc w17, w15, w16, \cond
+    str x17, [x14, x9, lsl #3]
+    gret
+.endm
+make_cset eq, eq
+make_cset ne, ne
+make_cset cs, cs
+make_cset cc, cc
+make_cset mi, mi
+make_cset pl, pl
+make_cset vs, vs
+make_cset vc, vc
+make_cset hi, hi
+make_cset ls, ls
+make_cset ge, ge
+make_cset lt, lt
+make_cset gt, gt
+make_cset le, le
+
+// [T-ish-cmp-cset-fuse] CMP (immediate or register, 32/64-bit) + CSET in one
+// gadget. The flags are stored too: the pair is often followed by a b.cond
+// or ccmp on the same compare. Immediate form: rn | imm12 << 8 | rd << 24;
+// register form: rn | rm << 8 | rd << 16 (rn, rm != 31, rd != 31).
+.macro make_cmp_cset name, cond
+.gadget fused_cmp_imm_cset_64_\name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #12
+    ubfx x11, x8, #24, #5
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x9, lsl #3]
+    cmp x15, x10
+    store_flags
+    csinc x17, xzr, xzr, \cond
+    str x17, [x14, x11, lsl #3]
+    gret
+.gadget fused_cmp_imm_cset_32_\name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #12
+    ubfx x11, x8, #24, #5
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x9, lsl #3]
+    cmp w15, w10
+    store_flags
+    csinc x17, xzr, xzr, \cond
+    str x17, [x14, x11, lsl #3]
+    gret
+.gadget fused_cmp_reg_cset_64_\name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #5
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x9, lsl #3]
+    ldr x16, [x14, x10, lsl #3]
+    cmp x15, x16
+    store_flags
+    csinc x17, xzr, xzr, \cond
+    str x17, [x14, x11, lsl #3]
+    gret
+.gadget fused_cmp_reg_cset_32_\name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #5
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x9, lsl #3]
+    ldr x16, [x14, x10, lsl #3]
+    cmp w15, w16
+    store_flags
+    csinc x17, xzr, xzr, \cond
+    str x17, [x14, x11, lsl #3]
+    gret
+.endm
+make_cmp_cset eq, eq
+make_cmp_cset ne, ne
+make_cmp_cset cs, cs
+make_cmp_cset cc, cc
+make_cmp_cset mi, mi
+make_cmp_cset pl, pl
+make_cmp_cset vs, vs
+make_cmp_cset vc, vc
+make_cmp_cset hi, hi
+make_cmp_cset ls, ls
+make_cmp_cset ge, ge
+make_cmp_cset lt, lt
+make_cmp_cset gt, gt
+make_cmp_cset le, le

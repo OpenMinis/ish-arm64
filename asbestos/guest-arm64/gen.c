@@ -1454,6 +1454,278 @@ static void init_fused_bcond_tables(void) {
     fused_bcond_tables_init = true;
 }
 
+extern void gadget_cset_eq(void);
+extern void gadget_csinc_64_eq(void);
+extern void gadget_csinc_32_eq(void);
+extern void gadget_fused_cmp_imm_cset_64_eq(void);
+extern void gadget_fused_cmp_imm_cset_32_eq(void);
+extern void gadget_fused_cmp_reg_cset_64_eq(void);
+extern void gadget_fused_cmp_reg_cset_32_eq(void);
+extern void gadget_cset_ne(void);
+extern void gadget_csinc_64_ne(void);
+extern void gadget_csinc_32_ne(void);
+extern void gadget_fused_cmp_imm_cset_64_ne(void);
+extern void gadget_fused_cmp_imm_cset_32_ne(void);
+extern void gadget_fused_cmp_reg_cset_64_ne(void);
+extern void gadget_fused_cmp_reg_cset_32_ne(void);
+extern void gadget_cset_cs(void);
+extern void gadget_csinc_64_cs(void);
+extern void gadget_csinc_32_cs(void);
+extern void gadget_fused_cmp_imm_cset_64_cs(void);
+extern void gadget_fused_cmp_imm_cset_32_cs(void);
+extern void gadget_fused_cmp_reg_cset_64_cs(void);
+extern void gadget_fused_cmp_reg_cset_32_cs(void);
+extern void gadget_cset_cc(void);
+extern void gadget_csinc_64_cc(void);
+extern void gadget_csinc_32_cc(void);
+extern void gadget_fused_cmp_imm_cset_64_cc(void);
+extern void gadget_fused_cmp_imm_cset_32_cc(void);
+extern void gadget_fused_cmp_reg_cset_64_cc(void);
+extern void gadget_fused_cmp_reg_cset_32_cc(void);
+extern void gadget_cset_mi(void);
+extern void gadget_csinc_64_mi(void);
+extern void gadget_csinc_32_mi(void);
+extern void gadget_fused_cmp_imm_cset_64_mi(void);
+extern void gadget_fused_cmp_imm_cset_32_mi(void);
+extern void gadget_fused_cmp_reg_cset_64_mi(void);
+extern void gadget_fused_cmp_reg_cset_32_mi(void);
+extern void gadget_cset_pl(void);
+extern void gadget_csinc_64_pl(void);
+extern void gadget_csinc_32_pl(void);
+extern void gadget_fused_cmp_imm_cset_64_pl(void);
+extern void gadget_fused_cmp_imm_cset_32_pl(void);
+extern void gadget_fused_cmp_reg_cset_64_pl(void);
+extern void gadget_fused_cmp_reg_cset_32_pl(void);
+extern void gadget_cset_vs(void);
+extern void gadget_csinc_64_vs(void);
+extern void gadget_csinc_32_vs(void);
+extern void gadget_fused_cmp_imm_cset_64_vs(void);
+extern void gadget_fused_cmp_imm_cset_32_vs(void);
+extern void gadget_fused_cmp_reg_cset_64_vs(void);
+extern void gadget_fused_cmp_reg_cset_32_vs(void);
+extern void gadget_cset_vc(void);
+extern void gadget_csinc_64_vc(void);
+extern void gadget_csinc_32_vc(void);
+extern void gadget_fused_cmp_imm_cset_64_vc(void);
+extern void gadget_fused_cmp_imm_cset_32_vc(void);
+extern void gadget_fused_cmp_reg_cset_64_vc(void);
+extern void gadget_fused_cmp_reg_cset_32_vc(void);
+extern void gadget_cset_hi(void);
+extern void gadget_csinc_64_hi(void);
+extern void gadget_csinc_32_hi(void);
+extern void gadget_fused_cmp_imm_cset_64_hi(void);
+extern void gadget_fused_cmp_imm_cset_32_hi(void);
+extern void gadget_fused_cmp_reg_cset_64_hi(void);
+extern void gadget_fused_cmp_reg_cset_32_hi(void);
+extern void gadget_cset_ls(void);
+extern void gadget_csinc_64_ls(void);
+extern void gadget_csinc_32_ls(void);
+extern void gadget_fused_cmp_imm_cset_64_ls(void);
+extern void gadget_fused_cmp_imm_cset_32_ls(void);
+extern void gadget_fused_cmp_reg_cset_64_ls(void);
+extern void gadget_fused_cmp_reg_cset_32_ls(void);
+extern void gadget_cset_ge(void);
+extern void gadget_csinc_64_ge(void);
+extern void gadget_csinc_32_ge(void);
+extern void gadget_fused_cmp_imm_cset_64_ge(void);
+extern void gadget_fused_cmp_imm_cset_32_ge(void);
+extern void gadget_fused_cmp_reg_cset_64_ge(void);
+extern void gadget_fused_cmp_reg_cset_32_ge(void);
+extern void gadget_cset_lt(void);
+extern void gadget_csinc_64_lt(void);
+extern void gadget_csinc_32_lt(void);
+extern void gadget_fused_cmp_imm_cset_64_lt(void);
+extern void gadget_fused_cmp_imm_cset_32_lt(void);
+extern void gadget_fused_cmp_reg_cset_64_lt(void);
+extern void gadget_fused_cmp_reg_cset_32_lt(void);
+extern void gadget_cset_gt(void);
+extern void gadget_csinc_64_gt(void);
+extern void gadget_csinc_32_gt(void);
+extern void gadget_fused_cmp_imm_cset_64_gt(void);
+extern void gadget_fused_cmp_imm_cset_32_gt(void);
+extern void gadget_fused_cmp_reg_cset_64_gt(void);
+extern void gadget_fused_cmp_reg_cset_32_gt(void);
+extern void gadget_cset_le(void);
+extern void gadget_csinc_64_le(void);
+extern void gadget_csinc_32_le(void);
+extern void gadget_fused_cmp_imm_cset_64_le(void);
+extern void gadget_fused_cmp_imm_cset_32_le(void);
+extern void gadget_fused_cmp_reg_cset_64_le(void);
+extern void gadget_fused_cmp_reg_cset_32_le(void);
+
+// [T-ish-cset-fast] / [T-ish-cmp-cset-fuse]: the condition picks the gadget
+static void *cset_gadgets[14], *csinc64_gadgets[14], *csinc32_gadgets[14];
+static void *cmp_imm_cset_gadgets[2][14], *cmp_reg_cset_gadgets[2][14];
+static bool cset_tables_init;
+static void init_cset_tables(void) {
+    if (cset_tables_init) return;
+    cset_gadgets[0] = gadget_cset_eq; csinc64_gadgets[0] = gadget_csinc_64_eq; csinc32_gadgets[0] = gadget_csinc_32_eq;
+    cmp_imm_cset_gadgets[0][0] = gadget_fused_cmp_imm_cset_32_eq; cmp_imm_cset_gadgets[1][0] = gadget_fused_cmp_imm_cset_64_eq;
+    cmp_reg_cset_gadgets[0][0] = gadget_fused_cmp_reg_cset_32_eq; cmp_reg_cset_gadgets[1][0] = gadget_fused_cmp_reg_cset_64_eq;
+    cset_gadgets[1] = gadget_cset_ne; csinc64_gadgets[1] = gadget_csinc_64_ne; csinc32_gadgets[1] = gadget_csinc_32_ne;
+    cmp_imm_cset_gadgets[0][1] = gadget_fused_cmp_imm_cset_32_ne; cmp_imm_cset_gadgets[1][1] = gadget_fused_cmp_imm_cset_64_ne;
+    cmp_reg_cset_gadgets[0][1] = gadget_fused_cmp_reg_cset_32_ne; cmp_reg_cset_gadgets[1][1] = gadget_fused_cmp_reg_cset_64_ne;
+    cset_gadgets[2] = gadget_cset_cs; csinc64_gadgets[2] = gadget_csinc_64_cs; csinc32_gadgets[2] = gadget_csinc_32_cs;
+    cmp_imm_cset_gadgets[0][2] = gadget_fused_cmp_imm_cset_32_cs; cmp_imm_cset_gadgets[1][2] = gadget_fused_cmp_imm_cset_64_cs;
+    cmp_reg_cset_gadgets[0][2] = gadget_fused_cmp_reg_cset_32_cs; cmp_reg_cset_gadgets[1][2] = gadget_fused_cmp_reg_cset_64_cs;
+    cset_gadgets[3] = gadget_cset_cc; csinc64_gadgets[3] = gadget_csinc_64_cc; csinc32_gadgets[3] = gadget_csinc_32_cc;
+    cmp_imm_cset_gadgets[0][3] = gadget_fused_cmp_imm_cset_32_cc; cmp_imm_cset_gadgets[1][3] = gadget_fused_cmp_imm_cset_64_cc;
+    cmp_reg_cset_gadgets[0][3] = gadget_fused_cmp_reg_cset_32_cc; cmp_reg_cset_gadgets[1][3] = gadget_fused_cmp_reg_cset_64_cc;
+    cset_gadgets[4] = gadget_cset_mi; csinc64_gadgets[4] = gadget_csinc_64_mi; csinc32_gadgets[4] = gadget_csinc_32_mi;
+    cmp_imm_cset_gadgets[0][4] = gadget_fused_cmp_imm_cset_32_mi; cmp_imm_cset_gadgets[1][4] = gadget_fused_cmp_imm_cset_64_mi;
+    cmp_reg_cset_gadgets[0][4] = gadget_fused_cmp_reg_cset_32_mi; cmp_reg_cset_gadgets[1][4] = gadget_fused_cmp_reg_cset_64_mi;
+    cset_gadgets[5] = gadget_cset_pl; csinc64_gadgets[5] = gadget_csinc_64_pl; csinc32_gadgets[5] = gadget_csinc_32_pl;
+    cmp_imm_cset_gadgets[0][5] = gadget_fused_cmp_imm_cset_32_pl; cmp_imm_cset_gadgets[1][5] = gadget_fused_cmp_imm_cset_64_pl;
+    cmp_reg_cset_gadgets[0][5] = gadget_fused_cmp_reg_cset_32_pl; cmp_reg_cset_gadgets[1][5] = gadget_fused_cmp_reg_cset_64_pl;
+    cset_gadgets[6] = gadget_cset_vs; csinc64_gadgets[6] = gadget_csinc_64_vs; csinc32_gadgets[6] = gadget_csinc_32_vs;
+    cmp_imm_cset_gadgets[0][6] = gadget_fused_cmp_imm_cset_32_vs; cmp_imm_cset_gadgets[1][6] = gadget_fused_cmp_imm_cset_64_vs;
+    cmp_reg_cset_gadgets[0][6] = gadget_fused_cmp_reg_cset_32_vs; cmp_reg_cset_gadgets[1][6] = gadget_fused_cmp_reg_cset_64_vs;
+    cset_gadgets[7] = gadget_cset_vc; csinc64_gadgets[7] = gadget_csinc_64_vc; csinc32_gadgets[7] = gadget_csinc_32_vc;
+    cmp_imm_cset_gadgets[0][7] = gadget_fused_cmp_imm_cset_32_vc; cmp_imm_cset_gadgets[1][7] = gadget_fused_cmp_imm_cset_64_vc;
+    cmp_reg_cset_gadgets[0][7] = gadget_fused_cmp_reg_cset_32_vc; cmp_reg_cset_gadgets[1][7] = gadget_fused_cmp_reg_cset_64_vc;
+    cset_gadgets[8] = gadget_cset_hi; csinc64_gadgets[8] = gadget_csinc_64_hi; csinc32_gadgets[8] = gadget_csinc_32_hi;
+    cmp_imm_cset_gadgets[0][8] = gadget_fused_cmp_imm_cset_32_hi; cmp_imm_cset_gadgets[1][8] = gadget_fused_cmp_imm_cset_64_hi;
+    cmp_reg_cset_gadgets[0][8] = gadget_fused_cmp_reg_cset_32_hi; cmp_reg_cset_gadgets[1][8] = gadget_fused_cmp_reg_cset_64_hi;
+    cset_gadgets[9] = gadget_cset_ls; csinc64_gadgets[9] = gadget_csinc_64_ls; csinc32_gadgets[9] = gadget_csinc_32_ls;
+    cmp_imm_cset_gadgets[0][9] = gadget_fused_cmp_imm_cset_32_ls; cmp_imm_cset_gadgets[1][9] = gadget_fused_cmp_imm_cset_64_ls;
+    cmp_reg_cset_gadgets[0][9] = gadget_fused_cmp_reg_cset_32_ls; cmp_reg_cset_gadgets[1][9] = gadget_fused_cmp_reg_cset_64_ls;
+    cset_gadgets[10] = gadget_cset_ge; csinc64_gadgets[10] = gadget_csinc_64_ge; csinc32_gadgets[10] = gadget_csinc_32_ge;
+    cmp_imm_cset_gadgets[0][10] = gadget_fused_cmp_imm_cset_32_ge; cmp_imm_cset_gadgets[1][10] = gadget_fused_cmp_imm_cset_64_ge;
+    cmp_reg_cset_gadgets[0][10] = gadget_fused_cmp_reg_cset_32_ge; cmp_reg_cset_gadgets[1][10] = gadget_fused_cmp_reg_cset_64_ge;
+    cset_gadgets[11] = gadget_cset_lt; csinc64_gadgets[11] = gadget_csinc_64_lt; csinc32_gadgets[11] = gadget_csinc_32_lt;
+    cmp_imm_cset_gadgets[0][11] = gadget_fused_cmp_imm_cset_32_lt; cmp_imm_cset_gadgets[1][11] = gadget_fused_cmp_imm_cset_64_lt;
+    cmp_reg_cset_gadgets[0][11] = gadget_fused_cmp_reg_cset_32_lt; cmp_reg_cset_gadgets[1][11] = gadget_fused_cmp_reg_cset_64_lt;
+    cset_gadgets[12] = gadget_cset_gt; csinc64_gadgets[12] = gadget_csinc_64_gt; csinc32_gadgets[12] = gadget_csinc_32_gt;
+    cmp_imm_cset_gadgets[0][12] = gadget_fused_cmp_imm_cset_32_gt; cmp_imm_cset_gadgets[1][12] = gadget_fused_cmp_imm_cset_64_gt;
+    cmp_reg_cset_gadgets[0][12] = gadget_fused_cmp_reg_cset_32_gt; cmp_reg_cset_gadgets[1][12] = gadget_fused_cmp_reg_cset_64_gt;
+    cset_gadgets[13] = gadget_cset_le; csinc64_gadgets[13] = gadget_csinc_64_le; csinc32_gadgets[13] = gadget_csinc_32_le;
+    cmp_imm_cset_gadgets[0][13] = gadget_fused_cmp_imm_cset_32_le; cmp_imm_cset_gadgets[1][13] = gadget_fused_cmp_imm_cset_64_le;
+    cmp_reg_cset_gadgets[0][13] = gadget_fused_cmp_reg_cset_32_le; cmp_reg_cset_gadgets[1][13] = gadget_fused_cmp_reg_cset_64_le;
+    cset_tables_init = true;
+}
+// The next instruction, if it is CSET Wd/Xd, cond (CSINC rd, wzr, wzr, cond)
+// with rd != 31 and a real condition: rd and cond, else -1.
+static int peek_cset(struct gen_state *state, uint32_t *cond) {
+    uint32_t next;
+    if (!gen_peek_next_insn(state, &next))
+        return -1;
+    if ((next & 0x7fff0c00) != 0x1a9f0400 || (next & 0x1f) == 31)   // sf:0:0:11010100:11111:cond:01:11111:rd
+        return -1;
+    if (((next >> 5) & 0x1f) != 31)
+        return -1;
+    *cond = (next >> 12) & 0xf;
+    if (*cond >= 14)
+        return -1;
+    return (int) (next & 0x1f);
+}
+
+extern void gadget_cmp_imm_64(void);
+extern void gadget_cmp_imm_32(void);
+extern void gadget_cmp_reg_64(void);
+extern void gadget_cmp_reg_32(void);
+extern void gadget_fused_add_imm_cmp_reg_64(void);
+extern void gadget_mov_reg_x2(void);
+extern void gadget_add_imm_64_x2(void);
+// [T-ish-add-cmp-fuse] / [T-ish-pair-fuse]: the next instruction, if it is
+// CMP Xa, Xb (64-bit, no shift, a and b not 31): a | b << 8, else -1.
+static int peek_cmp_reg_64(struct gen_state *state) {
+    uint32_t next;
+    if (!gen_peek_next_insn(state, &next))
+        return -1;
+    if ((next & 0xffe0fc1f) != 0xeb00001f)   // 1 1 1 01011 00 0 Rm 000000 Rn 11111
+        return -1;
+    uint32_t a = (next >> 5) & 0x1f, b = (next >> 16) & 0x1f;
+    if (a == 31 || b == 31)
+        return -1;
+    return (int) (a | b << 8);
+}
+// The next instruction, if it is MOV Xd, Xm (ORR Xd, XZR, Xm, d and m not 31): d | m << 16, else -1.
+static int peek_mov_reg_64(struct gen_state *state) {
+    uint32_t next;
+    if (!gen_peek_next_insn(state, &next))
+        return -1;
+    if ((next & 0xffe0ffe0) != 0xaa0003e0)   // 1 01 01010 00 0 Rm 000000 11111 Rd
+        return -1;
+    uint32_t d = next & 0x1f, m = (next >> 16) & 0x1f;
+    if (d == 31 || m == 31)
+        return -1;
+    return (int) (d | m << 16);
+}
+// The next instruction, if it is ADD Xd, Xn, #imm12 (no shift, d and n not 31): d | n << 8 | imm12 << 16, else -1.
+static int64_t peek_add_imm_64(struct gen_state *state) {
+    uint32_t next;
+    if (!gen_peek_next_insn(state, &next))
+        return -1;
+    if ((next & 0xffc00000) != 0x91000000)   // 1 0 0 100010 0 imm12 Rn Rd
+        return -1;
+    uint32_t d = next & 0x1f, n = (next >> 5) & 0x1f;
+    if (d == 31 || n == 31)
+        return -1;
+    return (int64_t) (d | n << 8 | ((next >> 10) & 0xfff) << 16);
+}
+
+extern void gadget_ldr_simd_s_imm(void);
+extern void gadget_ldr_simd_s_sp_imm(void);
+extern void gadget_ldr_simd_d_imm(void);
+extern void gadget_ldr_simd_d_sp_imm(void);
+extern void gadget_ldr_simd_q_imm(void);
+extern void gadget_ldr_simd_q_sp_imm(void);
+extern void gadget_str_simd_s_imm(void);
+extern void gadget_str_simd_s_sp_imm(void);
+extern void gadget_str_simd_d_imm(void);
+extern void gadget_str_simd_d_sp_imm(void);
+extern void gadget_str_simd_q_imm(void);
+extern void gadget_str_simd_q_sp_imm(void);
+extern void gadget_ldp_simd_q_imm(void);
+extern void gadget_ldp_simd_q_sp_imm(void);
+extern void gadget_ldp_simd_d_imm(void);
+extern void gadget_ldp_simd_d_sp_imm(void);
+extern void gadget_stp_simd_q_imm(void);
+extern void gadget_stp_simd_q_sp_imm(void);
+extern void gadget_stp_simd_d_imm(void);
+extern void gadget_stp_simd_d_sp_imm(void);
+// [T-ish-simd-ldst-imm] LDR/STR St/Dt/Qt, [Xn|sp, #off] in one gadget; false if
+// there is none for this size (B, H). off: bytes, signed, |off| < 2^31.
+static bool gen_simd_ldst_imm(struct gen_state *state, bool is_load, unsigned size_bytes, uint32_t rt, uint32_t rn, int64_t off) {
+    void *g;
+    switch (size_bytes | (is_load ? 0 : 0x100) | (rn == 31 ? 0x200 : 0)) {
+        case 4: g = gadget_ldr_simd_s_imm; break;
+        case 8: g = gadget_ldr_simd_d_imm; break;
+        case 16: g = gadget_ldr_simd_q_imm; break;
+        case 0x104: g = gadget_str_simd_s_imm; break;
+        case 0x108: g = gadget_str_simd_d_imm; break;
+        case 0x110: g = gadget_str_simd_q_imm; break;
+        case 0x204: g = gadget_ldr_simd_s_sp_imm; break;
+        case 0x208: g = gadget_ldr_simd_d_sp_imm; break;
+        case 0x210: g = gadget_ldr_simd_q_sp_imm; break;
+        case 0x304: g = gadget_str_simd_s_sp_imm; break;
+        case 0x308: g = gadget_str_simd_d_sp_imm; break;
+        case 0x310: g = gadget_str_simd_q_sp_imm; break;
+        default: return false;
+    }
+    gen(state, (uintptr_t) g);
+    gen(state, rt | (rn << 8) | ((uint64_t) (uint32_t) (int32_t) off << 16));
+    return true;
+}
+// LDP/STP Dt/Qt pairs, [Xn|sp, #off], no writeback
+static bool gen_simd_ldstp_imm(struct gen_state *state, bool is_load, unsigned size_bytes, uint32_t rt, uint32_t rt2, uint32_t rn, int64_t off) {
+    void *g;
+    switch (size_bytes | (is_load ? 0 : 0x100) | (rn == 31 ? 0x200 : 0)) {
+        case 8: g = gadget_ldp_simd_d_imm; break;
+        case 16: g = gadget_ldp_simd_q_imm; break;
+        case 0x108: g = gadget_stp_simd_d_imm; break;
+        case 0x110: g = gadget_stp_simd_q_imm; break;
+        case 0x208: g = gadget_ldp_simd_d_sp_imm; break;
+        case 0x210: g = gadget_ldp_simd_q_sp_imm; break;
+        case 0x308: g = gadget_stp_simd_d_sp_imm; break;
+        case 0x310: g = gadget_stp_simd_q_sp_imm; break;
+        default: return false;
+    }
+    gen(state, (uintptr_t) g);
+    gen(state, rt | (rn << 8) | ((uint64_t) (uint32_t) (int32_t) off << 16) | ((uint64_t) rt2 << 48));
+    return true;
+}
+
 /*
  * Try to fuse SUBS/CMP imm with a following B.cond.
  * Returns 0 (block ended) if fused, -1 if not fuseable.
@@ -1630,10 +1902,25 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
             int fused = try_fuse_subs_bcond(state, sf, rd, rn, imm12);
             if (fused >= 0) return fused;  // fused: the block ended, or goes on (gen_cond_end())
         }
+        if (!sh && rn != 31 && S && op == 1 && rd == 31) {
+            uint32_t cond; int rd2 = peek_cset(state, &cond);   // [T-ish-cmp-cset-fuse]
+            if (rd2 >= 0) {
+                init_cset_tables();
+                state->ip += 4;
+                gen(state, (uintptr_t) cmp_imm_cset_gadgets[sf][cond]);
+                gen(state, rn | ((uint64_t) imm12 << 8) | ((uint64_t) rd2 << 24));
+                return 1;
+            }
+        }
 
         // Try specialized 64-bit fast paths (no SP/XZR source)
         bool can_specialize_imm = sf && !sh && rn != 31;
         bool can_specialize_imm_sh = sf && sh && rn != 31;
+        if (can_specialize_imm && S && op && rd == 31) {   // [T-ish-cmp-dedicated]
+            gen(state, (uintptr_t) gadget_cmp_imm_64);
+            gen(state, rn << 8 | ((uint64_t) imm12 << 16));
+            return 1;
+        }
         if (can_specialize_imm && S) {
             // ADDS/SUBS imm 64-bit (rd=31 allowed for CMP/CMN)
             gen(state, (uintptr_t)(op ? gadget_subs_imm_64 : gadget_adds_imm_64));
@@ -1645,6 +1932,23 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
             gen(state, (uintptr_t)(op ? gadget_subs_imm_64_sh : gadget_adds_imm_64_sh));
             gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16));
             return 1;
+        }
+        if (can_specialize_imm && !S && rd != 31 && !op) {
+            int c = peek_cmp_reg_64(state);   // [T-ish-add-cmp-fuse]
+            if (c >= 0) {
+                state->ip += 4;
+                gen(state, (uintptr_t) gadget_fused_add_imm_cmp_reg_64);
+                gen(state, rd | (rn << 8) | ((uint64_t) (unsigned) c << 16) | ((uint64_t) imm12 << 32));
+                return 1;
+            }
+            int64_t a = peek_add_imm_64(state);   // [T-ish-pair-fuse]
+            if (a >= 0) {
+                state->ip += 4;
+                gen(state, (uintptr_t) gadget_add_imm_64_x2);
+                gen(state, rd | (rn << 8) | ((uint64_t) imm12 << 16));
+                gen(state, (uint64_t) a);
+                return 1;
+            }
         }
         if (can_specialize_imm && !S && rd != 31) {
             // ADD/SUB imm 64-bit, no flags, no SP
@@ -1661,6 +1965,11 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
 
         // Try specialized 32-bit fast paths (no SP/XZR source, no shift)
         bool can_specialize_32 = !sf && !sh && rn != 31;
+        if (can_specialize_32 && S && op && rd == 31) {   // [T-ish-cmp-dedicated]
+            gen(state, (uintptr_t) gadget_cmp_imm_32);
+            gen(state, rn << 8 | ((uint64_t) imm12 << 16));
+            return 1;
+        }
         if (can_specialize_32 && S) {
             // ADDS/SUBS imm 32-bit (rd=31 allowed for CMP/CMN)
             gen(state, (uintptr_t)(op ? gadget_subs_imm_32 : gadget_adds_imm_32));
@@ -2594,12 +2903,14 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
                 scale = size;
             }
             uint64_t offset = imm12 << scale;
+            bool is_load = (opc & 1) == 1;
+            if (gen_simd_ldst_imm(state, is_load, 1u << scale, rt, rn, (int64_t) offset))   // [T-ish-simd-ldst-imm]
+                return 1;
 
             // Generate address calculation
             gen(state, (uintptr_t) gadget_calc_addr_imm);
             gen(state, rn | (offset << 8));
 
-            bool is_load = (opc & 1) == 1;
 
             if (is_load) {
                 // LDR Bt/Ht/St/Dt/Qt
@@ -2904,6 +3215,8 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
                 return 0;
             }
 
+            if (is_offset && gen_simd_ldstp_imm(state, L, size_bytes, rt, rt2, rn, simd_offset))   // [T-ish-simd-ldst-imm]
+                return 1;
             // Calculate address
             if (is_post) {
                 gen(state, (uintptr_t) gadget_calc_addr_base);
@@ -3099,6 +3412,8 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
             bool is_unscaled = (mode == 0);
             bool is_pre = (mode == 3);
 
+            if (is_unscaled && gen_simd_ldst_imm(state, is_load, size_bytes, rt, rn, (int64_t)(int32_t)imm9))   // [T-ish-simd-ldst-imm]
+                return 1;
             if (is_pre || is_unscaled) {
                 gen(state, (uintptr_t) gadget_calc_addr_imm);
                 gen(state, rn | ((int64_t)(int32_t)imm9 << 8));
@@ -3856,6 +4171,16 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
 
         // Fast path: MOV Xd, Xm is ORR Xd, XZR, Xm (opc=1, N=0, rn=31)
         if (opc == 1 && N == 0 && rn == 31 && rd != 31 && rm != 31) {
+            if (sf) {
+                int m = peek_mov_reg_64(state);   // [T-ish-pair-fuse]
+                if (m >= 0) {
+                    state->ip += 4;
+                    gen(state, (uintptr_t) gadget_mov_reg_x2);
+                    gen(state, rd | (rm << 16));
+                    gen(state, (uint64_t) (unsigned) m);
+                    return 1;
+                }
+            }
             gen(state, (uintptr_t)(sf ? gadget_mov_reg : gadget_mov_reg32));
             gen(state, rd | (rm << 16));
             return 1;
@@ -3950,6 +4275,21 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
             int fused = try_fuse_subs_reg_bcond(state, rd, rn, rm);
             if (fused >= 0) return fused;
         }
+        if (imm6 == 0 && rn != 31 && rm != 31 && S && op == 1 && rd == 31) {
+            uint32_t cond; int rd2 = peek_cset(state, &cond);   // [T-ish-cmp-cset-fuse]
+            if (rd2 >= 0) {
+                init_cset_tables();
+                state->ip += 4;
+                gen(state, (uintptr_t) cmp_reg_cset_gadgets[sf][cond]);
+                gen(state, rn | (rm << 8) | ((uint64_t) rd2 << 16));
+                return 1;
+            }
+        }
+        if (can_spec_reg && S && op && rd == 31) {   // [T-ish-cmp-dedicated]
+            gen(state, (uintptr_t) gadget_cmp_reg_64);
+            gen(state, (rn << 8) | (rm << 16));
+            return 1;
+        }
         if (can_spec_reg && S) {
             gen(state, (uintptr_t)(op ? gadget_subs_reg_64_nshift : gadget_adds_reg_64_nshift));
             gen(state, rd | (rn << 8) | (rm << 16));
@@ -3972,6 +4312,11 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
         // 32-bit ADDS/SUBS reg fast path (flag-setting, no shift, no XZR/SP).
         // Hot in Python comparisons, CPython refcount post-decrement.
         // rd=31 (CMP/CMN) allowed — gadget handles XZR via cmp.
+        if (!sf && imm6 == 0 && shift == 0 && S && op && rd == 31 && rn != 31 && rm != 31) {   // [T-ish-cmp-dedicated]
+            gen(state, (uintptr_t) gadget_cmp_reg_32);
+            gen(state, (rn << 8) | (rm << 16));
+            return 1;
+        }
         if (!sf && imm6 == 0 && shift == 0 && S && rn != 31 && rm != 31) {
             gen(state, (uintptr_t)(op ? gadget_subs_reg_32_nshift : gadget_adds_reg_32_nshift));
             gen(state, rd | (rn << 8) | (rm << 16));
@@ -4082,6 +4427,19 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
 
         void *gadget = NULL;
         uint32_t variant = (op << 1) | op2_sel;
+        if (variant == 1 && rd != 31 && cond < 14) {   // [T-ish-cset-fast]
+            init_cset_tables();
+            if (rn == 31 && rm == 31) {
+                gen(state, (uintptr_t) cset_gadgets[cond]);
+                gen(state, rd);
+                return 1;
+            }
+            if (rn != 31 && rm != 31) {
+                gen(state, (uintptr_t) (sf ? csinc64_gadgets[cond] : csinc32_gadgets[cond]));
+                gen(state, rd | (rn << 8) | (rm << 16));
+                return 1;
+            }
+        }
         switch (variant) {
             case 0: gadget = gadget_csel; break;   // op=0, op2=0: CSEL
             case 1: gadget = gadget_csinc; break;  // op=0, op2=1: CSINC
