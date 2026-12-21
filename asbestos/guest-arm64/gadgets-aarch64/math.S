@@ -16329,3 +16329,387 @@ make_helper_vec sqneg_vec, sqneg_helper
 make_xtn_scalar sqxtn, sqxtn
 make_xtn_scalar uqxtn, uqxtn
 make_xtn_scalar sqxtun, sqxtun
+
+// [T-ish-cmp-dedicated] CMP (rd = xzr) without the rd test of subs_*: the
+// generic gadgets compare rd with 31 and branch around the store. cmp is
+// 16% of the instructions a Chromium render runs.
+.gadget cmp_imm_64
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    ubfx x10, x8, #8, #5        // rn
+    ubfx x11, x8, #16, #12      // imm12
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x10, lsl #3]
+    cmp x15, x11
+    store_flags
+    gret
+.gadget cmp_imm_32
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #12
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x10, lsl #3]
+    cmp w15, w11
+    store_flags
+    gret
+.gadget cmp_reg_64
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #5
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x10, lsl #3]
+    ldr x16, [x14, x11, lsl #3]
+    cmp x15, x16
+    store_flags
+    gret
+.gadget cmp_reg_32
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #5
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x10, lsl #3]
+    ldr x16, [x14, x11, lsl #3]
+    cmp w15, w16
+    store_flags
+    gret
+
+// [T-ish-add-cmp-fuse] ADD Xd, Xn, #imm12 + CMP Xa, Xb (64-bit, no shift,
+// no sp/xzr) in one gadget: Skia's bounds checks (add x10, x8, #8; cmp x10,
+// x9). The compare's operands are read after the add's result is stored,
+// so any of them may be rd. Parameter: rd | rn << 8 | ra << 16 | rb << 24 |
+// imm12 << 32.
+.gadget fused_add_imm_cmp_reg_64
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #32, #12
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x10, lsl #3]
+    add x15, x15, x11
+    str x15, [x14, x9, lsl #3]
+    ubfx x10, x8, #16, #5
+    ubfx x11, x8, #24, #5
+    ldr x15, [x14, x10, lsl #3]
+    ldr x16, [x14, x11, lsl #3]
+    cmp x15, x16
+    store_flags
+    gret
+
+// [T-ish-pair-fuse] Two MOV Xd, Xm (64-bit) or two ADD Xd, Xn, #imm12
+// (64-bit, no shift, no sp/xzr) in one gadget, in order. Parameters: the
+// two instructions' own, in two words.
+.gadget mov_reg_x2
+    ldr x8, [_pc]
+    ldr x12, [_pc, #8]
+    add _pc, _pc, #16
+    and x9, x8, #0x1f
+    ubfx x11, x8, #16, #5
+    add x14, _cpu, #CPU_x0
+    ldr x16, [x14, x11, lsl #3]
+    str x16, [x14, x9, lsl #3]
+    and x9, x12, #0x1f
+    ubfx x11, x12, #16, #5
+    ldr x16, [x14, x11, lsl #3]
+    str x16, [x14, x9, lsl #3]
+    gret
+.gadget add_imm_64_x2
+    ldr x8, [_pc]
+    ldr x12, [_pc, #8]
+    add _pc, _pc, #16
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #12
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x10, lsl #3]
+    add x16, x15, x11
+    str x16, [x14, x9, lsl #3]
+    and x9, x12, #0x1f
+    ubfx x10, x12, #8, #5
+    ubfx x11, x12, #16, #12
+    ldr x15, [x14, x10, lsl #3]
+    add x16, x15, x11
+    str x16, [x14, x9, lsl #3]
+    gret
+
+// [T-ish-simd-ldst-imm] SIMD/FP loads and stores with an immediate offset in
+// one gadget: calc_addr_imm + ldr/str_simd_* were two dispatches for 7% of
+// the instructions of a Chromium render (Skia keeps vectors on the stack).
+// Parameter: rt | rn << 8 | offset << 16 (signed, bytes, the scaling done).
+// The _sp forms take the base from sp; the others from xn (rn != 31).
+.macro simd_addr_imm sp
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x23, x8, #0x1f
+    sbfx x10, x8, #16, #32
+.if \sp
+    ldr x12, [_cpu, #CPU_sp]
+.else
+    ubfx x9, x8, #8, #5
+    add x11, _cpu, #CPU_x0
+    ldr x12, [x11, x9, lsl #3]
+.endif
+    add _addr, x12, x10
+    and _addr, _addr, #0xffffffffffff
+.endm
+
+.gadget ldr_simd_s_imm
+    simd_addr_imm 0
+    read_prep 32, ldr_simd_s_imm_1
+    ldr w11, [_addr]
+    add x9, _cpu, #CPU_fp
+    add x9, x9, x23, lsl #4
+    str x11, [x9]
+    str xzr, [x9, #8]
+    gret
+    read_bullshit 32, ldr_simd_s_imm_1
+.gadget ldr_simd_d_imm
+    simd_addr_imm 0
+    read_prep 64, ldr_simd_d_imm_1
+    ldr x11, [_addr]
+    add x9, _cpu, #CPU_fp
+    add x9, x9, x23, lsl #4
+    str x11, [x9]
+    str xzr, [x9, #8]
+    gret
+    read_bullshit 64, ldr_simd_d_imm_1
+.gadget ldr_simd_q_imm
+    simd_addr_imm 0
+    read_prep 128, ldr_simd_q_imm_1
+    ldr x11, [_addr]
+    ldr x12, [_addr, #8]
+    add x9, _cpu, #CPU_fp
+    add x9, x9, x23, lsl #4
+    str x11, [x9]
+    str x12, [x9, #8]
+    gret
+    read_bullshit 128, ldr_simd_q_imm_1
+.gadget str_simd_s_imm
+    simd_addr_imm 0
+    add x9, _cpu, #CPU_fp
+    add x9, x9, x23, lsl #4
+    ldr x11, [x9]
+    write_prep 32, str_simd_s_imm_1
+    str w11, [_addr]
+    write_done 32, str_simd_s_imm_1
+    gret
+    write_bullshit 32, str_simd_s_imm_1
+.gadget str_simd_d_imm
+    simd_addr_imm 0
+    add x9, _cpu, #CPU_fp
+    add x9, x9, x23, lsl #4
+    ldr x11, [x9]
+    write_prep 64, str_simd_d_imm_1
+    str x11, [_addr]
+    write_done 64, str_simd_d_imm_1
+    gret
+    write_bullshit 64, str_simd_d_imm_1
+.gadget str_simd_q_imm
+    simd_addr_imm 0
+    add x9, _cpu, #CPU_fp
+    add x9, x9, x23, lsl #4
+    ldr x24, [x9]
+    ldr x25, [x9, #8]
+    write_prep 128, str_simd_q_imm_1
+    str x24, [_addr]
+    str x25, [_addr, #8]
+    write_done 128, str_simd_q_imm_1
+    gret
+    write_bullshit 128, str_simd_q_imm_1
+// pairs: rt2 << 48 added to the parameter
+.gadget ldp_simd_q_imm
+    simd_addr_imm 0
+    ubfx x24, x8, #48, #5
+    read_prep 256, ldp_simd_q_imm_1
+    ldr x11, [_addr]
+    ldr x12, [_addr, #8]
+    ldr x13, [_addr, #16]
+    ldr x14, [_addr, #24]
+    add x9, _cpu, #CPU_fp
+    add x10, x9, x23, lsl #4
+    str x11, [x10]
+    str x12, [x10, #8]
+    add x10, x9, x24, lsl #4
+    str x13, [x10]
+    str x14, [x10, #8]
+    gret
+    read_bullshit 256, ldp_simd_q_imm_1
+.gadget stp_simd_q_imm
+    simd_addr_imm 0
+    ubfx x24, x8, #48, #5
+    add x9, _cpu, #CPU_fp
+    add x10, x9, x23, lsl #4
+    ldr x19, [x10]
+    ldr x20, [x10, #8]
+    add x10, x9, x24, lsl #4
+    ldr x21, [x10]
+    ldr x22, [x10, #8]
+    write_prep 256, stp_simd_q_imm_1
+    str x19, [_addr]
+    str x20, [_addr, #8]
+    str x21, [_addr, #16]
+    str x22, [_addr, #24]
+    write_done 256, stp_simd_q_imm_1
+    gret
+    write_bullshit 256, stp_simd_q_imm_1
+.gadget ldp_simd_d_imm
+    simd_addr_imm 0
+    ubfx x24, x8, #48, #5
+    read_prep 128, ldp_simd_d_imm_1
+    ldr x11, [_addr]
+    ldr x12, [_addr, #8]
+    add x9, _cpu, #CPU_fp
+    add x10, x9, x23, lsl #4
+    str x11, [x10]
+    str xzr, [x10, #8]
+    add x10, x9, x24, lsl #4
+    str x12, [x10]
+    str xzr, [x10, #8]
+    gret
+    read_bullshit 128, ldp_simd_d_imm_1
+.gadget stp_simd_d_imm
+    simd_addr_imm 0
+    ubfx x24, x8, #48, #5
+    add x9, _cpu, #CPU_fp
+    add x10, x9, x23, lsl #4
+    ldr x19, [x10]
+    add x10, x9, x24, lsl #4
+    ldr x20, [x10]
+    write_prep 128, stp_simd_d_imm_1
+    str x19, [_addr]
+    str x20, [_addr, #8]
+    write_done 128, stp_simd_d_imm_1
+    gret
+    write_bullshit 128, stp_simd_d_imm_1
+
+.gadget ldr_simd_s_sp_imm
+    simd_addr_imm 1
+    read_prep 32, ldr_simd_s_sp_imm_1
+    ldr w11, [_addr]
+    add x9, _cpu, #CPU_fp
+    add x9, x9, x23, lsl #4
+    str x11, [x9]
+    str xzr, [x9, #8]
+    gret
+    read_bullshit 32, ldr_simd_s_sp_imm_1
+.gadget ldr_simd_d_sp_imm
+    simd_addr_imm 1
+    read_prep 64, ldr_simd_d_sp_imm_1
+    ldr x11, [_addr]
+    add x9, _cpu, #CPU_fp
+    add x9, x9, x23, lsl #4
+    str x11, [x9]
+    str xzr, [x9, #8]
+    gret
+    read_bullshit 64, ldr_simd_d_sp_imm_1
+.gadget ldr_simd_q_sp_imm
+    simd_addr_imm 1
+    read_prep 128, ldr_simd_q_sp_imm_1
+    ldr x11, [_addr]
+    ldr x12, [_addr, #8]
+    add x9, _cpu, #CPU_fp
+    add x9, x9, x23, lsl #4
+    str x11, [x9]
+    str x12, [x9, #8]
+    gret
+    read_bullshit 128, ldr_simd_q_sp_imm_1
+.gadget str_simd_s_sp_imm
+    simd_addr_imm 1
+    add x9, _cpu, #CPU_fp
+    add x9, x9, x23, lsl #4
+    ldr x11, [x9]
+    write_prep 32, str_simd_s_sp_imm_1
+    str w11, [_addr]
+    write_done 32, str_simd_s_sp_imm_1
+    gret
+    write_bullshit 32, str_simd_s_sp_imm_1
+.gadget str_simd_d_sp_imm
+    simd_addr_imm 1
+    add x9, _cpu, #CPU_fp
+    add x9, x9, x23, lsl #4
+    ldr x11, [x9]
+    write_prep 64, str_simd_d_sp_imm_1
+    str x11, [_addr]
+    write_done 64, str_simd_d_sp_imm_1
+    gret
+    write_bullshit 64, str_simd_d_sp_imm_1
+.gadget str_simd_q_sp_imm
+    simd_addr_imm 1
+    add x9, _cpu, #CPU_fp
+    add x9, x9, x23, lsl #4
+    ldr x24, [x9]
+    ldr x25, [x9, #8]
+    write_prep 128, str_simd_q_sp_imm_1
+    str x24, [_addr]
+    str x25, [_addr, #8]
+    write_done 128, str_simd_q_sp_imm_1
+    gret
+    write_bullshit 128, str_simd_q_sp_imm_1
+// pairs: rt2 << 48 added to the parameter
+.gadget ldp_simd_q_sp_imm
+    simd_addr_imm 1
+    ubfx x24, x8, #48, #5
+    read_prep 256, ldp_simd_q_sp_imm_1
+    ldr x11, [_addr]
+    ldr x12, [_addr, #8]
+    ldr x13, [_addr, #16]
+    ldr x14, [_addr, #24]
+    add x9, _cpu, #CPU_fp
+    add x10, x9, x23, lsl #4
+    str x11, [x10]
+    str x12, [x10, #8]
+    add x10, x9, x24, lsl #4
+    str x13, [x10]
+    str x14, [x10, #8]
+    gret
+    read_bullshit 256, ldp_simd_q_sp_imm_1
+.gadget stp_simd_q_sp_imm
+    simd_addr_imm 1
+    ubfx x24, x8, #48, #5
+    add x9, _cpu, #CPU_fp
+    add x10, x9, x23, lsl #4
+    ldr x19, [x10]
+    ldr x20, [x10, #8]
+    add x10, x9, x24, lsl #4
+    ldr x21, [x10]
+    ldr x22, [x10, #8]
+    write_prep 256, stp_simd_q_sp_imm_1
+    str x19, [_addr]
+    str x20, [_addr, #8]
+    str x21, [_addr, #16]
+    str x22, [_addr, #24]
+    write_done 256, stp_simd_q_sp_imm_1
+    gret
+    write_bullshit 256, stp_simd_q_sp_imm_1
+.gadget ldp_simd_d_sp_imm
+    simd_addr_imm 1
+    ubfx x24, x8, #48, #5
+    read_prep 128, ldp_simd_d_sp_imm_1
+    ldr x11, [_addr]
+    ldr x12, [_addr, #8]
+    add x9, _cpu, #CPU_fp
+    add x10, x9, x23, lsl #4
+    str x11, [x10]
+    str xzr, [x10, #8]
+    add x10, x9, x24, lsl #4
+    str x12, [x10]
+    str xzr, [x10, #8]
+    gret
+    read_bullshit 128, ldp_simd_d_sp_imm_1
+.gadget stp_simd_d_sp_imm
+    simd_addr_imm 1
+    ubfx x24, x8, #48, #5
+    add x9, _cpu, #CPU_fp
+    add x10, x9, x23, lsl #4
+    ldr x19, [x10]
+    add x10, x9, x24, lsl #4
+    ldr x20, [x10]
+    write_prep 128, stp_simd_d_sp_imm_1
+    str x19, [_addr]
+    str x20, [_addr, #8]
+    write_done 128, stp_simd_d_sp_imm_1
+    gret
+    write_bullshit 128, stp_simd_d_sp_imm_1
