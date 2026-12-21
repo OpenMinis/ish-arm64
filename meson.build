@@ -1825,6 +1825,7 @@ if get_option('kernel') == 'ish'
         'fs/fd.c',
         'fs/inode.c',
         'fs/stat.c',
+        'fs/xattr.c',
         'fs/dir.c',
         'fs/generic.c',
         'fs/path.c',

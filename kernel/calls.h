@@ -224,7 +224,18 @@ dword_t sys_statx(fd_t at_f, addr_t path_addr, int_t flags, uint_t mask, addr_t 
 dword_t sys_mount(addr_t source_addr, addr_t target_addr, addr_t type_addr, dword_t flags, addr_t data_addr);
 dword_t sys_umount2(addr_t target_addr, dword_t flags);
 
-dword_t sys_xattr_stub(addr_t path_addr, addr_t name_addr, addr_t value_addr, dword_t size, dword_t flags);
+dword_t sys_setxattr(addr_t path_addr, addr_t name_addr, addr_t value_addr, dword_t size, dword_t flags);
+dword_t sys_lsetxattr(addr_t path_addr, addr_t name_addr, addr_t value_addr, dword_t size, dword_t flags);
+dword_t sys_fsetxattr(fd_t f, addr_t name_addr, addr_t value_addr, dword_t size, dword_t flags);
+dword_t sys_getxattr(addr_t path_addr, addr_t name_addr, addr_t value_addr, dword_t size);
+dword_t sys_lgetxattr(addr_t path_addr, addr_t name_addr, addr_t value_addr, dword_t size);
+dword_t sys_fgetxattr(fd_t f, addr_t name_addr, addr_t value_addr, dword_t size);
+dword_t sys_listxattr(addr_t path_addr, addr_t list_addr, dword_t size);
+dword_t sys_llistxattr(addr_t path_addr, addr_t list_addr, dword_t size);
+dword_t sys_flistxattr(fd_t f, addr_t list_addr, dword_t size);
+dword_t sys_removexattr(addr_t path_addr, addr_t name_addr);
+dword_t sys_lremovexattr(addr_t path_addr, addr_t name_addr);
+dword_t sys_fremovexattr(fd_t f, addr_t name_addr);
 
 // process information
 pid_t_ sys_getpid(void);

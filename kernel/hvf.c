@@ -629,25 +629,6 @@ static void data_range(struct data *d, uintptr_t *lo, uintptr_t *hi) {
     *hi = (h + d->size + K16 - 1) & ~(uintptr_t) (K16 - 1);
 }
 
-// [T-ish-hvf-discard-remap] madvise(MADV_DONTNEED) gives a data object
-// fresh host pages (pt_discard_anon(): mmap MAP_FIXED over them). The VM's
-// stage 2 holds the pages it was given, not the host addresses: from then on
-// the guest read and wrote the old pages and the kernel the new ones.
-// chromium's PartitionAlloc frees that way, and the next opendir() got its
-// buffer there: getdents64() filled the kernel's copy, readdir() read zeros
-// (d_reclen 0) and returned the same empty entry forever.
-void hvf_data_remap(struct data *d, void *lo, void *hi) {
-    if (d->hvf_ipa == 0 || d->hvf_copy != NULL || (char *) hi <= (char *) lo)
-        return;
-    pthread_mutex_lock(&g_lock);
-    uint64_t ipa = d->hvf_ipa + (uint64_t) ((char *) lo - (char *) d->data);
-    size_t len = (size_t) ((char *) hi - (char *) lo);
-    HV(hv_vm_unmap)(ipa, len);
-    if (HV(hv_vm_map)(lo, ipa, len, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) != HV_SUCCESS)
-        HV(hv_vm_map)(lo, ipa, len, HV_MEMORY_READ | HV_MEMORY_EXEC);
-    pthread_mutex_unlock(&g_lock);
-}
-
 void hvf_data_free(struct data *d) {
     if (d->hvf_ipa == 0)
         return;
@@ -662,6 +643,29 @@ void hvf_data_free(struct data *d) {
         munmap((void *) lo, hi - lo);
     d->hvf_ipa = 0;
     d->hvf_copy = NULL;
+}
+
+// hv_vm_map() keeps the host pages it was given: after mmap(MAP_FIXED) put
+// fresh ones under [lo, hi), the VM would go on reading and writing the old
+// ones while ish's kernel (system calls, futexes) sees the new. For Go's
+// heap, above the shadow window, that is every MADV_DONTNEED of its
+// scavenger: the guest found its "zeroed" pages still holding old objects
+// (INV-261221-09). chromium's PartitionAlloc frees the same way, and the
+// next opendir() got its buffer there: getdents64() filled the kernel's copy
+// while readdir() read zeros (d_reclen 0) and returned one empty entry for
+// ever ([T-ish-hvf-discard-remap]).
+void hvf_data_remap(struct data *d, char *lo, char *hi) {
+    if (hi <= lo)
+        return;
+    pthread_mutex_lock(&g_lock);
+    if (d->hvf_ipa != 0 && d->hvf_copy == NULL) {
+        uint64_t ipa = d->hvf_ipa + (uint64_t) (lo - (char *) d->data);
+        HV(hv_vm_unmap)(ipa, hi - lo);
+        if (HV(hv_vm_map)(lo, ipa, hi - lo, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) != HV_SUCCESS)
+            fprintf(stderr, "iSH: hvf: remap of %#llx+%#llx failed\n", (unsigned long long) ipa,
+                    (unsigned long long) (hi - lo));
+    }
+    pthread_mutex_unlock(&g_lock);
 }
 
 // Where the VM sees the guest page e maps, 0 if nowhere. g_lock held.

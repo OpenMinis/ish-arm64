@@ -56,9 +56,9 @@ void hvf_mm_destroy(struct mem *mem);
 void hvf_region_remap(struct sba_region *r, uint64_t a, uint64_t b);
 void hvf_region_free(struct sba_region *r);
 void hvf_data_free(struct data *data);
-// The host pages [lo, hi) of data were replaced (mmap MAP_FIXED): the VM
-// still had the old ones.
-void hvf_data_remap(struct data *data, void *lo, void *hi);
+// data's host pages in [lo, hi) (host-page aligned) were replaced, as
+// MADV_DONTNEED does with fresh zero pages: the VM is given the new ones.
+void hvf_data_remap(struct data *data, char *lo, char *hi);
 void hvf_stats(void);
 
 #endif

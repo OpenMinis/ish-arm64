@@ -1515,7 +1515,7 @@ pages_t pt_discard_anon(struct mem *mem, page_t start, pages_t pages) {
         if (lo < hi && mmap(lo, hi - lo, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED) {
 #if ISH_HVF
-            hvf_data_remap(first->data, lo, hi);
+            hvf_data_remap(first->data, lo, hi);   // the VM held on to the old pages
 #endif
             memset(a, 0, lo - a);
             memset(hi, 0, b - hi);
