@@ -3392,6 +3392,15 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
                 case 3: store_gadget = gadget_store64; break;
                 }
                 gen(state, (uintptr_t) store_gadget);
+                // [T-ish-arm64-stlr-rcsc] ... and DMB after. LDAR/STLR are
+                // RCsc: an LDAR after an STLR is never seen before it, which
+                // Go's atomics (STLR stores, LDAR loads) need to be
+                // sequentially consistent - store my flag, then read yours.
+                // dmb+str then ldr+dmb leaves nothing between the str and
+                // the ldr, so the host let the load pass the store: with
+                // more than two threads go's compiler crashed or produced
+                // other code in about one std build of seven.
+                gen(state, (uintptr_t) gadget_dmb);
                 // No Rs writeback for STLR/STLLR (non-exclusive)
             }
         } else if (L) {
