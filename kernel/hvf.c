@@ -645,6 +645,26 @@ void hvf_data_free(struct data *d) {
     d->hvf_copy = NULL;
 }
 
+// hv_vm_map() keeps the host pages it was given: after mmap(MAP_FIXED) put
+// fresh ones under [lo, hi), the VM would go on reading and writing the old
+// ones while ish's kernel (system calls, futexes) sees the new. For Go's
+// heap, above the shadow window, that is every MADV_DONTNEED of its
+// scavenger: the guest found its "zeroed" pages still holding old objects
+// (INV-261221-09).
+void hvf_data_remap(struct data *d, char *lo, char *hi) {
+    if (hi <= lo)
+        return;
+    pthread_mutex_lock(&g_lock);
+    if (d->hvf_ipa != 0 && d->hvf_copy == NULL) {
+        uint64_t ipa = d->hvf_ipa + (uint64_t) (lo - (char *) d->data);
+        HV(hv_vm_unmap)(ipa, hi - lo);
+        if (HV(hv_vm_map)(lo, ipa, hi - lo, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) != HV_SUCCESS)
+            fprintf(stderr, "iSH: hvf: remap of %#llx+%#llx failed\n", (unsigned long long) ipa,
+                    (unsigned long long) (hi - lo));
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
 // Where the VM sees the guest page e maps, 0 if nowhere. g_lock held.
 static uint64_t page_ipa(struct mem *mem, struct pt_entry *e) {
     struct sba_region *r = mem->sba;
