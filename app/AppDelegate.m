@@ -212,7 +212,15 @@ static void ish_install_anon_cap(void) {
     generic_mknodat(AT_PWD, "/dev/urandom", S_IFCHR|0666, dev_make(MEM_MAJOR, DEV_URANDOM_MINOR));
     
     generic_mkdirat(AT_PWD, "/dev/pts", 0755);
-    
+
+    // [T-ish-app-dev-shm] POSIX shared memory (shm_open, sem_open) lives in
+    // /dev/shm, as the CLI already has it: without it headless chromium dies
+    // at start ("Creating shared memory in /dev/shm/... failed", FATAL, then
+    // SIGSEGV) and Python's multiprocessing has no locks. A plain directory
+    // (a tmpfs on Linux).
+    generic_mkdirat(AT_PWD, "/dev/shm", 01777);
+    generic_setattrat(AT_PWD, "/dev/shm", (struct attr) {.type = attr_mode, .mode = S_IFDIR | 01777}, true);
+
     // Permissions on / have been broken for a while, let's fix them
     generic_setattrat(AT_PWD, "/", (struct attr) {.type = attr_mode, .mode = 0755}, false);
     
