@@ -1059,6 +1059,18 @@ static void ldr_far(struct em *e, int rd, unsigned off) {
         return;
     }
     unsigned r = (off + 4095) & ~4095u;
+    if (r >> 24) {
+        // [T-ish-far-large-index] past sub's 12-bit page count: a module's
+        // translations from index 2^18 on (far tables of 64 bytes each). The
+        // page count spilled into the opcode and the load read the wrong
+        // word, so an adr/adrp target lost its base (recording chromium,
+        // whose own code is far over 2^18 blocks, crashed with SIGSEGV).
+        put(e, 0xD2800000u | (off & 0xffffu) << 5 | (uint32_t) rd);                              // movz xd, #off & 0xffff
+        put(e, 0xF2A00000u | ((off >> 16) & 0xffffu) << 5 | (uint32_t) rd);                      // movk xd, #off >> 16, lsl #16
+        put(e, 0xCB000000u | ((uint32_t) rd << 16) | (FP << 5) | (uint32_t) rd);                  // sub xd, x29, xd
+        put(e, 0xF9400000u | ((uint32_t) rd << 5) | (uint32_t) rd);                               // ldr xd, [xd]
+        return;
+    }
     put(e, 0xD1400000u | (r >> 12) << 10 | (FP << 5) | (uint32_t) rd);                          // sub xd, x29, #r, lsl #12
     put(e, 0xF9400000u | ((r - off) / 8) << 10 | ((uint32_t) rd << 5) | (uint32_t) rd);          // ldr xd, [xd, #r - off]
 }
@@ -3899,6 +3911,7 @@ static void reg_install(struct fiber_block *b, struct jit_ctx *ctx, const struct
 // ISH_JIT_RECORD=<file>: at exit, write every translation of the modules whose
 // path contains ISH_JIT_RECORD_MOD (default "ld-musl") for an AOT exporter.
 static const char *rec_file, *rec_mod;
+static bool rec_hot;   // ISH_JIT_RECORD_HOT: a recording waits for blocks to get hot too
 static bool module_path_has(int mod, const char *sub);
 static bool rec_module(int mod) {
     return rec_file && module_path_has(mod, rec_mod);
@@ -5381,6 +5394,15 @@ static void jit_init(void) {
     cm_on = getenv("ISH_JIT_MAP") != NULL;
     rec_file = pic_on && have_region ? getenv("ISH_JIT_RECORD") : NULL;
     rec_mod = getenv("ISH_JIT_RECORD_MOD") ? getenv("ISH_JIT_RECORD_MOD") : "ld-musl";
+    // [T-ish-record-hot] ISH_JIT_RECORD_HOT=<n>: record only the blocks that
+    // ran n times. A recording translates every block of the module at once,
+    // and chromium's own code alone is more than the 120 MB code region holds
+    // (what runs after it fills is missing from the image).
+    const char *rec_hot_env = getenv("ISH_JIT_RECORD_HOT");
+    if (rec_file && rec_hot_env && atoi(rec_hot_env) > 1) {
+        rec_hot = true;
+        hot_after = atoi(rec_hot_env) < 65535 ? (unsigned) atoi(rec_hot_env) : 65535;
+    }
     if (have_region) {
         make_exit_stub();
         if (pic_on && n_pinned && !env_off("ISH_JIT_STUBS"))
@@ -5495,7 +5517,7 @@ void jit_block(struct fiber_block *b, struct jit_units *U) {
     // Most blocks run a few times (start-up code): translating them costs more
     // than it saves, so a block waits until it has run hot_after times. AOT
     // images and recordings translate (look up) every block at once.
-    if (hot_after > 1 && !aot_nimages && !rec_file) {
+    if (hot_after > 1 && !aot_nimages && (!rec_file || rec_hot)) {
         size_t size = offsetof(struct jit_units, u) + U->n * sizeof(U->u[0]);
         struct jit_units *keep = malloc(size);
         if (keep) {
