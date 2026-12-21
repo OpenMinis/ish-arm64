@@ -1893,6 +1893,182 @@ atomic_cas_segfault:
     gret
     write_bullshit 32, str32_imm_postidx_fast_1
 
+// [T-ish-gadget-idx-8-16] LDRB/LDRH/STRB/STRH with pre/post-index writeback in one
+// gadget (zero-extending loads only). Byte loops such as the PNG row filters
+// and zlib run [xN], #1 accesses, which took four dispatches each:
+// calc_addr + load/store + store_reg + writeback.
+.gadget ldr8_imm_preidx_fast
+    ldr x22, [_pc]
+    add _pc, _pc, #8
+    ubfx x9, x22, #8, #5
+    sbfx x10, x22, #16, #32
+    add x11, _cpu, #CPU_x0
+    ldr x12, [x11, x9, lsl #3]
+    add x26, x12, x10
+    and x26, x26, #0xffffffffffff
+    mov _addr, x26
+    mov x24, _addr
+    read_prep 8, ldr8_imm_preidx_fast_1
+    ldrb w23, [_addr]
+    add x11, _cpu, #CPU_x0
+    and x8, x22, #0x1f
+    str x23, [x11, x8, lsl #3]
+    ubfx x9, x22, #8, #5
+    str x26, [x11, x9, lsl #3]
+    gret
+    read_bullshit 8, ldr8_imm_preidx_fast_1
+
+.gadget str8_imm_preidx_fast
+    ldr x22, [_pc]
+    add _pc, _pc, #8
+    and x8, x22, #0x1f
+    add x11, _cpu, #CPU_x0
+    ldr x23, [x11, x8, lsl #3]
+    ubfx x9, x22, #8, #5
+    sbfx x10, x22, #16, #32
+    ldr x12, [x11, x9, lsl #3]
+    add x26, x12, x10
+    and x26, x26, #0xffffffffffff
+    mov _addr, x26
+    mov x24, _addr
+    write_prep 8, str8_imm_preidx_fast_1
+    strb w23, [_addr]
+    write_done 8, str8_imm_preidx_fast_1
+    add x11, _cpu, #CPU_x0
+    ubfx x9, x22, #8, #5
+    str x26, [x11, x9, lsl #3]
+    gret
+    write_bullshit 8, str8_imm_preidx_fast_1
+
+.gadget ldr8_imm_postidx_fast
+    ldr x22, [_pc]
+    add _pc, _pc, #8
+    ubfx x9, x22, #8, #5
+    sbfx x10, x22, #16, #32
+    add x11, _cpu, #CPU_x0
+    ldr x12, [x11, x9, lsl #3]
+    and _addr, x12, #0xffffffffffff
+    mov x24, _addr
+    add x26, x12, x10
+    and x26, x26, #0xffffffffffff
+    read_prep 8, ldr8_imm_postidx_fast_1
+    ldrb w23, [_addr]
+    add x11, _cpu, #CPU_x0
+    and x8, x22, #0x1f
+    str x23, [x11, x8, lsl #3]
+    ubfx x9, x22, #8, #5
+    str x26, [x11, x9, lsl #3]
+    gret
+    read_bullshit 8, ldr8_imm_postidx_fast_1
+
+.gadget str8_imm_postidx_fast
+    ldr x22, [_pc]
+    add _pc, _pc, #8
+    and x8, x22, #0x1f
+    add x11, _cpu, #CPU_x0
+    ldr x23, [x11, x8, lsl #3]
+    ubfx x9, x22, #8, #5
+    sbfx x10, x22, #16, #32
+    ldr x12, [x11, x9, lsl #3]
+    and _addr, x12, #0xffffffffffff
+    mov x24, _addr
+    add x26, x12, x10
+    and x26, x26, #0xffffffffffff
+    write_prep 8, str8_imm_postidx_fast_1
+    strb w23, [_addr]
+    write_done 8, str8_imm_postidx_fast_1
+    add x11, _cpu, #CPU_x0
+    ubfx x9, x22, #8, #5
+    str x26, [x11, x9, lsl #3]
+    gret
+    write_bullshit 8, str8_imm_postidx_fast_1
+
+.gadget ldr16_imm_preidx_fast
+    ldr x22, [_pc]
+    add _pc, _pc, #8
+    ubfx x9, x22, #8, #5
+    sbfx x10, x22, #16, #32
+    add x11, _cpu, #CPU_x0
+    ldr x12, [x11, x9, lsl #3]
+    add x26, x12, x10
+    and x26, x26, #0xffffffffffff
+    mov _addr, x26
+    mov x24, _addr
+    read_prep 16, ldr16_imm_preidx_fast_1
+    ldrh w23, [_addr]
+    add x11, _cpu, #CPU_x0
+    and x8, x22, #0x1f
+    str x23, [x11, x8, lsl #3]
+    ubfx x9, x22, #8, #5
+    str x26, [x11, x9, lsl #3]
+    gret
+    read_bullshit 16, ldr16_imm_preidx_fast_1
+
+.gadget str16_imm_preidx_fast
+    ldr x22, [_pc]
+    add _pc, _pc, #8
+    and x8, x22, #0x1f
+    add x11, _cpu, #CPU_x0
+    ldr x23, [x11, x8, lsl #3]
+    ubfx x9, x22, #8, #5
+    sbfx x10, x22, #16, #32
+    ldr x12, [x11, x9, lsl #3]
+    add x26, x12, x10
+    and x26, x26, #0xffffffffffff
+    mov _addr, x26
+    mov x24, _addr
+    write_prep 16, str16_imm_preidx_fast_1
+    strh w23, [_addr]
+    write_done 16, str16_imm_preidx_fast_1
+    add x11, _cpu, #CPU_x0
+    ubfx x9, x22, #8, #5
+    str x26, [x11, x9, lsl #3]
+    gret
+    write_bullshit 16, str16_imm_preidx_fast_1
+
+.gadget ldr16_imm_postidx_fast
+    ldr x22, [_pc]
+    add _pc, _pc, #8
+    ubfx x9, x22, #8, #5
+    sbfx x10, x22, #16, #32
+    add x11, _cpu, #CPU_x0
+    ldr x12, [x11, x9, lsl #3]
+    and _addr, x12, #0xffffffffffff
+    mov x24, _addr
+    add x26, x12, x10
+    and x26, x26, #0xffffffffffff
+    read_prep 16, ldr16_imm_postidx_fast_1
+    ldrh w23, [_addr]
+    add x11, _cpu, #CPU_x0
+    and x8, x22, #0x1f
+    str x23, [x11, x8, lsl #3]
+    ubfx x9, x22, #8, #5
+    str x26, [x11, x9, lsl #3]
+    gret
+    read_bullshit 16, ldr16_imm_postidx_fast_1
+
+.gadget str16_imm_postidx_fast
+    ldr x22, [_pc]
+    add _pc, _pc, #8
+    and x8, x22, #0x1f
+    add x11, _cpu, #CPU_x0
+    ldr x23, [x11, x8, lsl #3]
+    ubfx x9, x22, #8, #5
+    sbfx x10, x22, #16, #32
+    ldr x12, [x11, x9, lsl #3]
+    and _addr, x12, #0xffffffffffff
+    mov x24, _addr
+    add x26, x12, x10
+    and x26, x26, #0xffffffffffff
+    write_prep 16, str16_imm_postidx_fast_1
+    strh w23, [_addr]
+    write_done 16, str16_imm_postidx_fast_1
+    add x11, _cpu, #CPU_x0
+    ubfx x9, x22, #8, #5
+    str x26, [x11, x9, lsl #3]
+    gret
+    write_bullshit 16, str16_imm_postidx_fast_1
+
 /*
  * STR XZR variants — rt=31 means store zero. Skips the load-from-cpu-state
  * step and writes directly. Same other constraints (rn != 31, etc.).

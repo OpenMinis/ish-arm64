@@ -170,6 +170,14 @@ extern void gadget_ldr64_imm_preidx_fast(void);
 extern void gadget_ldr64_imm_postidx_fast(void);
 extern void gadget_ldr32_imm_preidx_fast(void);
 extern void gadget_ldr32_imm_postidx_fast(void);
+extern void gadget_ldr8_imm_preidx_fast(void);
+extern void gadget_ldr8_imm_postidx_fast(void);
+extern void gadget_ldr16_imm_preidx_fast(void);
+extern void gadget_ldr16_imm_postidx_fast(void);
+extern void gadget_str8_imm_preidx_fast(void);
+extern void gadget_str8_imm_postidx_fast(void);
+extern void gadget_str16_imm_preidx_fast(void);
+extern void gadget_str16_imm_postidx_fast(void);
 extern void gadget_str64_imm_preidx_fast(void);
 extern void gadget_str64_imm_postidx_fast(void);
 extern void gadget_str32_imm_preidx_fast(void);
@@ -3199,6 +3207,23 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
         // - STR XZR: rn != 31, rt == 31, !is_load (store XZR is "store zero" idiom).
         // For LDR post-indexed where rt == rn, ARM CONSTRAINED UNPREDICTABLE behaviour;
         // we fall back to the 4-gadget chain rather than risk a wrong write order.
+        // Bytes and halfwords: zero-extending loads and stores (rt == 31 stores
+        // wzr: the chain below handles it).
+        if (!is_unscaled && rn != 31 && rt != 31 && size < 2 && (is_load ? opc == 1 && rn != rt : true)) {
+            uint64_t param = (uint64_t)(rt & 0x1f)
+                           | ((uint64_t)(rn & 0x1f) << 8)
+                           | (((uint64_t)(uint32_t)(int32_t)imm9) << 16);
+            void *g;
+            if (is_load)
+                g = size == 0 ? (is_pre_indexed ? gadget_ldr8_imm_preidx_fast : gadget_ldr8_imm_postidx_fast)
+                              : (is_pre_indexed ? gadget_ldr16_imm_preidx_fast : gadget_ldr16_imm_postidx_fast);
+            else
+                g = size == 0 ? (is_pre_indexed ? gadget_str8_imm_preidx_fast : gadget_str8_imm_postidx_fast)
+                              : (is_pre_indexed ? gadget_str16_imm_preidx_fast : gadget_str16_imm_postidx_fast);
+            gen(state, (uintptr_t) g);
+            gen(state, param);
+            return 1;
+        }
         if (!is_unscaled && rn != 31 && (size == 2 || size == 3)) {
             uint64_t param = (uint64_t)(rt & 0x1f)
                            | ((uint64_t)(rn & 0x1f) << 8)
