@@ -947,7 +947,9 @@ void mem_remove_reservations(struct mem *mem, page_t start, pages_t pages) {
 }
 
 bool pt_is_hole(struct mem *mem, page_t start, pages_t pages) {
-    for (page_t page = start; page < start + pages; page++) {
+    // [T-ish-sparse-walks] past the page table's empty subtrees: chromium's
+    // mmap hints span gigabytes (a page at a time was 7% of its start-up)
+    for (page_t page = start; page < start + pages; mem_next_page(mem, &page)) {
         if (mem_pt(mem, page) != NULL)
             return false;
     }
