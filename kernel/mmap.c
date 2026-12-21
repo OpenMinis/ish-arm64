@@ -386,8 +386,13 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
         // Shadow window (kernel/sba.h): V8 asks for its heap pages at random
         // 48-bit addresses (NORESERVE, never MAP_FIXED), out of the window's
         // reach; the hint is only a hint, so they go in the window instead.
-        // Go's arena hints (no NORESERVE) stay where asked.
-        if (addr != 0 && !(flags & MMAP_FIXED) && (flags & MMAP_NORESERVE) &&
+        // [T-ish-go-heap-in-window] Go's too: its arena hints start at
+        // 0xc000000000, so every heap access of a Go program took the TLB
+        // path (36% of the samples in native code of go's compiler, which
+        // ran 12x native). A hint not honored is one Go gives back and tries
+        // the next of; when none is, it takes what mmap(NULL) gives, which
+        // is where this puts it anyway.
+        if (addr != 0 && !(flags & MMAP_FIXED) &&
                 page >= 0x100000 && ((uint64_t) page + pages) << PAGE_BITS > SBA_SPAN) {
             page_t in_window = sba_find_hole(current->mem, pages);
             if (in_window != BAD_PAGE)
