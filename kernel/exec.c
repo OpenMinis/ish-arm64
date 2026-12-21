@@ -1012,6 +1012,52 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
         }
     }
 
+    // [T-ish-go-build-parallel] GOMAXPROCS=2 above also sets how many
+    // packages `go build` / `go test` / `go vet` work on at once (-p defaults
+    // to GOMAXPROCS): two, whatever the CPU count, so a build used 2 of 12
+    // cores (sing-box: 574 s, 35 s natively). Many processes at once are not
+    // what GOMAXPROCS=2 is there for: compiling std with -p=12 at
+    // GOMAXPROCS=2 gave the native output in 10 runs of 10 and took as long
+    // as GOMAXPROCS=12, which miscompiled in about one run of seven. So give
+    // the go command its -p back through GOFLAGS (flags a go subcommand does
+    // not have are ignored there), unless GOFLAGS already sets one.
+    if (EMULATED) {
+        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        if (cpus > 2) {
+            char *e = envp, *found_at = NULL;
+            while (*e != '\0') {
+                if (strncmp(e, "GOFLAGS=", 8) == 0)
+                    found_at = e;
+                e += strlen(e) + 1;
+            }
+            size_t total_used = (e - envp) + 1;
+            char entry[256];
+            bool has_p = false;
+            if (found_at != NULL) {
+                const char *v = found_at + 8;
+                has_p = strncmp(v, "-p=", 3) == 0 || strstr(v, " -p=") != NULL ||
+                        strncmp(v, "-p ", 3) == 0 || strstr(v, " -p ") != NULL;
+                if (!has_p && snprintf(entry, sizeof(entry), "%s -p=%ld", found_at, cpus) >= (int) sizeof(entry))
+                    has_p = true;   // too long to rewrite: leave it alone
+            } else {
+                snprintf(entry, sizeof(entry), "GOFLAGS=-p=%ld", cpus);
+            }
+            if (!has_p) {
+                size_t entry_len = strlen(entry) + 1;
+                size_t old_len = found_at ? strlen(found_at) + 1 : 0;
+                if (total_used - old_len + entry_len + 1 <= ARGV_MAX) {
+                    if (found_at != NULL) {
+                        size_t tail = total_used - (found_at - envp) - old_len;
+                        memmove(found_at, found_at + old_len, tail);
+                        total_used -= old_len;
+                    }
+                    memcpy(envp + total_used - 1, entry, entry_len);
+                    envp[total_used - 1 + entry_len] = '\0';
+                }
+            }
+        }
+    }
+
     // Inject V8 flags for Node.js: the default set, or the jitless set as an explicit fallback
     // (both below). The notes that follow are about the jitless set, which was added
     // to work around scope corruption in emulation.
