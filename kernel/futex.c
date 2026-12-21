@@ -156,6 +156,21 @@ static addr_t futex_watch_addr(void) {
     return a;
 }
 
+// [T-ish-futex-uptime-clock] The wait loop only measures a relative timeout.
+// On Darwin CLOCK_MONOTONIC goes through _mach_boottime_usec() and
+// gettimeofday() on every read; with dozens of threads in timed waits
+// (Chromium), those reads were 6% of the host CPU of a page render.
+// CLOCK_UPTIME_RAW reads the counter and nothing else.
+static int64_t futex_now_ns(void) {
+#if defined(__APPLE__)
+    return (int64_t) clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t) now.tv_sec * 1000000000LL + now.tv_nsec;
+#endif
+}
+
 static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
     futex_dbg_set(current->pid, uaddr, val);
     struct futex *futex = futex_get(uaddr);
@@ -204,12 +219,8 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
 
         // Calculate deadline for timed waits
         int64_t deadline_ns = 0; // 0 = infinite
-        if (timeout) {
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            deadline_ns = (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec
-                        + (int64_t)timeout->tv_sec * 1000000000LL + timeout->tv_nsec;
-        }
+        if (timeout)
+            deadline_ns = futex_now_ns() + (int64_t)timeout->tv_sec * 1000000000LL + timeout->tv_nsec;
 
         current->blocking = true;
         int stall_count = 0;
@@ -220,10 +231,7 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
             // Compute poll timeout
             int poll_ms;
             if (deadline_ns) {
-                struct timespec now;
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
-                int64_t remain_ns = deadline_ns - now_ns;
+                int64_t remain_ns = deadline_ns - futex_now_ns();
                 if (remain_ns <= 0) { err = _ETIMEDOUT; break; }
                 // [T-ish-futex-subms-timeout] This used to be
                 // `remain_ms = remain / 1e6; if (remain_ms <= 0) ETIMEDOUT`:

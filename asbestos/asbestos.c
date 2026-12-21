@@ -1297,7 +1297,26 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 if (stage_trace_on())
                     atomic_fetch_add_explicit(&st_chain_attempts, 1, memory_order_relaxed);
             }
-            if (trylock(&asbestos->lock) == 0) {
+            // [T-ish-chain-precheck] Take the lock only when a link slot of
+            // last_block still holds this block's address. Most transitions
+            // that come back here match none (a ret or br, or a slot already
+            // linked elsewhere), and every one paid a trylock/unlock: 7% of
+            // the host CPU of a gadget-only Chromium render. A slot read
+            // racing with its linking is harmless: the check under the lock
+            // decides.
+            bool chain_wanted = false;
+            for (int i = 0; i < FIBER_LINKS && !chain_wanted; i++) {
+                uintptr_t *slot = last_block->jump_ip[i];
+                if (slot == NULL)
+                    continue;
+                uint64_t v = __atomic_load_n(slot, __ATOMIC_RELAXED);
+#ifdef GUEST_X86_64
+                chain_wanted = (v & ~(1ull << 63)) == block->addr;
+#else
+                chain_wanted = (v & 0xffffffff) == block->addr;
+#endif
+            }
+            if (chain_wanted && trylock(&asbestos->lock) == 0) {
                 // can't mint new pointers to a block that has been marked jetsam
                 // and is thus assumed to have no pointers left
                 if (!last_block->is_jetsam && !block->is_jetsam) {
