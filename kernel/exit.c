@@ -633,25 +633,25 @@ noreturn void do_exit_group(int status) {
             }
         } else {
 
-            // Give extra time for pthread cleanup on host system
-            // This ensures:
-            // 1. pthread_exit() completes for all threads
-            // 2. TLS destructors run
-            // 3. Host malloc/arena cleanup happens
-            // 4. Stack unwinding completes (glibc on ARM64)
-#ifndef _WIN32
-            // (Not on Windows: what the threads have left once out of the
-            // group, the key destructors of task.c and vm.c, touches nothing
-            // of the group's, and every program with threads took 50ms more
-            // to exit.)
-            struct timespec extra_delay = {0, 50 * 1000000L};  // 50ms for pthread cleanup
-            nanosleep(&extra_delay, NULL);
-#endif
-
+            // [T-ish-exit-no-fixed-delay] No sleep here. What the threads have
+            // left once out of the group - pthread_exit, the key destructors
+            // of task.c and vm.c - touches nothing of the group's (Windows
+            // dropped its sleep for that reason first). The 50 ms it was made
+            // every program with threads take that much longer to exit, and a
+            // build runs hundreds of them: `sb version` took 64 ms from its
+            // output to its exit, go build of sing-box paid it per package.
 #if __APPLE__
-            // Force malloc zone cleanup to release thread-specific caches
-            // This helps prevent pollution between guest processes
-            malloc_zone_pressure_relief(NULL, 0);
+            // Hand the malloc zones' free pages back to the system, but at most
+            // every 2 s: all guest processes share this host process's zones,
+            // and a busy build exits several processes a second.
+            static _Atomic uint64_t last_relief_ns;
+            struct timespec now_ts;
+            clock_gettime(CLOCK_MONOTONIC, &now_ts);
+            uint64_t now_ns = (uint64_t) now_ts.tv_sec * 1000000000ull + (uint64_t) now_ts.tv_nsec;
+            uint64_t last = atomic_load(&last_relief_ns);
+            if (now_ns - last >= 2000000000ull &&
+                    atomic_compare_exchange_strong(&last_relief_ns, &last, now_ns))
+                malloc_zone_pressure_relief(NULL, 0);
 #endif
         }
 
