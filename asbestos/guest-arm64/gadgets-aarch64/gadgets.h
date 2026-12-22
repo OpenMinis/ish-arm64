@@ -64,6 +64,11 @@ _addr   .req x7    // Changed from x3/x4 to x7 to avoid conflict with guest low 
 
 .extern fiber_exit
 
+// a base register of 31 is SP: gadgets load it as regs[31]
+.if CPU_sp - CPU_x0 - 31 * 8
+.error "SP does not follow x30 in struct cpu_state"
+.endif
+
 .macro .gadget name
     .global NAME(gadget_\()\name)
     .align 4
@@ -139,11 +144,10 @@ _addr   .req x7    // Changed from x3/x4 to x7 to avoid conflict with guest low 
     orr x8, x8, x10
 
     // TLB index calculation: (addr >> 12) ^ (addr >> 26) masked to TLB_SIZE-1
-    ubfx x9, x7, #12, #13       // (addr >> 12) & 0x1fff (TLB_BITS=13)
-    eor x9, x9, x7, lsr #25    // XOR with (addr >> 25) = (addr >> (12+13))
-    and w9, w9, #0x1fff          // mask to TLB_SIZE-1
-    lsl x9, x9, #5
-    add x9, x9, _tlb
+    // (TLB_BITS 13), times the size of an entry (32): the index stays at bit 12
+    eor x9, x7, x7, lsr #13
+    and x9, x9, #0x1fff000
+    add x9, _tlb, x9, lsr #7
 
     .ifc \type,read
         ldr x10, [x9, #TLB_ENTRY_page]

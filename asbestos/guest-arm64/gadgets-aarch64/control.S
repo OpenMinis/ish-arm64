@@ -283,23 +283,17 @@ ret_no_cache:
  * Code stream: [gadget addr][rt | sf<<8 (64-bit)][fake_target (64-bit)][fake_fallthrough (64-bit)]
  */
 .gadget cbz
-    ldr x8, [_pc]           // rt | sf<<8
-    add _pc, _pc, #8
-    ldr x9, [_pc]           // target (fake_ip or chained)
-    add _pc, _pc, #8
-    ldr x10, [_pc]          // fallthrough (fake_ip or chained)
+    ldp x8, x9, [_pc], #16
+    ldr x10, [_pc]
 
     and x11, x8, #0x1f      // rt
     ubfx x12, x8, #8, #1    // sf
 
     // Load register value
     add x13, _cpu, #CPU_x0
-    cmp x11, #31
-    b.eq 1f
     ldr x14, [x13, x11, lsl #3]
-    b 2f
-1:  mov x14, #0
-2:
+    cmp x11, #31
+    csel x14, xzr, x14, eq
     // For 32-bit, only check low 32 bits
     cbz x12, 3f
     b 4f
@@ -328,22 +322,16 @@ cbz_t_unchained:
  * Code stream: [gadget addr][rt | sf<<8 (64-bit)][fake_target (64-bit)][fake_fallthrough (64-bit)]
  */
 .gadget cbnz
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    ldr x9, [_pc]           // target
-    add _pc, _pc, #8
-    ldr x10, [_pc]          // fallthrough
+    ldp x8, x9, [_pc], #16
+    ldr x10, [_pc]
 
     and x11, x8, #0x1f
     ubfx x12, x8, #8, #1
 
     add x13, _cpu, #CPU_x0
-    cmp x11, #31
-    b.eq 1f
     ldr x14, [x13, x11, lsl #3]
-    b 2f
-1:  mov x14, #0
-2:
+    cmp x11, #31
+    csel x14, xzr, x14, eq
     cbz x12, 3f
     b 4f
 3:  and x14, x14, #0xffffffff
@@ -375,11 +363,8 @@ cbnz_t_unchained:
 
 // CBZ Xt, target (64-bit, rt!=31)
 .gadget cbz_64
-    ldr x8, [_pc]              // rt
-    add _pc, _pc, #8
-    ldr x9, [_pc]              // target
-    add _pc, _pc, #8
-    ldr x10, [_pc]             // fallthrough
+    ldp x8, x9, [_pc], #16
+    ldr x10, [_pc]
     add x13, _cpu, #CPU_x0
     ldr x14, [x13, x8, lsl #3] // load 64-bit register value
     cbz x14, cbz_64_taken
@@ -399,10 +384,7 @@ cbz_64_t_unchained:
 
 // CBZ Wt, target (32-bit, rt!=31)
 .gadget cbz_32
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    ldr x9, [_pc]
-    add _pc, _pc, #8
+    ldp x8, x9, [_pc], #16
     ldr x10, [_pc]
     add x13, _cpu, #CPU_x0
     ldr x14, [x13, x8, lsl #3] // load 64-bit, check only low 32
@@ -423,10 +405,7 @@ cbz_32_t_unchained:
 
 // CBNZ Xt, target (64-bit, rt!=31)
 .gadget cbnz_64
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    ldr x9, [_pc]
-    add _pc, _pc, #8
+    ldp x8, x9, [_pc], #16
     ldr x10, [_pc]
     add x13, _cpu, #CPU_x0
     ldr x14, [x13, x8, lsl #3]
@@ -447,10 +426,7 @@ cbnz_64_t_unchained:
 
 // CBNZ Wt, target (32-bit, rt!=31)
 .gadget cbnz_32
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    ldr x9, [_pc]
-    add _pc, _pc, #8
+    ldp x8, x9, [_pc], #16
     ldr x10, [_pc]
     add x13, _cpu, #CPU_x0
     ldr x14, [x13, x8, lsl #3]
@@ -492,11 +468,8 @@ cbnz_32_t_unchained:
  *   1111 (15) NV - (reserved, treated as AL)
  */
 .gadget bcond
-    ldr x8, [_pc]           // cond
-    add _pc, _pc, #8
-    ldr x9, [_pc]           // target (fake_ip or chained)
-    add _pc, _pc, #8
-    ldr x10, [_pc]          // fallthrough (fake_ip or chained)
+    ldp x8, x9, [_pc], #16
+    ldr x10, [_pc]
 
     // Extract condition code BEFORE loading flags
     and x8, x8, #0xf
@@ -624,19 +597,13 @@ bcond_not_taken_unchained:
     add x14, _cpu, #CPU_x0
 
     // Load rn value
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Load rm value
-    cmp x11, #31
-    b.eq 3f
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // Build jump table address for condition
     // Use x3 (was x18) for jump address since load_flags uses x17
     adr x3, csel_table
@@ -733,23 +700,17 @@ csel_store:
  * Otherwise: continue to next instruction
  */
 .gadget tbz
-    ldr x8, [_pc]           // rt | bit<<8
-    add _pc, _pc, #8
-    ldr x9, [_pc]           // target (fake_ip or chained)
-    add _pc, _pc, #8
-    ldr x10, [_pc]          // fallthrough (fake_ip or chained)
+    ldp x8, x9, [_pc], #16
+    ldr x10, [_pc]
 
     and x11, x8, #0x1f      // rt
     ubfx x12, x8, #8, #6    // bit position (0-63)
 
     // Load register value
     add x13, _cpu, #CPU_x0
-    cmp x11, #31
-    b.eq 1f
     ldr x14, [x13, x11, lsl #3]
-    b 2f
-1:  mov x14, #0
-2:
+    cmp x11, #31
+    csel x14, xzr, x14, eq
     // Create mask for the bit position
     mov x15, #1
     lsl x15, x15, x12       // x15 = 1 << bit_position
@@ -783,22 +744,16 @@ tbz_nt_unchained:
  * Otherwise: continue to next instruction
  */
 .gadget tbnz
-    ldr x8, [_pc]           // rt | bit<<8
-    add _pc, _pc, #8
-    ldr x9, [_pc]           // target
-    add _pc, _pc, #8
-    ldr x10, [_pc]          // fallthrough
+    ldp x8, x9, [_pc], #16
+    ldr x10, [_pc]
 
     and x11, x8, #0x1f      // rt
     ubfx x12, x8, #8, #6    // bit position
 
     add x13, _cpu, #CPU_x0
-    cmp x11, #31
-    b.eq 1f
     ldr x14, [x13, x11, lsl #3]
-    b 2f
-1:  mov x14, #0
-2:
+    cmp x11, #31
+    csel x14, xzr, x14, eq
     mov x15, #1
     lsl x15, x15, x12
 
@@ -846,19 +801,13 @@ tbnz_nt_unchained:
     add x14, _cpu, #CPU_x0
 
     // Load rn value
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Load rm value
-    cmp x11, #31
-    b.eq 3f
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // rm + 1 for false case
     add x16, x16, #1
 
@@ -962,18 +911,12 @@ csinc_store:
 
     add x14, _cpu, #CPU_x0
 
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
-    cmp x11, #31
-    b.eq 3f
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // NOT(rm) for false case
     mvn x16, x16
 
@@ -1077,18 +1020,12 @@ csinv_store:
 
     add x14, _cpu, #CPU_x0
 
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
-    cmp x11, #31
-    b.eq 3f
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // NEG(rm) for false case
     neg x16, x16
 
@@ -1232,11 +1169,8 @@ make_bcond le, le
  */
 .macro make_fused_cmp_bcond name, cond
 .gadget fused_cmp_bcond_\name
-    ldr x8, [_pc]               // rn | imm12<<8
-    add _pc, _pc, #8
-    ldr x9, [_pc]               // target (fake_ip or chained)
-    add _pc, _pc, #8
-    ldr x10, [_pc]              // fallthrough (fake_ip or chained)
+    ldp x8, x9, [_pc], #16
+    ldr x10, [_pc]
     and x11, x8, #0x1f          // rn
     ubfx x12, x8, #8, #12       // imm12
     // Load rn value
@@ -1274,11 +1208,8 @@ make_fused_cmp_bcond le, le
  */
 .macro make_fused_subs_bcond name, cond
 .gadget fused_subs_bcond_\name
-    ldr x8, [_pc]               // rd | rn<<8 | imm12<<16
-    add _pc, _pc, #8
-    ldr x9, [_pc]               // target
-    add _pc, _pc, #8
-    ldr x10, [_pc]              // fallthrough
+    ldp x8, x9, [_pc], #16
+    ldr x10, [_pc]
     and x11, x8, #0x1f          // rd
     ubfx x12, x8, #8, #5        // rn
     lsr x13, x8, #16            // imm12
@@ -1327,11 +1258,8 @@ make_fused_subs_bcond le, le
  */
 .macro make_fused_cmp32_bcond name, cond
 .gadget fused_cmp32_bcond_\name
-    ldr x8, [_pc]               // rn | imm12<<8
-    add _pc, _pc, #8
-    ldr x9, [_pc]               // target
-    add _pc, _pc, #8
-    ldr x10, [_pc]              // fallthrough
+    ldp x8, x9, [_pc], #16
+    ldr x10, [_pc]
     and x11, x8, #0x1f          // rn
     ubfx x12, x8, #8, #12       // imm12
     add x13, _cpu, #CPU_x0
@@ -1365,11 +1293,8 @@ make_fused_cmp32_bcond le, le
  */
 .macro make_fused_subs32_bcond name, cond
 .gadget fused_subs32_bcond_\name
-    ldr x8, [_pc]               // rd | rn<<8 | imm12<<16
-    add _pc, _pc, #8
-    ldr x9, [_pc]               // target
-    add _pc, _pc, #8
-    ldr x10, [_pc]              // fallthrough
+    ldp x8, x9, [_pc], #16
+    ldr x10, [_pc]
     and x11, x8, #0x1f          // rd
     ubfx x12, x8, #8, #5        // rn
     lsr x13, x8, #16            // imm12
@@ -1459,11 +1384,8 @@ make_fused_and_cmp32_bcond le, le
  */
 .macro make_fused_cmp_reg_bcond name, cond
 .gadget fused_cmp_reg_bcond_\name
-    ldr x8, [_pc]               // rn | rm<<8
-    add _pc, _pc, #8
-    ldr x9, [_pc]               // target
-    add _pc, _pc, #8
-    ldr x10, [_pc]              // fallthrough
+    ldp x8, x9, [_pc], #16
+    ldr x10, [_pc]
     and x11, x8, #0x1f          // rn
     ubfx x12, x8, #8, #5        // rm
     add x13, _cpu, #CPU_x0
@@ -1497,11 +1419,8 @@ make_fused_cmp_reg_bcond le, le
  */
 .macro make_fused_subs_reg_bcond name, cond
 .gadget fused_subs_reg_bcond_\name
-    ldr x8, [_pc]               // rd | rn<<8 | rm<<16
-    add _pc, _pc, #8
-    ldr x9, [_pc]               // target
-    add _pc, _pc, #8
-    ldr x10, [_pc]              // fallthrough
+    ldp x8, x9, [_pc], #16
+    ldr x10, [_pc]
     and x11, x8, #0x1f          // rd
     ubfx x12, x8, #8, #5        // rn
     ubfx x13, x8, #16, #5       // rm

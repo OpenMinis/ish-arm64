@@ -32,12 +32,7 @@
 
     // Load base register (or SP if rn == 31)
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x12, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x12, [_cpu, #CPU_sp]
-2:
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
     // Calculate address (64-bit for 48-bit address space)
     add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
@@ -274,19 +269,11 @@
 
     // Load base register (or SP if rn == 31)
     add x13, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x14, [x13, x9, lsl #3]
-    b 2f
-1:  ldr x14, [_cpu, #CPU_sp]
-2:
+    ldr x14, [x13, x9, lsl #3]   // (31: SP follows x30)
     // Load index register
-    cmp x10, #31
-    b.eq 3f
     ldr x15, [x13, x10, lsl #3]
-    b 4f
-3:  mov x15, #0
-4:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Apply extend based on option
     // option values: 0=UXTB,1=UXTH,2=UXTW,3=UXTX,4=SXTB,5=SXTH,6=SXTW,7=SXTX
     cmp x11, #4
@@ -491,12 +478,8 @@
     ubfx x9, x22, #8, #5       // rn
     lsr x10, x22, #16           // offset (unsigned)
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x12, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x12, [_cpu, #CPU_sp]
-2:  add _addr, x12, x10
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
+    add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
     read_prep 64, load64_imm_1
@@ -517,12 +500,8 @@
     ubfx x9, x22, #8, #5
     lsr x10, x22, #16
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x12, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x12, [_cpu, #CPU_sp]
-2:  add _addr, x12, x10
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
+    add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
     read_prep 32, load32_imm_1
@@ -543,12 +522,8 @@
     ubfx x9, x22, #8, #5
     lsr x10, x22, #16
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x12, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x12, [_cpu, #CPU_sp]
-2:  add _addr, x12, x10
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
+    add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
     read_prep 16, load16_imm_1
@@ -569,12 +544,8 @@
     ubfx x9, x22, #8, #5
     lsr x10, x22, #16
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x12, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x12, [_cpu, #CPU_sp]
-2:  add _addr, x12, x10
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
+    add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
     read_prep 8, load8_imm_1
@@ -595,12 +566,8 @@
     ubfx x9, x22, #8, #5
     lsr x10, x22, #16
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x12, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x12, [_cpu, #CPU_sp]
-2:  add _addr, x12, x10
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
+    add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
     read_prep 32, load32_sx_imm_1
@@ -620,19 +587,13 @@
     add _pc, _pc, #8
     and x8, x22, #0x1f          // rt (source register)
     add x11, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
     ldr x23, [x11, x8, lsl #3]
-    b 2f
-1:  mov x23, #0                 // XZR
-2:  ubfx x9, x22, #8, #5       // rn
+    cmp x8, #31
+    csel x23, xzr, x23, eq
+ubfx x9, x22, #8, #5       // rn
     lsr x10, x22, #16           // offset
-    cmp x9, #31
-    b.eq 3f
-    ldr x12, [x11, x9, lsl #3]
-    b 4f
-3:  ldr x12, [_cpu, #CPU_sp]
-4:  add _addr, x12, x10
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
+    add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
     write_prep 64, store64_imm_1
@@ -648,19 +609,13 @@
     add _pc, _pc, #8
     and x8, x22, #0x1f
     add x11, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
     ldr x23, [x11, x8, lsl #3]
-    b 2f
-1:  mov x23, #0
-2:  ubfx x9, x22, #8, #5
+    cmp x8, #31
+    csel x23, xzr, x23, eq
+ubfx x9, x22, #8, #5
     lsr x10, x22, #16
-    cmp x9, #31
-    b.eq 3f
-    ldr x12, [x11, x9, lsl #3]
-    b 4f
-3:  ldr x12, [_cpu, #CPU_sp]
-4:  add _addr, x12, x10
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
+    add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
     write_prep 32, store32_imm_1
@@ -676,19 +631,13 @@
     add _pc, _pc, #8
     and x8, x22, #0x1f
     add x11, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
     ldr x23, [x11, x8, lsl #3]
-    b 2f
-1:  mov x23, #0
-2:  ubfx x9, x22, #8, #5
+    cmp x8, #31
+    csel x23, xzr, x23, eq
+ubfx x9, x22, #8, #5
     lsr x10, x22, #16
-    cmp x9, #31
-    b.eq 3f
-    ldr x12, [x11, x9, lsl #3]
-    b 4f
-3:  ldr x12, [_cpu, #CPU_sp]
-4:  add _addr, x12, x10
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
+    add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
     write_prep 16, store16_imm_1
@@ -704,19 +653,13 @@
     add _pc, _pc, #8
     and x8, x22, #0x1f
     add x11, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
     ldr x23, [x11, x8, lsl #3]
-    b 2f
-1:  mov x23, #0
-2:  ubfx x9, x22, #8, #5
+    cmp x8, #31
+    csel x23, xzr, x23, eq
+ubfx x9, x22, #8, #5
     lsr x10, x22, #16
-    cmp x9, #31
-    b.eq 3f
-    ldr x12, [x11, x9, lsl #3]
-    b 4f
-3:  ldr x12, [_cpu, #CPU_sp]
-4:  add _addr, x12, x10
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
+    add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
     write_prep 8, store8_imm_1
@@ -990,18 +933,11 @@
     ubfx x12, x22, #24, #3      // shift
     add x11, _cpu, #CPU_x0
     // Load base register (or SP if rn == 31)
-    cmp x9, #31
-    b.eq 1f
-    ldr x14, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x14, [_cpu, #CPU_sp]
-2:  // Load index as 32-bit (auto zero-extends)
-    cmp x10, #31
-    b.eq 3f
+    ldr x14, [x11, x9, lsl #3]   // (31: SP follows x30)
     ldr x15, [x11, x10, lsl #3]
-    b 4f
-3:  mov x15, #0
-4:  lsl x15, x15, x12           // apply shift
+    cmp x10, #31
+    csel x15, xzr, x15, eq
+    lsl x15, x15, x12           // apply shift
     add _addr, x14, x15
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
@@ -1024,12 +960,8 @@
     ubfx x10, x22, #16, #5
     ubfx x12, x22, #24, #3
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x14, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x14, [_cpu, #CPU_sp]
-2:  cmp x10, #31
+    ldr x14, [x11, x9, lsl #3]   // (31: SP follows x30)
+    cmp x10, #31
     b.eq 3f
     ldr x15, [x11, x10, lsl #3]
     b 4f
@@ -1057,12 +989,8 @@
     ubfx x10, x22, #16, #5
     ubfx x12, x22, #24, #3
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x14, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x14, [_cpu, #CPU_sp]
-2:  cmp x10, #31
+    ldr x14, [x11, x9, lsl #3]   // (31: SP follows x30)
+    cmp x10, #31
     b.eq 3f
     ldr x15, [x11, x10, lsl #3]
     b 4f
@@ -1090,12 +1018,8 @@
     ubfx x10, x22, #16, #5
     ubfx x12, x22, #24, #3
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x14, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x14, [_cpu, #CPU_sp]
-2:  cmp x10, #31
+    ldr x14, [x11, x9, lsl #3]   // (31: SP follows x30)
+    cmp x10, #31
     b.eq 3f
     ldr x15, [x11, x10, lsl #3]
     b 4f
@@ -1123,12 +1047,8 @@
     ubfx x10, x22, #16, #5
     ubfx x12, x22, #24, #3
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x14, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x14, [_cpu, #CPU_sp]
-2:  cmp x10, #31
+    ldr x14, [x11, x9, lsl #3]   // (31: SP follows x30)
+    cmp x10, #31
     b.eq 3f
     ldr x15, [x11, x10, lsl #3]
     b 4f
@@ -1154,20 +1074,14 @@
     add _pc, _pc, #8
     and x8, x22, #0x1f          // rt (source register)
     add x11, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
     ldr x23, [x11, x8, lsl #3]
-    b 2f
-1:  mov x23, #0
-2:  ubfx x9, x22, #8, #5       // rn
+    cmp x8, #31
+    csel x23, xzr, x23, eq
+ubfx x9, x22, #8, #5       // rn
     ubfx x10, x22, #16, #5      // rm
     ubfx x12, x22, #24, #3      // shift
-    cmp x9, #31
-    b.eq 3f
-    ldr x14, [x11, x9, lsl #3]
-    b 4f
-3:  ldr x14, [_cpu, #CPU_sp]
-4:  cmp x10, #31
+    ldr x14, [x11, x9, lsl #3]   // (31: SP follows x30)
+    cmp x10, #31
     b.eq 5f
     ldr x15, [x11, x10, lsl #3]
     b 6f
@@ -1189,20 +1103,14 @@
     add _pc, _pc, #8
     and x8, x22, #0x1f
     add x11, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
     ldr x23, [x11, x8, lsl #3]
-    b 2f
-1:  mov x23, #0
-2:  ubfx x9, x22, #8, #5
+    cmp x8, #31
+    csel x23, xzr, x23, eq
+ubfx x9, x22, #8, #5
     ubfx x10, x22, #16, #5
     ubfx x12, x22, #24, #3
-    cmp x9, #31
-    b.eq 3f
-    ldr x14, [x11, x9, lsl #3]
-    b 4f
-3:  ldr x14, [_cpu, #CPU_sp]
-4:  cmp x10, #31
+    ldr x14, [x11, x9, lsl #3]   // (31: SP follows x30)
+    cmp x10, #31
     b.eq 5f
     ldr x15, [x11, x10, lsl #3]
     b 6f
@@ -1224,20 +1132,14 @@
     add _pc, _pc, #8
     and x8, x22, #0x1f
     add x11, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
     ldr x23, [x11, x8, lsl #3]
-    b 2f
-1:  mov x23, #0
-2:  ubfx x9, x22, #8, #5
+    cmp x8, #31
+    csel x23, xzr, x23, eq
+ubfx x9, x22, #8, #5
     ubfx x10, x22, #16, #5
     ubfx x12, x22, #24, #3
-    cmp x9, #31
-    b.eq 3f
-    ldr x14, [x11, x9, lsl #3]
-    b 4f
-3:  ldr x14, [_cpu, #CPU_sp]
-4:  cmp x10, #31
+    ldr x14, [x11, x9, lsl #3]   // (31: SP follows x30)
+    cmp x10, #31
     b.eq 5f
     ldr x15, [x11, x10, lsl #3]
     b 6f
@@ -1259,20 +1161,14 @@
     add _pc, _pc, #8
     and x8, x22, #0x1f
     add x11, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
     ldr x23, [x11, x8, lsl #3]
-    b 2f
-1:  mov x23, #0
-2:  ubfx x9, x22, #8, #5
+    cmp x8, #31
+    csel x23, xzr, x23, eq
+ubfx x9, x22, #8, #5
     ubfx x10, x22, #16, #5
     ubfx x12, x22, #24, #3
-    cmp x9, #31
-    b.eq 3f
-    ldr x14, [x11, x9, lsl #3]
-    b 4f
-3:  ldr x14, [_cpu, #CPU_sp]
-4:  cmp x10, #31
+    ldr x14, [x11, x9, lsl #3]   // (31: SP follows x30)
+    cmp x10, #31
     b.eq 5f
     ldr x15, [x11, x10, lsl #3]
     b 6f
@@ -1312,12 +1208,9 @@
 
     // Load Rs value (or zero for XZR)
     add x12, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
     ldr x13, [x12, x9, lsl #3]
-    b 2f
-1:  mov x13, #0
-2:
+    cmp x9, #31
+    csel x13, xzr, x13, eq
     // Call C helper: c_atomic_rmw(tlb, addr, value, size, op, &old)
     sub sp, sp, #16
     save_c
@@ -1356,19 +1249,13 @@ atomic_rmw_segfault:
 
     add x12, _cpu, #CPU_x0
     // Load expected value (rs)
-    cmp x9, #31
-    b.eq 3f
     ldr x13, [x12, x9, lsl #3]
-    b 4f
-3:  mov x13, #0
-4:
+    cmp x9, #31
+    csel x13, xzr, x13, eq
     // Load desired value (rt)
-    cmp x10, #31
-    b.eq 5f
     ldr x14, [x12, x10, lsl #3]
-    b 6f
-5:  mov x14, #0
-6:
+    cmp x10, #31
+    csel x14, xzr, x14, eq
     // Call C helper: c_atomic_cas(tlb, addr, expected, desired, size, &old)
     sub sp, sp, #16
     save_c
@@ -1417,12 +1304,9 @@ atomic_cas_segfault:
     add _pc, _pc, #8
     and x9, x8, #0x1f          // rt
     add x10, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
     ldr x11, [x10, x9, lsl #3]
-    b 2f
-1:  mov x11, #0
-2:
+    cmp x9, #31
+    csel x11, xzr, x11, eq
     save_c
     sub x0, _tlb, #TLB_entries
     mov x1, x11                // VA to invalidate
@@ -1576,11 +1460,10 @@ atomic_cas_segfault:
     and x8, x22, #0x1f          // rt
     ubfx x9, x22, #8, #5        // rt2
     add x10, _cpu, #CPU_x0
-    mov x23, #0
-    cmp x8, #31
-    b.eq 1f
     ldr x23, [x10, x8, lsl #3]
-1:  mov x25, #0
+    cmp x8, #31
+    csel x23, xzr, x23, eq
+    mov x25, #0
     cmp x9, #31
     b.eq 2f
     ldr x25, [x10, x9, lsl #3]
@@ -1600,11 +1483,10 @@ atomic_cas_segfault:
     and x8, x22, #0x1f          // rt
     ubfx x9, x22, #8, #5        // rt2
     add x10, _cpu, #CPU_x0
-    mov x23, #0
+    ldr x23, [x10, x8, lsl #3]
     cmp x8, #31
-    b.eq 1f
-    ldr x23, [x10, x8, lsl #3]  // load full 64-bit (upper 32 bits zero for W-reg ops)
-1:  mov x25, #0
+    csel x23, xzr, x23, eq
+    mov x25, #0
     cmp x9, #31
     b.eq 2f
     ldr x25, [x10, x9, lsl #3]
@@ -2212,18 +2094,14 @@ atomic_cas_segfault:
     add _pc, _pc, #8
     add x11, _cpu, #CPU_x0
     and x8, x22, #0x1f              // rt
-    cmp x8, #31
-    b.eq 1f
     ldr x23, [x11, x8, lsl #3]
-    b 2f
-1:  mov x23, #0
-2:  ubfx x8, x22, #8, #5            // rt2
     cmp x8, #31
-    b.eq 3f
+    csel x23, xzr, x23, eq
+ubfx x8, x22, #8, #5            // rt2
     ldr x25, [x11, x8, lsl #3]
-    b 4f
-3:  mov x25, #0
-4:  sbfx x10, x22, #16, #32
+    cmp x8, #31
+    csel x25, xzr, x25, eq
+sbfx x10, x22, #16, #32
     ldr x12, [_cpu, #CPU_sp]
     add x26, x12, x10               // new SP
     and x26, x26, #0xffffffffffff
@@ -2243,18 +2121,14 @@ atomic_cas_segfault:
     add _pc, _pc, #8
     add x11, _cpu, #CPU_x0
     and x8, x22, #0x1f
-    cmp x8, #31
-    b.eq 1f
     ldr x23, [x11, x8, lsl #3]
-    b 2f
-1:  mov x23, #0
-2:  ubfx x8, x22, #8, #5
     cmp x8, #31
-    b.eq 3f
+    csel x23, xzr, x23, eq
+ubfx x8, x22, #8, #5
     ldr x25, [x11, x8, lsl #3]
-    b 4f
-3:  mov x25, #0
-4:  sbfx x10, x22, #16, #32
+    cmp x8, #31
+    csel x25, xzr, x25, eq
+sbfx x10, x22, #16, #32
     ldr x12, [_cpu, #CPU_sp]
     and _addr, x12, #0xffffffffffff
     mov x24, _addr
@@ -2423,12 +2297,8 @@ atomic_cas_segfault:
     sbfx x10, x22, #24, #16        // signed offset in bytes
     // Load base register or SP
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x12, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x12, [_cpu, #CPU_sp]
-2:  add _addr, x12, x10
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
+    add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
     read_prep 128, ldp64_imm_1      // 16 bytes
@@ -2454,12 +2324,8 @@ atomic_cas_segfault:
     ubfx x9, x22, #16, #5
     sbfx x10, x22, #24, #16
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x12, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x12, [_cpu, #CPU_sp]
-2:  add _addr, x12, x10
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
+    add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
     read_prep 64, ldp32_imm_1       // 8 bytes (2x4)
@@ -2486,11 +2352,10 @@ atomic_cas_segfault:
     and x8, x22, #0x1f              // rt
     ubfx x9, x22, #8, #5            // rt2
     add x10, _cpu, #CPU_x0
-    mov x23, #0
-    cmp x8, #31
-    b.eq 1f
     ldr x23, [x10, x8, lsl #3]
-1:  mov x25, #0
+    cmp x8, #31
+    csel x23, xzr, x23, eq
+    mov x25, #0
     cmp x9, #31
     b.eq 2f
     ldr x25, [x10, x9, lsl #3]
@@ -2498,12 +2363,8 @@ atomic_cas_segfault:
     ubfx x9, x22, #16, #5           // rn
     sbfx x10, x22, #24, #16         // signed offset
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 3f
-    ldr x12, [x11, x9, lsl #3]
-    b 4f
-3:  ldr x12, [_cpu, #CPU_sp]
-4:  add _addr, x12, x10
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
+    add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
     write_prep 128, stp64_imm_1     // 16 bytes
@@ -2521,23 +2382,18 @@ atomic_cas_segfault:
     and x8, x22, #0x1f
     ubfx x9, x22, #8, #5
     add x10, _cpu, #CPU_x0
-    mov x23, #0
-    cmp x8, #31
-    b.eq 1f
     ldr x23, [x10, x8, lsl #3]
-1:  mov x25, #0
+    cmp x8, #31
+    csel x23, xzr, x23, eq
+    mov x25, #0
     cmp x9, #31
     b.eq 2f
     ldr x25, [x10, x9, lsl #3]
 2:  ubfx x9, x22, #16, #5
     sbfx x10, x22, #24, #16
     add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 3f
-    ldr x12, [x11, x9, lsl #3]
-    b 4f
-3:  ldr x12, [_cpu, #CPU_sp]
-4:  add _addr, x12, x10
+    ldr x12, [x11, x9, lsl #3]   // (31: SP follows x30)
+    add _addr, x12, x10
     and _addr, _addr, #0xffffffffffff
     mov x24, _addr
     write_prep 64, stp32_imm_1      // 8 bytes (2x4)
@@ -2688,12 +2544,9 @@ simd_interleaved_write_segfault:
 
     // Load offset from Rm
     add x11, _cpu, #CPU_x0
-    cmp x10, #31
-    b.eq 1f
     ldr x12, [x11, x10, lsl #3]
-    b 2f
-1:  mov x12, #0
-2:
+    cmp x10, #31
+    csel x12, xzr, x12, eq
     // Load current base and update
     cmp x9, #31
     b.eq 3f
@@ -3365,12 +3218,9 @@ ldxr_done:
 
     // Load the new value from Rt
     add x12, _cpu, #CPU_x0
-    cmp x23, #31
-    b.eq 1f
     ldr x13, [x12, x23, lsl #3]
-    b 2f
-1:  mov x13, #0                  // XZR
-2:
+    cmp x23, #31
+    csel x13, xzr, x13, eq
     // Load expected value from exclusive monitor
     ldr x14, [_cpu, #CPU_excl_val]
 
@@ -3514,12 +3364,10 @@ ldxp_c_segfault:
 
     // Load new values from Rt / Rt2 (XZR reads as 0)
     add x12, _cpu, #CPU_x0
-    cmp x23, #31
-    b.eq 1f
     ldr x13, [x12, x23, lsl #3]
-    b 2f
-1:  mov x13, #0
-2:  cmp x25, #31
+    cmp x23, #31
+    csel x13, xzr, x13, eq
+    cmp x25, #31
     b.eq 3f
     ldr x14, [x12, x25, lsl #3]
     b 4f

@@ -191,12 +191,7 @@
 0:
     // Load Rn (or SP if rn == 31)
     add x14, _cpu, #CPU_x0
-    cmp x10, #31
-    b.eq 1f
-    ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  ldr x15, [_cpu, #CPU_sp]
-2:
+    ldr x15, [x14, x10, lsl #3]   // (31: SP follows x30)
     // Check if we need to set flags
     cbz x13, add_imm_no_flags
 
@@ -251,12 +246,7 @@ add_imm_store_result:
     lsl x11, x11, #12
 0:
     add x14, _cpu, #CPU_x0
-    cmp x10, #31
-    b.eq 1f
-    ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  ldr x15, [_cpu, #CPU_sp]
-2:
+    ldr x15, [x14, x10, lsl #3]   // (31: SP follows x30)
     // Check if we need to set flags
     cbz x13, sub_imm_no_flags
 
@@ -317,19 +307,13 @@ sub_imm_store_result:
     add x14, _cpu, #CPU_x0
 
     // Load Rn (XZR if rn == 31)
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Load Rm
-    cmp x11, #31
-    b.eq 3f
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // Apply shift to Rm
     // For 32-bit ops (sf=0), ASR must use w-register to sign-extend correctly
     cbz x3, 5f             // No shift if imm6 == 0
@@ -401,19 +385,13 @@ add_shift_asr32:
     add x14, _cpu, #CPU_x0
 
     // Load Rn (XZR if rn == 31)
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Load Rm
-    cmp x11, #31
-    b.eq 3f
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // Apply shift to Rm
     // For 32-bit ops (sf=0), ASR must use w-register to sign-extend correctly
     cbz x3, 5f             // No shift if imm6 == 0
@@ -488,19 +466,13 @@ sub_shift_asr32:
 
     // Load Rn (XZR if rn == 31, NOT SP - ADDS uses zero register)
     // Note: For ADDS/SUBS with S flag set, x31 is XZR, not SP
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0             // XZR for ADDS (not SP)
-2:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Load Rm (XZR if rm == 31)
-    cmp x11, #31
-    b.eq 3f
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // Apply shift
     // For 32-bit ops (sf=0), ASR must use w-register to sign-extend correctly
     cbz x3, 5f
@@ -574,19 +546,13 @@ adds_store_flags:
 
     // Load Rn (XZR if rn == 31, NOT SP - SUBS uses zero register)
     // Note: For SUBS/ADDS with S flag set, x31 is XZR, not SP
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0             // XZR for SUBS (not SP)
-2:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Load Rm (XZR if rm == 31)
-    cmp x11, #31
-    b.eq 3f
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // Apply shift
     // For 32-bit ops (sf=0), ASR must use w-register to sign-extend correctly
     cbz x3, 5f
@@ -1059,19 +1025,13 @@ make_mul_wide mul_wide_adcs_64, 1
     add x14, _cpu, #CPU_x0
 
     // Load Rn
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Load Rm
-    cmp x11, #31
-    b.eq 3f
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // Load NZCV for carry-in
     load_flags
 
@@ -1121,19 +1081,13 @@ adc_done:
     add x14, _cpu, #CPU_x0
 
     // Load Rn
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Load Rm
-    cmp x11, #31
-    b.eq 3f
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // Load NZCV for carry-in
     load_flags
 
@@ -1183,19 +1137,13 @@ sbc_done:
     add x14, _cpu, #CPU_x0
 
     // Load rn (or 0 if rn==31)
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Load rm (or 0 if rm==31)
-    cmp x11, #31
-    b.eq 3f
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // If N=1 (BIC/BICS), invert rm
     cbz x19, and_reg_no_invert
     mvn x16, x16
@@ -1247,19 +1195,13 @@ and_reg_store_result:
     add x14, _cpu, #CPU_x0
 
     // Load rn (or 0 if rn==31)
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Load rm (or 0 if rm==31)
-    cmp x11, #31
-    b.eq 3f
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // If 32-bit, use W operations for shifts
     cbz x12, and_shifted_32
 
@@ -1351,19 +1293,13 @@ and_shifted_store:
     add x14, _cpu, #CPU_x0
 
     // Load Rn (or 0 if XZR)
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Load Rm (or 0 if XZR)
-    cmp x11, #31
-    b.eq 3f
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     cbz x12, orr_shifted_32
 
     // 64-bit shift
@@ -1442,19 +1378,13 @@ orr_shifted_store:
     add x14, _cpu, #CPU_x0
 
     // Load rn (or 0 if rn==31)
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Load rm (or 0 if rm==31)
-    cmp x11, #31
-    b.eq 3f
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     cbz x12, eor_shifted_32
 
     // 64-bit shift
@@ -1527,18 +1457,12 @@ eor_shifted_store:
 
     add x14, _cpu, #CPU_x0
 
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
-    cmp x11, #31
-    b.eq 3f
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // If N=1 (ORN), invert rm
     cbz x19, orr_reg_no_invert
     mvn x16, x16
@@ -1592,18 +1516,12 @@ orr_reg_no_invert:
 
     add x14, _cpu, #CPU_x0
 
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
-    cmp x11, #31
-    b.eq 3f
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     // If N=1 (EON), invert rm
     cbz x19, eor_reg_no_invert
     mvn x16, x16
@@ -1642,12 +1560,9 @@ eor_reg_no_invert:
 
     add x14, _cpu, #CPU_x0
 
-    cmp x11, #31
-    b.eq 1f
     ldr x15, [x14, x11, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x11, #31
+    csel x15, xzr, x15, eq
     // If S=1, use ands to set flags correctly
     cbz x13, and_imm_no_flags
 
@@ -1701,12 +1616,9 @@ and_imm_store_result:
 
     add x14, _cpu, #CPU_x0
 
-    cmp x11, #31
-    b.eq 1f
     ldr x15, [x14, x11, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x11, #31
+    csel x15, xzr, x15, eq
     orr x17, x15, x9
 
     cbz x12, 3f
@@ -1734,12 +1646,9 @@ and_imm_store_result:
 
     add x14, _cpu, #CPU_x0
 
-    cmp x11, #31
-    b.eq 1f
     ldr x15, [x14, x11, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x11, #31
+    csel x15, xzr, x15, eq
     eor x17, x15, x9
 
     cbz x12, 3f
@@ -1771,19 +1680,13 @@ and_imm_store_result:
 
     // Load Rn
     add x14, _cpu, #CPU_x0
-    cmp x10, #31
-    b.eq 1f
     ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
+    cmp x10, #31
+    csel x15, xzr, x15, eq
     // Load Rm
-    cmp x11, #31
-    b.eq 3f
     ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
+    cmp x11, #31
+    csel x16, xzr, x16, eq
     cbz x13, .Lextr_32
 
     // 64-bit EXTR
@@ -1915,19 +1818,13 @@ and_imm_store_result:
 
     // Load Rn value
     add x16, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
     ldr x17, [x16, x9, lsl #3]
-    b 2f
-1:  mov x17, #0
-2:
+    cmp x9, #31
+    csel x17, xzr, x17, eq
     // Load Rm value
-    cmp x10, #31
-    b.eq 3f
     ldr x3, [x16, x10, lsl #3]
-    b 4f
-3:  mov x3, #0
-4:
+    cmp x10, #31
+    csel x3, xzr, x3, eq
     // Evaluate condition
     // Set NZCV from x14 and use conditional branches
     msr nzcv, x14
@@ -2017,12 +1914,9 @@ ccmp_set_nzcv:
 
     // Load Rn value
     add x16, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
     ldr x17, [x16, x9, lsl #3]
-    b 2f
-1:  mov x17, #0
-2:
+    cmp x9, #31
+    csel x17, xzr, x17, eq
     // Evaluate condition based on current flags
     msr nzcv, x14
 
@@ -2098,19 +1992,13 @@ ccmpi_set_nzcv:
 
     // Load Rn value
     add x16, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
     ldr x17, [x16, x9, lsl #3]
-    b 2f
-1:  mov x17, #0
-2:
+    cmp x9, #31
+    csel x17, xzr, x17, eq
     // Load Rm value
-    cmp x10, #31
-    b.eq 3f
     ldr x3, [x16, x10, lsl #3]
-    b 4f
-3:  mov x3, #0
-4:
+    cmp x10, #31
+    csel x3, xzr, x3, eq
     // Evaluate condition
     msr nzcv, x14
 
@@ -2195,12 +2083,9 @@ ccmn_set_nzcv:
 
     // Load Rn value
     add x16, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
     ldr x17, [x16, x9, lsl #3]
-    b 2f
-1:  mov x17, #0
-2:
+    cmp x9, #31
+    csel x17, xzr, x17, eq
     // Evaluate condition based on current flags
     msr nzcv, x14
 
@@ -3960,12 +3845,9 @@ msub_store:
     and x8, x8, #0x1f       // rt
 
     add x9, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
     ldr x10, [x9, x8, lsl #3]
-    b 2f
-1:  mov x10, #0
-2:
+    cmp x8, #31
+    csel x10, xzr, x10, eq
     str x10, [_cpu, #CPU_tls_ptr]
     gret
 
@@ -4011,12 +3893,9 @@ msub_store:
     and x8, x8, #0x1f       // rt
 
     add x9, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
     ldr x10, [x9, x8, lsl #3]
-    b 2f
-1:  mov x10, #0
-2:
+    cmp x8, #31
+    csel x10, xzr, x10, eq
     str w10, [_cpu, #CPU_nzcv]
     gret
 
@@ -4028,12 +3907,9 @@ msub_store:
     and x8, x8, #0x1f       // rt
 
     add x9, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
     ldr x10, [x9, x8, lsl #3]
-    b 2f
-1:  mov x10, #0
-2:
+    cmp x8, #31
+    csel x10, xzr, x10, eq
     str w10, [_cpu, #CPU_fpcr]
     gret
 
@@ -4045,12 +3921,9 @@ msub_store:
     and x8, x8, #0x1f       // rt
 
     add x9, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
     ldr x10, [x9, x8, lsl #3]
-    b 2f
-1:  mov x10, #0
-2:
+    cmp x8, #31
+    csel x10, xzr, x10, eq
     str w10, [_cpu, #CPU_fpsr]
     gret
 
@@ -4262,12 +4135,9 @@ msub_store:
 
     // Load GPR value
     add x12, _cpu, #CPU_x0
-    cmp x10, #31
-    b.eq 1f
     ldr x13, [x12, x10, lsl #3]
-    b 2f
-1:  mov x13, #0             // XZR
-2:
+    cmp x10, #31
+    csel x13, xzr, x13, eq
     // Get vector register base
     add x15, _cpu, #CPU_fp
     lsl x16, x9, #4         // each V reg is 16 bytes
@@ -4937,12 +4807,9 @@ msub_store:
 
     // Load 64-bit value from GPR
     add x12, _cpu, #CPU_x0
-    cmp x10, #31
-    b.eq 1f
     ldr x13, [x12, x10, lsl #3]
-    b 2f
-1:  mov x13, #0
-2:
+    cmp x10, #31
+    csel x13, xzr, x13, eq
     // Compute address of destination vector element
     add x14, _cpu, #CPU_fp
     lsl x15, x9, #4
@@ -8996,12 +8863,9 @@ make_shift_right_scalar ssra, sshl, 1
 
     // Load integer value from GPR
     add x13, _cpu, #CPU_x0
-    cmp x10, #31
-    b.eq 1f
     ldr x14, [x13, x10, lsl #3]
-    b 2f
-1:  mov x14, #0             // XZR
-2:
+    cmp x10, #31
+    csel x14, xzr, x14, eq
     // If sf=0, zero-extend to 32-bit
     cbz x12, .Lucvtf_32bit_int
     // 64-bit integer -> convert to float
@@ -9047,12 +8911,9 @@ make_shift_right_scalar ssra, sshl, 1
     ubfx x12, x8, #18, #1   // sf
 
     add x13, _cpu, #CPU_x0
-    cmp x10, #31
-    b.eq 1f
     ldr x14, [x13, x10, lsl #3]
-    b 2f
-1:  mov x14, #0
-2:
+    cmp x10, #31
+    csel x14, xzr, x14, eq
     cbz x12, .Lscvtf_32bit_int
     b .Lscvtf_convert
 
@@ -9549,12 +9410,9 @@ make_fcvt_to_int fcvtzu, fcvtzu, fcvtzu, fcvtzu, fcvtzu
 
     // Load integer value from GPR
     add x13, _cpu, #CPU_x0
-    cmp x10, #31
-    b.eq 1f
     ldr x14, [x13, x10, lsl #3]
-    b 2f
-1:  mov x14, #0
-2:
+    cmp x10, #31
+    csel x14, xzr, x14, eq
 
 #if 0 // DEBUG FMOV GPR->FP
     stp x0, x1, [sp, #-96]!
@@ -9613,12 +9471,9 @@ make_fcvt_to_int fcvtzu, fcvtzu, fcvtzu, fcvtzu, fcvtzu
 
     // Load integer value from GPR
     add x13, _cpu, #CPU_x0
-    cmp x10, #31
-    b.eq 1f
     ldr x14, [x13, x10, lsl #3]
-    b 2f
-1:  mov x14, #0
-2:
+    cmp x10, #31
+    csel x14, xzr, x14, eq
     // Store to upper 64 bits of vector register
     add x15, _cpu, #CPU_fp
     lsl x16, x9, #4
