@@ -25,6 +25,9 @@
 #include <sys/types.h>
 
 #include "fs/netlink.h"
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 // ---- Linux wire format (same on every Linux arch) -----------------------
 
@@ -55,6 +58,12 @@ struct rtattr_l {
     uint16_t rta_type;
 };
 
+struct rtmsg_l {
+    uint8_t rtm_family, rtm_dst_len, rtm_src_len, rtm_tos;
+    uint8_t rtm_table, rtm_protocol, rtm_scope, rtm_type;
+    uint32_t rtm_flags;
+};
+
 #define NLMSG_ERROR_L 2
 #define NLMSG_DONE_L 3
 #define NLMSG_MIN_TYPE_L 0x10
@@ -68,7 +77,17 @@ struct rtattr_l {
 #define RTM_GETLINK_L 18
 #define RTM_NEWADDR_L 20
 #define RTM_GETADDR_L 22
+#define RTM_NEWROUTE_L 24
 #define RTM_GETROUTE_L 26
+
+#define RTA_DST_L 1
+#define RTA_OIF_L 4
+#define RTA_GATEWAY_L 5
+#define RTA_TABLE_L 15
+#define RT_TABLE_MAIN_L 254
+#define RTPROT_KERNEL_L 2
+#define RTPROT_BOOT_L 3
+#define RTN_UNICAST_L 1
 
 #define IFLA_ADDRESS_L 1
 #define IFLA_BROADCAST_L 2
@@ -521,10 +540,8 @@ static int emit_addr(const struct netlink_host_addr *a, uint32_t seq, netlink_st
 bool netlink_stub_route_empty(void) {
     static int cached = -1;
     if (cached == -1) {
-        // The host's routing table is not available to us, so a route dump
-        // is refused by default rather than answered with "no routes",
-        // which a caller would take for the truth. ISH_NETLINK_ROUTE=empty
-        // brings back the empty dump.
+        // Default: the host's routes (answer_getroute()). ISH_NETLINK_ROUTE=empty
+        // answers with an empty dump instead.
         const char *v = getenv("ISH_NETLINK_ROUTE");
         cached = (v != NULL && strcmp(v, "empty") == 0) ? 1 : 0;
     }
@@ -605,6 +622,98 @@ static int answer_getaddr(const struct nlmsghdr_l *h, netlink_stub_emit_t emit, 
     return err;
 }
 
+// The host's routes, asked for with a sysctl (local, nothing is sent).
+// Returns 1 if the host does not give them.
+static int answer_getroute(const struct nlmsghdr_l *h, netlink_stub_emit_t emit, void *ctx) {
+#if defined(__APPLE__)
+    // <net/route.h>, which the iOS SDK does not have
+    struct rt_msghdr_d {
+        uint16_t msglen;
+        uint8_t version, type;
+        uint16_t index;
+        int32_t flags, addrs, pid, seq, err, use;
+        uint32_t inits, metrics[14];
+    };
+    enum { RTF_GATEWAY_D = 0x2, RTF_LLINFO_D = 0x400, RTF_WASCLONED_D = 0x20000, RTF_IFSCOPE_D = 0x1000000 };
+    uint8_t want = h->nlmsg_len > sizeof(*h) ? *(const uint8_t *) (h + 1) : 0;
+    int mib[6] = {CTL_NET, PF_ROUTE, 0, 0, 1 /* NET_RT_DUMP */, 0};
+    size_t size = 0;
+    if (sysctl(mib, 6, NULL, &size, NULL, 0) != 0)
+        return 1;
+    size += size / 4 + 1024;   // it may grow before the second call
+    uint8_t *buf = malloc(size);
+    if (buf == NULL || sysctl(mib, 6, buf, &size, NULL, 0) != 0) {
+        free(buf);
+        return 1;
+    }
+    int err = 0;
+    for (size_t at = 0; err >= 0 && at + sizeof(struct rt_msghdr_d) <= size;) {
+        struct rt_msghdr_d rt;
+        memcpy(&rt, buf + at, sizeof(rt));
+        if (rt.msglen < sizeof(rt) || at + rt.msglen > size)
+            break;
+        const uint8_t *p = buf + at + sizeof(rt), *end = buf + at + rt.msglen;
+        at += rt.msglen;
+        // neighbours and per-destination clones, and the copies of a route
+        // that only sockets bound to one interface use
+        if (rt.flags & (RTF_LLINFO_D | RTF_WASCLONED_D | RTF_IFSCOPE_D))
+            continue;
+        // sockaddrs in order: destination, gateway, netmask
+        uint8_t sa[3][28] = {{0}};
+        for (int i = 0; i < 3; i++) {
+            if (!(rt.addrs & 1 << i))
+                continue;
+            if (p >= end)
+                break;
+            size_t len = p[0], step = len ? ALIGN4(len) : 4;
+            if (p + len > end)
+                break;
+            memcpy(sa[i], p, len < sizeof(sa[i]) ? len : sizeof(sa[i]));
+            p += step;
+        }
+        bool v6 = sa[0][1] == AF_INET6;
+        if (!v6 && sa[0][1] != AF_INET)
+            continue;
+        uint8_t family = v6 ? AF_INET6_L : AF_INET_L;
+        if (want != 0 && want != family)
+            continue;
+        size_t n = v6 ? 16 : 4, off = v6 ? 8 : 4;
+        uint8_t *dst = sa[0] + off, *gw = sa[1] + off;
+        if (v6 ? dst[0] == 0xff : dst[0] >= 224)
+            continue;   // multicast, broadcast
+        // BSD keeps the interface index inside a link-local address
+        if (v6 && dst[0] == 0xfe && (dst[1] & 0xc0) == 0x80)
+            dst[2] = dst[3] = 0;
+        if (v6 && gw[0] == 0xfe && (gw[1] & 0xc0) == 0x80)
+            gw[2] = gw[3] = 0;
+        uint8_t bits = rt.addrs & 4 ? prefix_len(sa[2] + off, n) : (uint8_t) (8 * n);
+        bool gateway = rt.flags & RTF_GATEWAY_D && sa[1][1] == sa[0][1];
+        struct msg m;
+        msg_begin(&m, RTM_NEWROUTE_L, NLM_F_MULTI_L, h->nlmsg_seq);
+        struct rtmsg_l *r = msg_reserve(&m, sizeof(*r));
+        r->rtm_family = family;
+        r->rtm_dst_len = bits;
+        r->rtm_table = RT_TABLE_MAIN_L;
+        r->rtm_protocol = gateway ? RTPROT_BOOT_L : RTPROT_KERNEL_L;
+        r->rtm_scope = gateway || v6 ? RT_SCOPE_UNIVERSE_L : RT_SCOPE_LINK_L;
+        r->rtm_type = RTN_UNICAST_L;
+        uint32_t table = RT_TABLE_MAIN_L, oif = rt.index;
+        msg_attr(&m, RTA_TABLE_L, &table, sizeof(table));
+        if (bits != 0)
+            msg_attr(&m, RTA_DST_L, dst, n);
+        if (gateway)
+            msg_attr(&m, RTA_GATEWAY_L, gw, n);
+        msg_attr(&m, RTA_OIF_L, &oif, sizeof(oif));
+        err = msg_end(&m, emit, ctx);
+    }
+    free(buf);
+    return err < 0 ? err : emit_done(h->nlmsg_seq, emit, ctx);
+#else
+    (void) h; (void) emit; (void) ctx;
+    return 1;
+#endif
+}
+
 int netlink_stub_answer(int protocol, const void *req, size_t req_len,
                         netlink_stub_emit_t emit, void *ctx,
                         struct netlink_stub_req *last) {
@@ -654,8 +763,13 @@ int netlink_stub_answer(int protocol, const void *req, size_t req_len,
         } else if (h.nlmsg_type == RTM_GETROUTE_L && netlink_stub_route_empty() &&
                    (h.nlmsg_flags & NLM_F_DUMP_L)) {
             err = emit_done(h.nlmsg_seq, emit, ctx);
+        } else if (h.nlmsg_type == RTM_GETROUTE_L && (h.nlmsg_flags & NLM_F_DUMP_L)) {
+            // Refused, not "no routes", if the host does not tell
+            err = answer_getroute(&one.h, emit, ctx);
+            if (err == 1)
+                err = emit_error(&one.h, EOPNOTSUPP_L, emit, ctx);
         } else {
-            // Routes, rules, neighbours, qdiscs, every change request: the
+            // One route, rules, neighbours, qdiscs, every change request: the
             // host has no answer, so say so at once.
             err = emit_error(&one.h, EOPNOTSUPP_L, emit, ctx);
         }

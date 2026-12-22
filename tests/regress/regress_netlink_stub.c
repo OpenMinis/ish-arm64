@@ -255,7 +255,8 @@ static int c_refused(void) {
     if (route_empty) {
         CHECK(d.done && !d.error && d.count == 0, "ISH_NETLINK_ROUTE=empty: expected an empty dump");
     } else {
-        CHECK(d.error && d.err == EOPNOTSUPP, "route dump: error=%d errno=%d, expected EOPNOTSUPP", d.error, d.err);
+        // the host's routes; a host that does not give them has it refused
+        CHECK((d.done && !d.error) || (d.error && d.err == EOPNOTSUPP), "route dump: done=%d error=%d errno=%d count=%d", d.done, d.error, d.err, d.count);
     }
     int types[] = {RTM_GETNEIGH, RTM_GETRULE, RTM_GETQDISC, RTM_NEWLINK, RTM_DELADDR};
     for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
