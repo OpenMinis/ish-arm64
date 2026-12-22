@@ -1015,6 +1015,18 @@ static inline size_t fiber_cache_hash(addr_t ip) {
     return (ip ^ (ip >> 12)) & (FIBER_CACHE_SIZE - 1);
 }
 
+// Is link slot value v the not yet linked address `addr`? Unlinked slots hold
+// the guest address with bit 63 set (and bit 62: jit_chain_refused()). All 48
+// bits count: V8 puts its code above 4 GB, and comparing the low 32 only left
+// every branch of it unlinked, a trip through the run loop each.
+static inline bool link_waits_for(uint64_t v, addr_t addr) {
+#ifdef GUEST_64BIT
+    return v >> 63 && (v & 0xffffffffffffull) == addr;
+#else
+    return (v & 0xffffffff) == addr;
+#endif
+}
+
 static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     struct asbestos *asbestos = cpu->mmu->asbestos;
 
@@ -1310,27 +1322,16 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 if (slot == NULL)
                     continue;
                 uint64_t v = __atomic_load_n(slot, __ATOMIC_RELAXED);
-#ifdef GUEST_X86_64
-                chain_wanted = (v & ~(1ull << 63)) == block->addr;
-#else
-                chain_wanted = (v & 0xffffffff) == block->addr;
-#endif
+                chain_wanted = link_waits_for(v, block->addr);
             }
             if (chain_wanted && trylock(&asbestos->lock) == 0) {
                 // can't mint new pointers to a block that has been marked jetsam
                 // and is thus assumed to have no pointers left
                 if (!last_block->is_jetsam && !block->is_jetsam) {
                     for (int i = 0; i < FIBER_LINKS; i++) {
-#ifdef GUEST_X86_64
-                        // fake_ip: the address with bit 63 set
                         if (last_block->jump_ip[i] == NULL ||
-                                (*last_block->jump_ip[i] & ~(1ull << 63)) != block->addr)
+                                !link_waits_for(*last_block->jump_ip[i], block->addr))
                             continue;
-#else
-                        if (last_block->jump_ip[i] == NULL ||
-                                (*last_block->jump_ip[i] & 0xffffffff) != block->addr)
-                            continue;
-#endif
 #ifdef ISH_JIT
                         if (!jit_chain_ok(last_block, i, block)) {
                             // still unchained, but its native code may enter block

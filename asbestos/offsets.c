@@ -133,6 +133,9 @@ void cpu() {
 
     OFFSET(FIBER_BLOCK, fiber_block, addr);
     OFFSET(FIBER_BLOCK, fiber_block, code);
+#ifdef ISH_JIT
+    OFFSET(FIBER_BLOCK, fiber_block, jit_pending);   // gadgets-aarch64/control.S
+#endif
 
     OFFSET(TLB, tlb, entries);
     OFFSET(TLB, tlb, mmu);

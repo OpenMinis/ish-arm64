@@ -61,6 +61,55 @@
 .endm
 
 /*
+ * Macro: indirect_dispatch
+ * Go on with the block at guest address x10 (already in CPU_pc) if this
+ * thread's block cache has it, else return to the run loop. It is the lookup
+ * the run loop makes, without leaving the gadgets: br, blr and a ret that
+ * misses the return cache are how interpreters, virtual calls and callbacks
+ * run, and each one used to cost a fiber_exit and a fiber_enter. A node test
+ * suite made 340 million of those trips, 98% of them for a cached block.
+ */
+.macro indirect_dispatch
+#ifndef DISABLE_BLOCK_CHAINING
+    // blocks invalidated since the cache was filled?
+    ldur x12, [_tlb, #(TLB_mmu - TLB_entries)]
+    ldr x12, [x12, #MMU_asbestos]
+    ldr w12, [x12, #ASBESTOS_invalidate_gen]
+    add x11, _tlb, #((TLB_block_cache_gen - TLB_entries) >> 12), lsl #12
+    ldr w11, [x11, #((TLB_block_cache_gen - TLB_entries) & 0xfff)]
+    cmp w11, w12
+    b.ne 7779f
+    // fiber_cache_hash()
+    eor x11, x10, x10, lsr #12
+    and x11, x11, #0xfff
+    add x12, _tlb, #((TLB_block_cache - TLB_entries) >> 12), lsl #12
+    ldr x9, [x12, x11, lsl #3]
+    cbz x9, 7779f
+    ldr x12, [x9, #FIBER_BLOCK_addr]
+    cmp x12, x10
+    b.ne 7779f
+#ifdef ISH_JIT
+    ldr x12, [x9, #FIBER_BLOCK_jit_pending]   // the run loop counts its entries
+    cbnz x12, 7779f
+#endif
+    // as inline_chain: timer, poke
+    ldr w8, [_cpu, #CPU_cycle]
+    add w8, w8, #1
+    str w8, [_cpu, #CPU_cycle]
+    tst w8, #0x3ff
+    b.eq 7779f
+    ldr x8, [_cpu, #CPU_poked_ptr]
+    ldrb w8, [x8]
+    cbnz w8, 7779f
+    str x9, [_cpu, #LOCAL_last_block]
+    add _pc, x9, #FIBER_BLOCK_code
+    gret
+7779:
+#endif
+    b fiber_ret
+.endm
+
+/*
  * Unconditional branch (B)
  * Code stream: [gadget addr][fake_target (64-bit)]
  *
@@ -113,7 +162,7 @@
  * Branch to register (BR)
  * Code stream: [gadget addr][rn (64-bit)]
  *
- * Indirect branch - always returns to main loop since we don't know the target.
+ * The target is only known now: indirect_dispatch looks it up.
  */
 .gadget branch_reg
     ldr x8, [_pc]           // rn
@@ -127,8 +176,7 @@
     // neither should land in cpu->pc uncleaned.
     and x10, x10, #0xffffffffffff
     str x10, [_cpu, #CPU_pc]
-    // Indirect branch: always return to main loop
-    b fiber_ret
+    indirect_dispatch
 
 /*
  * Branch to register with link (BLR)
@@ -157,7 +205,7 @@
     // Mask to 48-bit (see branch_reg for rationale)
     and x10, x10, #0xffffffffffff
     str x10, [_cpu, #CPU_pc]
-    b fiber_ret
+    indirect_dispatch
 #else
 /*
  * Code stream: [gadget addr][rn (64-bit)][return addr (64-bit)]
@@ -177,8 +225,7 @@
     // Mask to 48-bit (see branch_reg for rationale)
     and x10, x10, #0xffffffffffff
     str x10, [_cpu, #CPU_pc]
-    // Indirect branch: always return to main loop
-    b fiber_ret
+    indirect_dispatch
 #endif
 
 /*
@@ -229,7 +276,7 @@ ret_unchained:
     b fiber_ret
 ret_no_cache:
 #endif
-    b fiber_ret
+    indirect_dispatch
 
 /*
  * Compare and branch if zero (CBZ)
