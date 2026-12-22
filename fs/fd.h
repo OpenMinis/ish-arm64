@@ -18,6 +18,8 @@ struct fd {
     const struct fd_ops *ops;
     struct list poll_fds;
     lock_t poll_lock;
+    struct fd *wake_next; // poll_wakeup_later()'s queue
+    int wake_events;      // not 0: in that queue
     unsigned long offset;
     // Links this fd into the global pidfd registry (pidfd_open only).
     struct list pidfd_links;

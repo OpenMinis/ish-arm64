@@ -98,6 +98,11 @@ int poll_del_fd(struct poll *poll, struct fd *fd, int fd_no);
 // generate a new edge-triggered notification.
 // please do not call this while holding any locks you would acquire in your poll operation
 void poll_wakeup(struct fd *fd, int events);
+// The same, from a thread that holds no locks. For callers that may hold any
+// lock, e.g. whoever sends a signal: the tty does that with its lock held, which
+// tty_poll takes under poll->lock. `fd` may be on its way out (refcount 0) as
+// long as it is not freed during the call.
+void poll_wakeup_later(struct fd *fd, int events);
 // Waits for events on the fds in this poll, and calls the callback for each one found.
 // Returns the number of times the callback returned 1, or negative for error.
 typedef int (*poll_callback_t)(void *context, int types, union poll_fd_info info);

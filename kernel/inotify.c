@@ -64,8 +64,8 @@ struct watch {
 
 atomic_uint inotify_watch_count;
 
-// Protects everything above. fd->poll_lock and poll->lock are taken inside it;
-// inotify_poll is called with those held, so it must not take it.
+// Protects everything above. inotify_poll is called with poll locks held and
+// must not take it.
 static lock_t inotify_lock = LOCK_INITIALIZER;
 #define PATH_BUCKETS 1024
 static struct list path_buckets[PATH_BUCKETS];
@@ -105,7 +105,7 @@ static void queue_event(struct inotify *in, int wd, uint32_t mask, uint32_t cook
     list_add_tail(&in->events, &event->links);
     __atomic_store_n(&in->num_events, in->num_events + 1, __ATOMIC_RELEASE);
     notify(&in->fd->cond);
-    poll_wakeup(in->fd, POLL_READ);
+    poll_wakeup_later(in->fd, POLL_READ);   // a file can be closed with the mm lock held
 }
 
 static void watch_free(struct watch *watch, bool ignored) {

@@ -86,7 +86,7 @@ void signalfd_wake(int sig) {
     struct fd *fd;
     list_for_each_entry(&signalfds, fd, signalfd.links) {
         if (sigset_has(__atomic_load_n(&fd->signalfd.mask, __ATOMIC_ACQUIRE), sig))
-            poll_wakeup(fd, POLL_READ);
+            poll_wakeup_later(fd, POLL_READ);
     }
     unlock(&signalfds_lock);
 }
@@ -97,7 +97,7 @@ static struct task *other_queue(void) {
     return leader != current && leader->sighand == current->sighand ? leader : NULL;
 }
 
-// Lock-free: called with poll locks held, which signalfd_wake takes too.
+// Lock-free: called with poll locks held, and signals are sent with any lock held.
 static int signalfd_poll(struct fd *fd) {
     sigset_t_ mask = __atomic_load_n(&fd->signalfd.mask, __ATOMIC_ACQUIRE);
     sigset_t_ pending = __atomic_load_n(&current->pending, __ATOMIC_ACQUIRE);

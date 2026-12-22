@@ -1,5 +1,6 @@
 #include "util/timer.h"
 #include "kernel/task.h"
+#include <pthread.h>
 #include <string.h>
 #include <poll.h>
 #include <sched.h>
@@ -395,6 +396,58 @@ void poll_wakeup(struct fd *fd, int events) {
         // oneshot?
     }
     unlock(&fd->poll_lock);
+}
+
+// The queue of poll_wakeup_later(), with a reference to every fd in it. The lock
+// is the innermost there is: nothing else is taken with it held.
+static pthread_mutex_t wake_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wake_cond = PTHREAD_COND_INITIALIZER;
+static struct fd *wake_queue;
+static bool wake_thread_started;
+
+static void *wake_thread(void *UNUSED(arg)) {
+    pthread_mutex_lock(&wake_lock);
+    for (;;) {
+        while (wake_queue == NULL)
+            pthread_cond_wait(&wake_cond, &wake_lock);
+        struct fd *fd = wake_queue;
+        wake_queue = fd->wake_next;
+        int events = fd->wake_events;
+        fd->wake_events = 0;
+        pthread_mutex_unlock(&wake_lock);
+        poll_wakeup(fd, events);
+        fd_close(fd);
+        pthread_mutex_lock(&wake_lock);
+    }
+    return NULL;
+}
+
+void poll_wakeup_later(struct fd *fd, int events) {
+    pthread_mutex_lock(&wake_lock);
+    if (!wake_thread_started) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, wake_thread, NULL) == 0) {
+            pthread_detach(thread);
+            wake_thread_started = true;
+        }
+    }
+    bool queued = fd->wake_events != 0;
+    if (!queued) {
+        // One that is being closed has nobody left to wake
+        unsigned refs = atomic_load(&fd->refcount);
+        while (refs != 0 && !atomic_compare_exchange_weak(&fd->refcount, &refs, refs + 1))
+            ;
+        if (refs != 0) {
+            fd->wake_next = wake_queue;
+            wake_queue = fd;
+            queued = true;
+        }
+    }
+    if (queued) {
+        fd->wake_events |= events;
+        pthread_cond_signal(&wake_cond);
+    }
+    pthread_mutex_unlock(&wake_lock);
 }
 
 // [T-ish-poll-spin-guard] A wait that keeps waking without anything becoming

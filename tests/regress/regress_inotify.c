@@ -197,10 +197,52 @@ static void test_signalfd(void) {
     sigprocmask(SIG_SETMASK, &old, NULL);
 }
 
+// script(1) polls its terminal and a signalfd while stty in it changes the
+// window size: the SIGWINCH is sent with the terminal locked, and waking the
+// poll from there deadlocked all of iSH now and then.
+static void test_winch_storm(void) {
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    grantpt(master);
+    unlockpt(master);
+    char *name = ptsname(master);
+    int slave = open(name, O_RDWR | O_NOCTTY);
+    CHECK(master >= 0 && slave >= 0, "no pty: errno %d", errno);
+    sigset_t set, old;
+    sigemptyset(&set);
+    sigaddset(&set, SIGWINCH);
+    sigaddset(&set, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &set, &old);
+    int s = signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK);
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        ioctl(slave, TIOCSCTTY, 0);
+        for (int i = 0; i < 20000; i++) {
+            struct winsize w = {.ws_row = 20 + i % 2, .ws_col = 80};
+            ioctl(slave, TIOCSWINSZ, &w);
+        }
+        _exit(0);
+    }
+    for (;;) {
+        struct pollfd p[2] = {{.fd = master, .events = POLLIN}, {.fd = s, .events = POLLIN}};
+        poll(p, 2, 1);
+        struct signalfd_siginfo si;
+        while (read(s, &si, sizeof si) == sizeof si)
+            ;
+        if (waitpid(pid, NULL, WNOHANG) == pid)
+            break;
+    }
+    close(s);
+    close(slave);
+    close(master);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+}
+
 int main(void) {
     alarm(60);
     test_inotify();
     test_signalfd();
+    test_winch_storm();
     puts(failed ? "FAILED" : "PASS");
     return failed;
 }
