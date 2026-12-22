@@ -202,6 +202,10 @@ static void test_signalfd(void) {
 // poll from there deadlocked all of iSH now and then.
 static void test_winch_storm(void) {
     int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) {
+        printf("SKIP window size storm: no /dev/ptmx (a realfs rootfs has no devices)\n");
+        return;
+    }
     grantpt(master);
     unlockpt(master);
     char *name = ptsname(master);
