@@ -1028,11 +1028,11 @@ int main(int argc, char *const argv[]) {
         }
     }
 
-    // Transparent forwarding (fs/xnet.h), for tests: the app configures it
-    // through the API instead.
+    // Transparent forwarding (fs/xnet.h), for tests and Minis for Windows,
+    // which runs this program: the other apps configure it through the API.
     {
         const char *xc = getenv("ISH_XNET_CONFIG");
-        if (xc != NULL && ish_xnet_load_file(xc) < 0)
+        if (xc != NULL && ish_xnet_follow_file(xc) < 0)
             fprintf(stderr, "ISH_XNET_CONFIG: cannot load %s\n", xc);
     }
 

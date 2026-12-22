@@ -280,7 +280,9 @@ static void ipv6(void) {
 
     long v6only = xstat("udp_pass_v6only");
     fd = socket(AF_INET6, SOCK_DGRAM, 0);
-    int one = 1;
+    int one = 1, v = -1;
+    socklen_t vlen = sizeof(v);
+    check(getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v, &vlen) == 0 && v == 0, "a new IPv6 socket is not IPV6_V6ONLY");
     setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
     sendto(fd, "x", 1, 0, (void *) &to, sizeof(to));
     check(xstat("udp_pass_v6only") == v6only + 1, "an IPV6_V6ONLY socket goes direct (it cannot reach the relay)");

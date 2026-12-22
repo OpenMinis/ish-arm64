@@ -8,6 +8,7 @@
 //   regress_xnet hook         forwarding, every path a guest can take
 //   regress_xnet entry-down   the entry is not there: connections go direct
 //   regress_xnet fail-closed  the entry is not there, fail_closed=1
+//   regress_xnet follow       the file appears and goes while this runs
 //   regress_xnet direct       prints what plain sockets do, for run.sh to
 //                             compare between builds and configurations
 //
@@ -596,12 +597,43 @@ static void direct(void) {
     close(u);
 }
 
+// The configuration file comes and goes under a running guest. run.sh writes
+// it at "want on" and deletes it at "want off".
+static int follow_until(int on) {
+    long end = now_ms() + 10000;
+    while (now_ms() < end) {
+        // Only a connection (or a datagram) makes iSH look at the file.
+        int fd = tcp(1);
+        connect4(fd, "127.0.0.1", 9);
+        close(fd);
+        if (xstat("enabled") == on && xstat("configured") == on)
+            return 1;
+        usleep(50000);
+    }
+    return 0;
+}
+
+static void follow(void) {
+    check(xstat("enabled") == 0 && xstat("configured") == 0, "no file: off");
+    printf("want on\n");
+    check(follow_until(1), "the file appeared: on, in a guest that was already running");
+    int fd = tcp(0);
+    check(connect4(fd, "198.18.0.1", 7) == 0 && echoes(fd, "followed\n"), "and a connection goes through the entry");
+    close(fd);
+    printf("want off\n");
+    check(follow_until(0), "the file is gone: off again");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     const char *mode = argc > 1 ? argv[1] : "hook";
     if (strcmp(mode, "direct") == 0) {
         direct();
         return 0;
+    }
+    if (strcmp(mode, "follow") == 0) {
+        follow();
+        return failed;
     }
     if (strcmp(mode, "entry-down") == 0 || strcmp(mode, "fail-closed") == 0) {
         entry_down(strcmp(mode, "fail-closed") == 0);

@@ -244,12 +244,16 @@ void ish_xnet_stats(struct ish_xnet_stats *out);
 // the length written, truncated to size - 1.
 size_t ish_xnet_describe(char *buf, size_t size);
 
-// For the command-line build only (main.c, ISH_XNET_CONFIG=<file>): apply a
-// configuration from a host file of "key=value" lines - port, user,
+// For the command-line build only (main.c, ISH_XNET_CONFIG=<file>): follow a
+// configuration in a host file of "key=value" lines - port, user,
 // password, conn_id (0/1), hook, exempt, udp_hook, resolvers, self
 // (comma-separated lists), dns_intercept, fail_closed (0/1), generation,
 // enabled (0/1). The app calls the functions
-// above instead. Returns 0 or -errno.
-int ish_xnet_load_file(const char *path);
+// above instead. The file is read now and looked at again when a guest
+// program connects or sends a datagram (at most every 250 ms): a guest that
+// is already running follows a new entry or new routes. No file = off, until
+// there is one. The writer must replace it in one step (rename). Returns 0 or
+// -errno.
+int ish_xnet_follow_file(const char *path);
 
 #endif

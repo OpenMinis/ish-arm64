@@ -2426,18 +2426,19 @@ static size_t split_list(char *value, const char **out, size_t max) {
     return n;
 }
 
-int ish_xnet_load_file(const char *path) {
-    FILE *f = fopen(path, "r");
-    if (f == NULL)
-        return -errno;
-    char line[1024], user[256] = "shell", pass[256] = "";
+// Applies a configuration text; it is taken apart in place.
+static int config_apply(char *text) {
+    char user[256] = "shell", pass[256] = "";
     char hook_buf[1024] = "", exempt_buf[1024] = "", self_buf[256] = "";
     char udp_buf[1024] = "", resolver_buf[256] = "";
     unsigned port = 0;
     int conn_id = 0, fail_closed = 0, enabled = 0, dns_intercept = 0;
     unsigned long long generation = 0;
-    while (fgets(line, sizeof(line), f) != NULL) {
-        line[strcspn(line, "\r\n")] = '\0';
+    for (char *line = text, *next; line != NULL; line = next) {
+        next = strchr(line, '\n');
+        if (next != NULL)
+            *next++ = '\0';
+        line[strcspn(line, "\r")] = '\0';
         char *eq = strchr(line, '=');
         if (line[0] == '#' || eq == NULL)
             continue;
@@ -2459,8 +2460,6 @@ int ish_xnet_load_file(const char *path) {
         else if (strcmp(key, "generation") == 0) generation = strtoull(value, NULL, 10);
 #undef TEXT
     }
-    fclose(f);
-    wipe(line, sizeof(line));
     const char *hook[32], *exempt[32], *self[4], *udp[32], *resolvers[8];
     struct ish_xnet_routes r = {
         .generation = generation,
@@ -2479,4 +2478,80 @@ int ish_xnet_load_file(const char *path) {
     if (err == 0)
         ish_xnet_set_enabled(enabled);
     return err;
+}
+
+// --- the followed file -----------------------------------------------------
+
+// How long a look at the file stands. Only connect() and datagram sends
+// look, so an idle guest costs nothing.
+#define XNET_FOLLOW_MS 250
+
+atomic_bool xnet_following;
+static lock_t follow_lock = LOCK_INITIALIZER;
+static atomic_long follow_at_ms;  // the next look
+// Guarded by follow_lock.
+static char *follow_path;
+static char follow_text[8192];    // as last applied; "" = no file
+
+// Reads the whole file into buf. A missing file reads as "".
+static int follow_read(char *buf, size_t size) {
+    // open(), not fopen(): on Windows only the px layer's open() lets the
+    // writer replace or delete the file meanwhile.
+    int fd = open(follow_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        buf[0] = '\0';
+        return errno == ENOENT ? 0 : -errno;
+    }
+    size_t len = 0;
+    int err = 0;
+    while (len < size - 1) {
+        ssize_t n = read(fd, buf + len, size - 1 - len);
+        if (n < 0)
+            err = -errno;
+        if (n <= 0)
+            break;
+        len += n;
+    }
+    close(fd);
+    buf[len] = '\0';
+    return err;
+}
+
+int xnet_follow_check(void) {
+    if (now_ms() < atomic_load(&follow_at_ms))
+        return 0;
+    lock(&follow_lock);
+    int err = 0;
+    if (now_ms() >= atomic_load(&follow_at_ms)) {
+        char text[sizeof(follow_text)];
+        err = follow_read(text, sizeof(text));
+        // Unreadable right now: what is known stays.
+        if (err == 0 && strcmp(text, follow_text) != 0) {
+            strcpy(follow_text, text);
+            if (text[0] == '\0') {
+                ish_xnet_set_enabled(false);
+                ish_xnet_configure(0, NULL, NULL, false);
+            } else {
+                err = config_apply(text);
+            }
+        }
+        wipe(text, sizeof(text));
+        // Last, so whoever looks meanwhile waits for the new routes.
+        atomic_store(&follow_at_ms, now_ms() + XNET_FOLLOW_MS);
+    }
+    unlock(&follow_lock);
+    return err;
+}
+
+int ish_xnet_follow_file(const char *path) {
+    char *copy = strdup(path);
+    if (copy == NULL)
+        return -ENOMEM;
+    lock(&follow_lock);
+    free(follow_path);
+    follow_path = copy;
+    atomic_store(&follow_at_ms, 0);
+    unlock(&follow_lock);
+    atomic_store(&xnet_following, true);
+    return xnet_follow_check();
 }

@@ -456,10 +456,12 @@ static struct fd *sock_getfd(fd_t sock_fd) {
 // socket while the switch is on, or one that already sent through the
 // entry's relay. Otherwise one flag load and the socket's own host calls.
 static inline bool sock_xudp_send(struct fd *sock) {
-    return (sock->socket.type == SOCK_DGRAM_ ||
-            (sock->socket.type == SOCK_RAW_ && sock->socket.protocol == IPPROTO_ICMP)) &&
-            (sock->socket.domain == AF_INET_ || sock->socket.domain == AF_INET6_) &&
-            (atomic_load_explicit(&xnet_on, memory_order_relaxed) ||
+    if ((sock->socket.type != SOCK_DGRAM_ &&
+            !(sock->socket.type == SOCK_RAW_ && sock->socket.protocol == IPPROTO_ICMP)) ||
+            (sock->socket.domain != AF_INET_ && sock->socket.domain != AF_INET6_))
+        return false;
+    xnet_follow();
+    return (atomic_load_explicit(&xnet_on, memory_order_relaxed) ||
              __atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL);
 }
 
@@ -885,6 +887,8 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
         if (err != XNET_PASS)
             return err;
     }
+    if (sock->socket.type == SOCK_STREAM_)
+        xnet_follow();
     if (atomic_load_explicit(&xnet_on, memory_order_relaxed) && sock->socket.type == SOCK_STREAM_ &&
             (sock->socket.domain == AF_INET_ || sock->socket.domain == AF_INET6_)) {
         err = xnet_connect(sock, (void *) &sockaddr, sockaddr_len);

@@ -461,6 +461,24 @@ elif "$CC_GUEST" -static -O1 -Wall -o "$xnet_dir/bin" tests/regress/regress_xnet
         echo "FAIL: the entry password reached the log"
         status=1
     fi
+    xnet_run "$xnet_dir/live.conf" follow > "$xnet_dir/follow.txt" &
+    follow_pid=$!
+    for step in on off; do
+        for _ in $(seq 200); do grep -q "^want $step" "$xnet_dir/follow.txt" && break; sleep 0.1; done
+        if [ "$step" = on ]; then
+            cp "$xnet_dir/on.conf" "$xnet_dir/live.tmp" && mv "$xnet_dir/live.tmp" "$xnet_dir/live.conf"
+        else
+            rm -f "$xnet_dir/live.conf"
+        fi
+    done
+    wait "$follow_pid"
+    if [ "$(grep -c '^PASS' "$xnet_dir/follow.txt")" = 4 ] && ! grep -q '^FAIL' "$xnet_dir/follow.txt"; then
+        echo "PASS: a running guest follows the configuration file"
+    else
+        echo "FAIL: a running guest does not follow the configuration file"
+        cat "$xnet_dir/follow.txt"
+        status=1
+    fi
     "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_xnet direct > "$xnet_dir/plain.txt" 2>/dev/null
     same=1
     for conf in off on; do

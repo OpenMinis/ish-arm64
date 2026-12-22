@@ -12,6 +12,14 @@ struct fd;
 // a socket while it is false and the socket was never forwarded.
 extern atomic_bool xnet_on;
 
+// Set once ish_xnet_follow_file named a file; otherwise one flag load.
+extern atomic_bool xnet_following;
+int xnet_follow_check(void);
+static inline void xnet_follow(void) {
+    if (atomic_load_explicit(&xnet_following, memory_order_relaxed))
+        xnet_follow_check();
+}
+
 // Returned by xnet_connect when connect() should go on as if xnet did not
 // exist. Any other value is connect()'s result.
 #define XNET_PASS 1

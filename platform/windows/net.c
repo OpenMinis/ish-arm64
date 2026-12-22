@@ -287,6 +287,12 @@ int px_socket(int domain, int type, int protocol) {
     SOCKET s = sock_new(af, type, protocol);
     if (s == INVALID_SOCKET)
         return px_fail_wsa();
+    // Linux's default (net.ipv6.bindv6only = 0): an IPv6 socket carries IPv4
+    // too, as v4-mapped addresses. Winsock's default is IPv6 only.
+    if (af == AF_INET6) {
+        DWORD off = 0;
+        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (char *) &off, sizeof(off));
+    }
     return sock_install(s, domain, type, protocol, flags);
 }
 
