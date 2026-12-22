@@ -46,25 +46,30 @@ rlim_t_ rlimit(int resource);
 struct rusage_ {
     struct timeval_ utime;
     struct timeval_ stime;
-    dword_t maxrss;
-    dword_t ixrss;
-    dword_t idrss;
-    dword_t isrss;
-    dword_t minflt;
-    dword_t majflt;
-    dword_t nswap;
-    dword_t inblock;
-    dword_t oublock;
-    dword_t msgsnd;
-    dword_t msgrcv;
-    dword_t nsignals;
-    dword_t nvcsw;
-    dword_t nivcsw;
+    clock_t_ maxrss;
+    clock_t_ ixrss;
+    clock_t_ idrss;
+    clock_t_ isrss;
+    clock_t_ minflt;
+    clock_t_ majflt;
+    clock_t_ nswap;
+    clock_t_ inblock;
+    clock_t_ oublock;
+    clock_t_ msgsnd;
+    clock_t_ msgrcv;
+    clock_t_ nsignals;
+    clock_t_ nvcsw;
+    clock_t_ nivcsw;
 };
 
+// the calling thread's
 struct rusage_ rusage_get_current(void);
+struct tgroup;
+// all threads', the ones that exited too. Call with pids_lock.
+struct rusage_ rusage_get_group(struct tgroup *group);
 void rusage_add(struct rusage_ *dst, struct rusage_ *src);
 #define RUSAGE_SELF_ 0
+#define RUSAGE_THREAD_ 1
 #define RUSAGE_CHILDREN_ -1
 dword_t sys_getrusage(dword_t who, addr_t rusage_addr);
 

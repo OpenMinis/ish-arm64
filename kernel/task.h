@@ -188,6 +188,10 @@ struct task {
     // read by the signalling thread to cancel it on a fatal signal. Last in the
     // struct so no existing field moves.
     _Atomic uint64_t netfs_call;
+
+    // `thread` is this task's: until its thread runs, it is a copy of the
+    // parent's
+    _Atomic bool thread_running;
 };
 
 // current will always give the process that is currently executing

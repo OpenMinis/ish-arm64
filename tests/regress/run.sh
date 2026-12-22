@@ -671,6 +671,16 @@ else
     echo "failed to build regress_carry" >&2
     status=1
 fi
+# times, getrusage, process CPU clock, /proc/pid/stat
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_cputime" tests/regress/regress_cputime.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_cputime 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^PASS' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=} (139: the emulator crashed)"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_cputime"
+else
+    echo "failed to build regress_cputime" >&2
+    status=1
+fi
 # What headless Chromium and Firefox need: SO_PASSCRED/SCM_CREDENTIALS,
 # /proc/self/task's link count, the CPU-time clocks, PI futexes, poll of a
 # one-way socketpair, and /proc/self/fd/N of a pipe.

@@ -76,6 +76,7 @@ struct task *task_create_(struct task *parent) {
     *task = (struct task) {};
     if (parent != NULL)
         *task = *parent;
+    task->thread_running = false;
 #ifdef _WIN32
     // The parent is inside fork(); the child is not (state_dump.c).
     task->sc_active = false;
@@ -350,8 +351,14 @@ void task_run_current() {
 #endif
 }
 
+static void task_thread_runs(void) {
+    current->thread = pthread_self();
+    current->thread_running = true;
+}
+
 static void *task_thread(void *vtask) {
     current = vtask;
+    task_thread_runs();
     // A new thread inherits the signal mask of the thread that created it.
     // An app that starts guest processes from a GCD worker (Minis does) hands
     // every guest thread a mask with SIGUSR1 blocked - Darwin workqueue
@@ -456,6 +463,7 @@ static void *task_thread_first(void *v) {
     struct task_first f = *(struct task_first *) v;
     free(v);
     current = f.task;
+    task_thread_runs();
     update_thread_name();
 #ifdef _WIN32
     px_prof_register();

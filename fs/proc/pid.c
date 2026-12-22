@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include "kernel/memory.h"
 #include "kernel/calls.h"
+#include "kernel/resource.h"
 #include "fs/proc.h"
 #include "fs/fd.h"
 #include "fs/tty.h"
@@ -40,11 +41,50 @@ static struct fdtable *proc_task_files(struct task *task) {
     return files;
 }
 
+struct mem_pages {
+    unsigned long total;     // VmSize
+    unsigned long resident;  // VmRSS
+    unsigned long shared;
+};
+
+// Count mapped pages by walking the page table. Reporting all-zeros here
+// breaks runtimes (e.g. Bun/JSC) that derive pool/lock sizes from the
+// reported VM size and reject a value of 0 ("Invalid value for lock: 0").
+//
+// [T-ish-exit-mm-general-lock] general_lock, held by the caller, is what
+// keeps task->mem alive while we walk it (do_exit unpublishes the mm under it).
+static struct mem_pages proc_count_pages(struct task *task) {
+    struct mem_pages n = {0};
+    struct mem *mem = task->mem;
+    if (mem == NULL)
+        return n;
+    read_wrlock(&mem->lock);
+    page_t page = 0;
+    while (page < MEM_PAGES) {
+        struct pt_entry *pt = mem_pt(mem, page);
+        if (pt != NULL) {
+            n.total++;
+            // A page backed by real data (not a pure PROT_NONE
+            // reservation / lazy anon) counts as resident.
+            if (pt->data != NULL) {
+                n.resident++;
+                if (pt->flags & P_SHARED)
+                    n.shared++;
+            }
+        }
+        mem_next_page(mem, &page);
+    }
+    read_wrunlock(&mem->lock);
+    return n;
+}
+
 static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     struct task *task = proc_get_task(entry);
     if (task == NULL)
         return _ESRCH;
+    struct rusage_ rusage = rusage_get_group(task->group);
     lock(&task->general_lock);
+    struct mem_pages pages = proc_count_pages(task);
     lock(&task->group->lock);
     lock(&task->sighand->lock);
 
@@ -68,12 +108,12 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     proc_printf(buf, "%lu ", 0l); // major faults
     proc_printf(buf, "%lu ", 0l); // children major faults
 
-    // values that would be returned from getrusage
-    // finding these for a given process isn't too easy
-    proc_printf(buf, "%lu ", 0l); // user time
-    proc_printf(buf, "%lu ", 0l); // system time
-    proc_printf(buf, "%ld ", 0l); // children user time
-    proc_printf(buf, "%ld ", 0l); // children system time
+    // what getrusage returns, in clock ticks: top and ps show it
+    struct rusage_ *children = &task->group->children_rusage;
+    proc_printf(buf, "%lu ", (unsigned long) clock_from_timeval(rusage.utime));
+    proc_printf(buf, "%lu ", (unsigned long) clock_from_timeval(rusage.stime));
+    proc_printf(buf, "%ld ", (long) clock_from_timeval(children->utime));
+    proc_printf(buf, "%ld ", (long) clock_from_timeval(children->stime));
 
     proc_printf(buf, "%ld ", 20l); // priority (not adjustable)
     proc_printf(buf, "%ld ", 0l); // nice (also not adjustable)
@@ -84,8 +124,8 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     // app-server"). In clock ticks (100 a second) since boot.
     proc_printf(buf, "%llu ", task->start_ticks);
 
-    proc_printf(buf, "%lu ", 0l); // vsize
-    proc_printf(buf, "%ld ", 0l); // rss
+    proc_printf(buf, "%lu ", pages.total << PAGE_BITS); // vsize
+    proc_printf(buf, "%ld ", (long) pages.resident); // rss
     proc_printf(buf, "%lu ", 0l); // rss limit
 
     // bunch of shit that can only be accessed by a debugger
@@ -124,43 +164,6 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     unlock(&task->general_lock);
     proc_put_task(task);
     return 0;
-}
-
-struct mem_pages {
-    unsigned long total;     // VmSize
-    unsigned long resident;  // VmRSS
-    unsigned long shared;
-};
-
-// Count mapped pages by walking the page table. Reporting all-zeros here
-// breaks runtimes (e.g. Bun/JSC) that derive pool/lock sizes from the
-// reported VM size and reject a value of 0 ("Invalid value for lock: 0").
-//
-// [T-ish-exit-mm-general-lock] general_lock, held by the caller, is what
-// keeps task->mem alive while we walk it (do_exit unpublishes the mm under it).
-static struct mem_pages proc_count_pages(struct task *task) {
-    struct mem_pages n = {0};
-    struct mem *mem = task->mem;
-    if (mem == NULL)
-        return n;
-    read_wrlock(&mem->lock);
-    page_t page = 0;
-    while (page < MEM_PAGES) {
-        struct pt_entry *pt = mem_pt(mem, page);
-        if (pt != NULL) {
-            n.total++;
-            // A page backed by real data (not a pure PROT_NONE
-            // reservation / lazy anon) counts as resident.
-            if (pt->data != NULL) {
-                n.resident++;
-                if (pt->flags & P_SHARED)
-                    n.shared++;
-            }
-        }
-        mem_next_page(mem, &page);
-    }
-    read_wrunlock(&mem->lock);
-    return n;
 }
 
 static int proc_pid_statm_show(struct proc_entry *entry, struct proc_data *buf) {

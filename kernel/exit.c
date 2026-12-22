@@ -204,15 +204,16 @@ noreturn void do_exit(int status) {
 
     // save things that our parent might be interested in
     current->exit_code = status; // FIXME locking
+
+    // the actual freeing needs pids_lock
+    lock(&pids_lock);
+    current->exiting = true;
+    // together with `exiting`, or rusage_get_group() counts this thread twice
     struct rusage_ rusage = rusage_get_current();
     lock(&current->group->lock);
     rusage_add(&current->group->rusage, &rusage);
     struct rusage_ group_rusage = current->group->rusage;
     unlock(&current->group->lock);
-
-    // the actual freeing needs pids_lock
-    lock(&pids_lock);
-    current->exiting = true;
     // release the sighand (may already be NULL if another thread in the group
     // exited concurrently and released it, e.g. after safety-valve SIGUSR1)
     // [FIX-261120-04] A sender without pids_lock (a timer thread) may be

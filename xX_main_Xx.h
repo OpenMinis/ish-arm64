@@ -148,6 +148,7 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
 
     become_first_process();
     current->thread = pthread_self();
+    current->thread_running = true;
 
     for (int k = 0; k < nbinds; k++) {
         err = bind_from_cli(binds[k]);

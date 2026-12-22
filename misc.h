@@ -150,7 +150,12 @@ typedef sqword_t time_t_;
 #else
 typedef dword_t time_t_;
 #endif
+// the guest's long, as clock_t and the counters of struct rusage are
+#ifdef GUEST_64BIT
+typedef sqword_t clock_t_;
+#else
 typedef dword_t clock_t_;
+#endif
 
 #define uint(size) glue3(uint,size,_t)
 #define sint(size) glue3(int,size,_t)

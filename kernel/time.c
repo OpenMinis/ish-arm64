@@ -104,6 +104,16 @@ static int thread_cputime(struct task *task, struct timespec *ts) {
 #endif
 }
 
+// CPU time of all threads of a process. Call with pids_lock.
+static int process_cputime(struct tgroup *group, struct timespec *ts) {
+    struct rusage_ rusage = rusage_get_group(group);
+    uint64_t us = (uint64_t) (rusage.utime.sec + rusage.stime.sec) * 1000000 +
+        rusage.utime.usec + rusage.stime.usec;
+    ts->tv_sec = us / 1000000;
+    ts->tv_nsec = (us % 1000000) * 1000;
+    return 0;
+}
+
 // The CPU-time clocks: CLOCK_THREAD_CPUTIME_ID and the ones
 // clock_getcpuclockid/pthread_getcpuclockid make, which encode a pid or tid
 // as ~id << 3 | per-thread bit (4) | kind (0 prof, 1 virt, 2 sched). Linux
@@ -124,9 +134,8 @@ static int cpu_clock_gettime(int_t clock, struct timespec *ts) {
     if (task != NULL && !task->zombie) {
         if (clock & 4) {
             err = thread_cputime(task, ts);
-        } else if (task->group == current->group) {
-            // a process clock: as CLOCK_PROCESS_CPUTIME_ID, the caller's
-            err = thread_cputime(current, ts);
+        } else {
+            err = process_cputime(task->group, ts);
         }
     }
     unlock(&pids_lock);
@@ -143,10 +152,9 @@ dword_t sys_clock_gettime(dword_t clock, addr_t tp) {
     if (cpu == 0) {
         // done
     } else if (clock == CLOCK_PROCESS_CPUTIME_ID_) {
-        // FIXME this is thread usage, not process usage
-        struct rusage_ rusage = rusage_get_current();
-        ts.tv_sec = rusage.utime.sec;
-        ts.tv_nsec = rusage.utime.usec * 1000;
+        lock(&pids_lock);
+        process_cputime(current->group, &ts);
+        unlock(&pids_lock);
     } else {
         clockid_t clock_id;
         if (clockid_to_real(clock, &clock_id)) return _EINVAL;
@@ -478,15 +486,24 @@ dword_t sys_times(addr_t tbuf) {
     STRACE("times(0x%x)", tbuf);
     if (tbuf) {
         struct tms_ tmp;
-        struct rusage_ rusage = rusage_get_current();
+        lock(&pids_lock);
+        struct rusage_ rusage = rusage_get_group(current->group);
+        lock(&current->group->lock);
+        struct rusage_ children = current->group->children_rusage;
+        unlock(&current->group->lock);
+        unlock(&pids_lock);
         tmp.tms_utime = clock_from_timeval(rusage.utime);
         tmp.tms_stime = clock_from_timeval(rusage.stime);
-        tmp.tms_cutime = tmp.tms_utime;
-        tmp.tms_cstime = tmp.tms_stime;
+        tmp.tms_cutime = clock_from_timeval(children.utime);
+        tmp.tms_cstime = clock_from_timeval(children.stime);
         if (user_put(tbuf, tmp))
             return _EFAULT;
     }
-    return 0;
+    // Clock ticks since a point in the past: openssl speed -elapsed, for one,
+    // divides by the difference of two. Not negative, which would be an errno.
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return ((uint64_t) now.tv_sec * 100 + now.tv_nsec / 10000000) & 0x7fffffff;
 }
 
 dword_t sys_gettimeofday(addr_t tv, addr_t tz) {

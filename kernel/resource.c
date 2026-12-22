@@ -178,7 +178,7 @@ __attribute__((weak)) void minis_diag_note_thread_port_released(void) {}
 
 struct rusage_ rusage_get_current() {
     // only the time fields are currently implemented
-    struct rusage_ rusage;
+    struct rusage_ rusage = {};
 #if __linux__ || defined(_WIN32)
     struct rusage usage;
     int err = getrusage(RUSAGE_THREAD, &usage);
@@ -226,10 +226,56 @@ void rusage_add(struct rusage_ *dst, struct rusage_ *src) {
     timeval_add(&dst->stime, &src->stime);
 }
 
+// CPU time of another live guest thread, which is a host thread
+static struct rusage_ rusage_get_task(struct task *task) {
+    struct rusage_ rusage = {};
+#if defined(__APPLE__)
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    // pthread_mach_thread_np does not hand over a port right; nothing to free
+    if (thread_info(pthread_mach_thread_np(task->thread), THREAD_BASIC_INFO,
+                    (thread_info_t) &info, &count) == KERN_SUCCESS) {
+        rusage.utime.sec = info.user_time.seconds;
+        rusage.utime.usec = info.user_time.microseconds;
+        rusage.stime.sec = info.system_time.seconds;
+        rusage.stime.usec = info.system_time.microseconds;
+    }
+#elif defined(__linux__)
+    clockid_t id;
+    struct timespec ts;
+    if (pthread_getcpuclockid(task->thread, &id) == 0 && clock_gettime(id, &ts) == 0) {
+        rusage.utime.sec = ts.tv_sec;
+        rusage.utime.usec = ts.tv_nsec / 1000;
+    }
+#endif
+    return rusage;
+}
+
+struct rusage_ rusage_get_group(struct tgroup *group) {
+    lock(&group->lock);
+    struct rusage_ rusage = group->rusage;
+    unlock(&group->lock);
+    struct task *task;
+    list_for_each_entry(&group->threads, task, group_links) {
+        // task->thread is the parent's until the new thread runs, and an
+        // exiting one has added its time to the group's
+        if (task != current && (!task->thread_running || task->exiting))
+            continue;
+        struct rusage_ one = task == current ? rusage_get_current() : rusage_get_task(task);
+        rusage_add(&rusage, &one);
+    }
+    return rusage;
+}
+
 dword_t sys_getrusage(dword_t who, addr_t rusage_addr) {
     struct rusage_ rusage;
     switch (who) {
         case RUSAGE_SELF_:
+            lock(&pids_lock);
+            rusage = rusage_get_group(current->group);
+            unlock(&pids_lock);
+            break;
+        case RUSAGE_THREAD_:
             rusage = rusage_get_current();
             break;
         case RUSAGE_CHILDREN_:
