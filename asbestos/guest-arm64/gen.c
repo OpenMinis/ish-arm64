@@ -487,7 +487,26 @@ extern void gadget_sm3partw1(void);        // SM3PARTW1 Vd.4S, Vn.4S, Vm.4S
 extern void gadget_sm4e(void);             // SM4E Vd.4S, Vn.4S
 extern void gadget_sve_eor_d(void);        // SVE EOR Zd.D, Zn.D, Zm.D (128-bit modeled)
 extern void gadget_sve_xar_d(void);        // SVE XAR Zd.D, Zd.D, Zm.D, #imm (128-bit modeled)
-extern void gadget_pmull(void);            // PMULL Vd, Vn, Vm (polynomial multiply long)
+extern void gadget_pmull_8h(void);
+extern void gadget_pmull2_8h(void);
+extern void gadget_pmull_1q(void);
+extern void gadget_pmull2_1q(void);
+extern void gadget_tbl_0_0(void);
+extern void gadget_tbl_1_0(void);
+extern void gadget_tbl_2_0(void);
+extern void gadget_tbl_3_0(void);
+extern void gadget_tbl_0_1(void);
+extern void gadget_tbl_1_1(void);
+extern void gadget_tbl_2_1(void);
+extern void gadget_tbl_3_1(void);
+extern void gadget_tbx_0_0(void);
+extern void gadget_tbx_1_0(void);
+extern void gadget_tbx_2_0(void);
+extern void gadget_tbx_3_0(void);
+extern void gadget_tbx_0_1(void);
+extern void gadget_tbx_1_1(void);
+extern void gadget_tbx_2_1(void);
+extern void gadget_tbx_3_1(void);
 extern void gadget_xtn_vec(void);          // XTN/XTN2 Vd, Vn (narrow)
 extern void gadget_uzp1_vec(void);         // UZP1 Vd, Vn, Vm (unzip even elements)
 extern void gadget_uzp2_vec(void);         // UZP2 Vd, Vn, Vm (unzip odd elements)
@@ -6884,7 +6903,15 @@ skip_three_different:
         uint32_t rm = (insn >> 16) & 0x1f;
         uint32_t Q = (insn >> 30) & 0x1;   // 0=64-bit, 1=128-bit
 
-        void *gadget = op ? gadget_tbx : gadget_tbl;
+        static void (*const gadgets[2][2][4])(void) = {
+            {{gadget_tbl_0_0, gadget_tbl_1_0, gadget_tbl_2_0, gadget_tbl_3_0},
+             {gadget_tbl_0_1, gadget_tbl_1_1, gadget_tbl_2_1, gadget_tbl_3_1}},
+            {{gadget_tbx_0_0, gadget_tbx_1_0, gadget_tbx_2_0, gadget_tbx_3_0},
+             {gadget_tbx_0_1, gadget_tbx_1_1, gadget_tbx_2_1, gadget_tbx_3_1}},
+        };
+        void *gadget = op ? gadget_tbx : gadget_tbl;    // the table wraps around to V0
+        if (rn + len <= 31)
+            gadget = gadgets[op][Q][len];
         gen(state, (uintptr_t) gadget);
         // Pack: rd | rn<<8 | rm<<16 | len<<24 | Q<<28
         gen(state, rd | (rn << 8) | (rm << 16) | (len << 24) | (Q << 28));
@@ -7097,9 +7124,14 @@ skip_three_different:
         uint32_t Q = (insn >> 30) & 1;
         uint32_t size = (insn >> 22) & 0x3;
 
-
-        gen(state, (uintptr_t) gadget_pmull);
-        gen(state, rd | (rn << 8) | (rm << 16) | (Q << 24) | (size << 26));
+        if (size == 1 || size == 2) {
+            gen_interrupt(state, INT_UNDEFINED);
+            return 0;
+        }
+        static void (*const gadgets[2][2])(void) = {
+            {gadget_pmull_8h, gadget_pmull2_8h}, {gadget_pmull_1q, gadget_pmull2_1q}};
+        gen(state, (uintptr_t) gadgets[size == 3][Q]);
+        gen(state, rd | (rn << 8) | (rm << 16));
         return 1;
     }
 

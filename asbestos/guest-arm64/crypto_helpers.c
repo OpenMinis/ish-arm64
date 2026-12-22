@@ -40,6 +40,13 @@ __attribute__((constructor)) static void detect_host_sha512(void) {
 #endif
 }
 
+// AT_HWCAP: the optional instructions, whose gadgets run the host's. SHA512 is
+// left out where that is a helper in C (above): the guest's own code is faster.
+uint32_t guest_arm64_hwcap(void) {
+    // FP ASIMD EVTSTRM AES PMULL SHA1 SHA2 CRC32 ATOMICS
+    return 0x1ff | (ish_host_sha512 ? 1u << 21 : 0);
+}
+
 /* AES S-box */
 static const uint8_t aes_sbox[256] = {
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
@@ -642,16 +649,6 @@ void sha512h2_helper(uint64_t *vd, uint64_t *vn, uint64_t *vm) {
 }
 
 /*
- * EOR3: bitwise XOR of three vectors
- * Vd = Vn ^ Vm ^ Va
- */
-void eor3_helper(uint8_t *vd, uint8_t *vn, uint8_t *vm, uint8_t *va) {
-    for (int i = 0; i < 16; i++) {
-        vd[i] = vn[i] ^ vm[i] ^ va[i];
-    }
-}
-
-/*
  * SM3PARTW1: SM3 message schedule update (part 1)
  */
 void sm3partw1_helper(uint32_t *vd, uint32_t *vn, uint32_t *vm) {
@@ -725,60 +722,6 @@ void sve_xar_d_helper(uint64_t *vd, uint64_t *vn, uint64_t *vm, uint32_t imm) {
     unsigned n = imm & 63;
     vd[0] = ror64(vn[0] ^ vm[0], n);
     vd[1] = ror64(vn[1] ^ vm[1], n);
-}
-
-/*
- * PMULL: Polynomial Multiply Long
- * Performs carry-less multiplication (used in GCM mode of AES)
- *
- * For size=0 (8-bit elements): multiplies 8 pairs of bytes
- * For size=3 (64-bit elements): multiplies one pair of 64-bit values
- */
-static __uint128_t pmull64_full(uint64_t a, uint64_t b) {
-    __uint128_t result = 0;
-    for (int i = 0; i < 64; i++) {
-        if (b & (1ULL << i)) {
-            result ^= ((__uint128_t)a) << i;
-        }
-    }
-    return result;
-}
-
-void pmull_helper(uint8_t *rd, uint8_t *rn, uint8_t *rm, uint32_t Q, uint32_t size) {
-    // Vd may be Vn or Vm (`pmull v0.8h, v0.8b, v2.8b`): read both before writing
-    uint8_t n_copy[16], m_copy[16];
-    memcpy(n_copy, rn, 16);
-    memcpy(m_copy, rm, 16);
-    rn = n_copy;
-    rm = m_copy;
-    if (size == 0) {
-        // 8-bit polynomial multiply: 8 pairs of bytes -> 8 halfwords
-        uint16_t *dst = (uint16_t *)rd;
-        uint8_t *src_n = Q ? &rn[8] : rn;
-        uint8_t *src_m = Q ? &rm[8] : rm;
-
-        for (int i = 0; i < 8; i++) {
-            uint16_t a = src_n[i];
-            uint16_t b = src_m[i];
-            uint16_t result = 0;
-            for (int j = 0; j < 8; j++) {
-                if (b & (1 << j)) {
-                    result ^= a << j;
-                }
-            }
-            dst[i] = result;
-        }
-    } else if (size == 3) {
-        // 64-bit polynomial multiply: 1 pair of 64-bit -> 128-bit
-        uint64_t *src_n = (uint64_t *)rn;
-        uint64_t *src_m = (uint64_t *)rm;
-        __uint128_t *dst = (__uint128_t *)rd;
-
-        uint64_t a = Q ? src_n[1] : src_n[0];
-        uint64_t b = Q ? src_m[1] : src_m[0];
-
-        *dst = pmull64_full(a, b);
-    }
 }
 
 /*

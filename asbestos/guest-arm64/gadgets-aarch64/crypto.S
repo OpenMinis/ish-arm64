@@ -2,8 +2,8 @@
  * ARM64 Cryptographic Extension Gadgets
  *
  * AES, SHA1, SHA256, and SHA512 gadgets use native .inst instructions
- * for near-native performance. Other crypto gadgets (EOR3, SM3, SM4,
- * PMULL, TBL/TBX, SVE) still use C helper functions.
+ * for near-native performance, and so do PMULL, EOR3 and TBL/TBX. Other
+ * gadgets (SM3, SM4, SVE) still use C helper functions.
  */
 
 #include "gadgets.h"
@@ -577,35 +577,18 @@ sha512h2_soft:
     ubfx x10, x8, #8, #5
     ubfx x11, x8, #16, #5
     ubfx x12, x8, #24, #5
-
     add x13, _cpu, #CPU_fp
-
-    stp x19, x20, [sp, #-0x60]!
-    stp x21, x22, [sp, #0x10]
-    stp x23, x24, [sp, #0x20]
-    stp x25, x26, [sp, #0x30]
-    stp x27, x28, [sp, #0x40]
-    str lr, [sp, #0x50]
-
-    save_c
-    lsl x0, x9, #4
-    add x0, x13, x0         // rd_ptr
-    lsl x1, x10, #4
-    add x1, x13, x1         // rn_ptr
-    lsl x2, x11, #4
-    add x2, x13, x2         // rm_ptr
-    lsl x3, x12, #4
-    add x3, x13, x3         // ra_ptr
-    bl NAME(eor3_helper)
-    restore_c
-
-    ldr lr, [sp, #0x50]
-    ldp x27, x28, [sp, #0x40]
-    ldp x25, x26, [sp, #0x30]
-    ldp x23, x24, [sp, #0x20]
-    ldp x21, x22, [sp, #0x10]
-    ldp x19, x20, [sp], #0x60
-
+    lsl x10, x10, #4
+    ldr q0, [x13, x10]
+    lsl x11, x11, #4
+    ldr q1, [x13, x11]
+    lsl x12, x12, #4
+    ldr q2, [x13, x12]
+    // two EOR: not every host has FEAT_SHA3
+    eor v0.16b, v0.16b, v1.16b
+    eor v0.16b, v0.16b, v2.16b
+    lsl x9, x9, #4
+    str q0, [x13, x9]
     gret
 
 /*
@@ -767,48 +750,76 @@ sha512h2_soft:
     gret
 
 /*
- * PMULL - Polynomial Multiply Long
- * Code stream: [gadget addr][rd | rn<<8 | rm<<16 | Q<<24 | size<<26]
+ * PMULL, PMULL2 - Polynomial multiply long: AES-GCM and CRC
+ * Code stream: [gadget addr][rd | rn<<8 | rm<<16]
  */
-.gadget pmull
+.macro make_pmull name, op:vararg
+.gadget \name
     ldr x8, [_pc]
     add _pc, _pc, #8
 
     and x9, x8, #0x1f       // rd
     ubfx x10, x8, #8, #5    // rn
     ubfx x11, x8, #16, #5   // rm
-    ubfx x21, x8, #24, #1   // Q
-    ubfx x22, x8, #26, #2   // size
-
     add x12, _cpu, #CPU_fp
-
-    stp x19, x20, [sp, #-0x60]!
-    stp x21, x22, [sp, #0x10]
-    stp x23, x24, [sp, #0x20]
-    stp x25, x26, [sp, #0x30]
-    stp x27, x28, [sp, #0x40]
-    str lr, [sp, #0x50]
-
-    save_c
-    lsl x0, x9, #4
-    add x0, x12, x0         // rd_ptr
-    lsl x1, x10, #4
-    add x1, x12, x1         // rn_ptr
-    lsl x2, x11, #4
-    add x2, x12, x2         // rm_ptr
-    mov w3, w21             // Q
-    mov w4, w22             // size
-    bl NAME(pmull_helper)
-    restore_c
-
-    ldr lr, [sp, #0x50]
-    ldp x27, x28, [sp, #0x40]
-    ldp x25, x26, [sp, #0x30]
-    ldp x23, x24, [sp, #0x20]
-    ldp x21, x22, [sp, #0x10]
-    ldp x19, x20, [sp], #0x60
-
+    lsl x10, x10, #4
+    ldr q0, [x12, x10]
+    lsl x11, x11, #4
+    ldr q1, [x12, x11]
+    \op
+    lsl x9, x9, #4
+    str q0, [x12, x9]
     gret
+.endm
+make_pmull pmull_8h, pmull v0.8h, v0.8b, v1.8b
+make_pmull pmull2_8h, pmull2 v0.8h, v0.16b, v1.16b
+make_pmull pmull_1q, .inst 0x0ee1e000    // pmull v0.1q, v0.1d, v1.1d
+make_pmull pmull2_1q, .inst 0x4ee1e000   // pmull2 v0.1q, v0.2d, v1.2d
+
+/*
+ * TBL, TBX with the host's, for tables that do not wrap around from V31 to V0
+ * Code stream: [gadget addr][rd | rn<<8 | rm<<16 | len<<24 | Q<<28]
+ */
+.macro make_table_lookup op, len, q, arrangement, table:vararg
+.gadget \op\()_\len\()_\q
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+
+    ubfx x10, x8, #8, #5    // rn (first table register)
+    ubfx x11, x8, #16, #5   // rm (indices)
+    and x9, x8, #0x1f       // rd
+    add x12, _cpu, #CPU_fp
+    add x10, x12, x10, lsl #4
+    lsl x11, x11, #4
+    lsl x9, x9, #4
+.if \len == 0
+    ldr q0, [x10]
+.else
+    ldp q0, q1, [x10]
+.endif
+.if \len == 2
+    ldr q2, [x10, #32]
+.elseif \len == 3
+    ldp q2, q3, [x10, #32]
+.endif
+    ldr q4, [x12, x11]
+.ifc \op, tbx
+    ldr q5, [x12, x9]
+.endif
+    \op v5.\arrangement, {\table}, v4.\arrangement
+    str q5, [x12, x9]
+    gret
+.endm
+.macro make_table_lookups op, q, arrangement
+make_table_lookup \op, 0, \q, \arrangement, v0.16b
+make_table_lookup \op, 1, \q, \arrangement, v0.16b, v1.16b
+make_table_lookup \op, 2, \q, \arrangement, v0.16b, v1.16b, v2.16b
+make_table_lookup \op, 3, \q, \arrangement, v0.16b, v1.16b, v2.16b, v3.16b
+.endm
+make_table_lookups tbl, 0, 8b
+make_table_lookups tbl, 1, 16b
+make_table_lookups tbx, 0, 8b
+make_table_lookups tbx, 1, 16b
 
 /*
  * TBL - Table lookup

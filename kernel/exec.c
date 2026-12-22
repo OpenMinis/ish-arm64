@@ -24,6 +24,10 @@
 #include "kernel/sba.h"
 #include "tools/ptraceomatic-config.h"
 
+#ifdef GUEST_ARM64
+uint32_t guest_arm64_hwcap(void); // crypto_helpers.c
+#endif
+
 
 // Use architecture-appropriate ELF structures
 #if defined(GUEST_64BIT)
@@ -437,7 +441,7 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
 #endif
         {AX_SYSINFO_EHDR, current->mm->vdso},
 #if defined(GUEST_ARM64)
-        {AX_HWCAP, 0x11f}, // FP|ASIMD|EVTSTRM|AES|PMULL|ATOMICS — AES+PMULL enables ring's gcm_ghash_clmul (64-bit CLMUL) path
+        {AX_HWCAP, guest_arm64_hwcap()},
 #elif defined(GUEST_X86_64)
         {AX_HWCAP, 0x07808111}, // CPUID.1:EDX, see emu/arch/x86/cpuid.h
 #else
