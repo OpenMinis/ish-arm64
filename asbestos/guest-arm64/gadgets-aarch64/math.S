@@ -2779,6 +2779,30 @@ bfm_32_wrap:
     gret
 
 /*
+ * ADD Xd, Xn|SP, Wm, UXTW|SXTW #s (Rd and Rm not 31)
+ * Code stream: [gadget addr][rd | rn<<8 | rm<<16 | s<<32]
+ */
+.macro make_add_xtw name, ext
+.gadget \name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f           // rd
+    ubfx x10, x8, #8, #5        // rn
+    ubfx x11, x8, #16, #5       // rm
+    lsr x12, x8, #32            // s
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x10, lsl #3]
+    ldr x16, [x14, x11, lsl #3]
+    \ext x16, w16
+    lsl x16, x16, x12
+    add x17, x15, x16
+    str x17, [x14, x9, lsl #3]
+    gret
+.endm
+make_add_xtw add_uxtw_64, uxtw
+make_add_xtw add_sxtw_64, sxtw
+
+/*
  * ADD/SUB (extended register)
  * Code stream: [gadget addr][rd | rn<<8 | rm<<16 | option<<24 | imm3<<27 | sf<<30 | S<<31]
  *

@@ -773,6 +773,8 @@ extern void gadget_add_ext(void);
 extern void gadget_sub_ext(void);
 extern void gadget_adds_ext(void);
 extern void gadget_subs_ext(void);
+extern void gadget_add_uxtw_64(void);
+extern void gadget_add_sxtw_64(void);
 
 // System register gadgets
 extern void gadget_msr_tpidr(void);
@@ -4348,6 +4350,33 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
         uint32_t imm3 = (insn >> 10) & 0x7;
         uint32_t rn = (insn >> 5) & 0x1f;
         uint32_t rd = insn & 0x1f;
+
+        // UXTX/SXTX without a shift is how a plain 64-bit add, sub or cmp with
+        // sp as Rn is encoded. sp follows x30 in cpu_state, so the gadgets for
+        // registers read it as register 31. Every Go function starts with
+        // "cmp sp, x16; b.ls", which took the slowest gadget there is.
+        _Static_assert(offsetof(struct cpu_state, sp) == offsetof(struct cpu_state, regs) + 31 * 8, "sp is regs[31]");
+        if (sf && (option & 3) == 3 && imm3 == 0 && rm != 31) {
+            if (S && op) {
+                int fused = try_fuse_subs_reg_bcond(state, rd, rn, rm);
+                if (fused >= 0)
+                    return fused;
+                gen(state, (uintptr_t) (rd == 31 ? gadget_cmp_reg_64 : gadget_subs_reg_64_nshift));
+                gen(state, rd | (rn << 8) | (rm << 16));
+                return 1;
+            }
+            if (!S && rd != 31) {
+                gen(state, (uintptr_t) (op ? gadget_sub_reg_64_nshift : gadget_add_reg_64_nshift));
+                gen(state, rd | (rn << 8) | (rm << 16));
+                return 1;
+            }
+        }
+        // Xd = Xn + (Wm << s): indexing with an int
+        if (sf && !op && !S && (option & 3) == 2 && rm != 31 && rd != 31) {
+            gen(state, (uintptr_t) (option == 2 ? gadget_add_uxtw_64 : gadget_add_sxtw_64));
+            gen(state, rd | (rn << 8) | (rm << 16) | ((uint64_t) imm3 << 32));
+            return 1;
+        }
 
         // Select gadget based on op and S bits
         void *gadget;

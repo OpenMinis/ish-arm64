@@ -650,6 +650,17 @@ else
     echo "failed to build regress_inotify" >&2
     status=1
 fi
+
+# add/sub/cmp (extended register), with sp and without
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_ext_reg" tests/regress/regress_ext_reg.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_ext_reg 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^PASS' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=} (139: the emulator crashed)"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_ext_reg"
+else
+    echo "failed to build regress_ext_reg" >&2
+    status=1
+fi
 # What headless Chromium and Firefox need: SO_PASSCRED/SCM_CREDENTIALS,
 # /proc/self/task's link count, the CPU-time clocks, PI futexes, poll of a
 # one-way socketpair, and /proc/self/fd/N of a pipe.
