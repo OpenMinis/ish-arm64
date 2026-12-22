@@ -176,6 +176,12 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
     generic_mkdirat(AT_PWD, "/dev/shm", 01777);
     struct attr shm_mode = {.type = attr_mode, .mode = S_IFDIR | 01777};
     generic_setattrat(AT_PWD, "/dev/shm", shm_mode, true);
+    // bash's <(...) opens /dev/fd/N. A rootfs made from a container image has
+    // none of these links: the container runtime makes them.
+    generic_symlinkat("/proc/self/fd", AT_PWD, "/dev/fd");
+    generic_symlinkat("/proc/self/fd/0", AT_PWD, "/dev/stdin");
+    generic_symlinkat("/proc/self/fd/1", AT_PWD, "/dev/stdout");
+    generic_symlinkat("/proc/self/fd/2", AT_PWD, "/dev/stderr");
 #endif
 
     char cwd[MAX_PATH + 1];
