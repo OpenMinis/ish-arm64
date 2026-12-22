@@ -20,6 +20,13 @@ static void burn(double s) { for (double end = clk(CLOCK_THREAD_CPUTIME_ID) + s;
 static void *burner(void *arg) { burn(.2); if (arg) sleep(2); return NULL; }
 
 int main(void) {
+    // children this process had before exec would count: measure in a new one
+    pid_t test = fork();
+    if (test != 0) {
+        int st = 1;
+        waitpid(test, &st, 0);
+        return st != 0;
+    }
     struct tms t0, t1;
     clock_t start = times(&t0);
     pthread_t gone, alive;

@@ -194,7 +194,7 @@ static struct tgroup *tgroup_copy(struct tgroup *old_group) {
         __atomic_store_n(&group->posix_timers[i].magic, 0, __ATOMIC_RELAXED);
     group->doing_group_exit = false;
     group->exec_task = NULL;
-    group->children_rusage = (struct rusage_) {};
+    group->rusage = group->children_rusage = (struct rusage_) {};
     {
         atomic_store_explicit(&group->last_progress_ns, coarse_now_ns(),
             memory_order_relaxed);
