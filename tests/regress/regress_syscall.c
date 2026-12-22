@@ -160,6 +160,61 @@ static void test_append_nonblock(void) {
     unlink(link);
 }
 
+// pihole-FTL grows its shared memory with mremap, and looks at its capabilities
+static void test_mremap_shared_file(void) {
+    const char *path = "/tmp/regress_mremap";
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    ftruncate(fd, 4096);
+    char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    strcpy(p, "first");
+    ftruncate(fd, 40960);
+    p = mremap(p, 4096, 20000, MREMAP_MAYMOVE);
+    check(p != MAP_FAILED && strcmp(p, "first") == 0, "mremap grows a shared file mapping");
+    if (p != MAP_FAILED) {
+        strcpy(p + 16384, "fifth");
+        // in the way, so that it has to move
+        mmap(p + 20480, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        char *q = mremap(p, 20000, 40960, MREMAP_MAYMOVE);
+        check(q != MAP_FAILED && strcmp(q, "first") == 0 && strcmp(q + 16384, "fifth") == 0,
+              "mremap moves a shared file mapping");
+        if (q != MAP_FAILED)
+            strcpy(q + 36864, "tenth");
+        char buf[6] = "";
+        pread(fd, buf, 6, 36864);
+        check(strcmp(buf, "tenth") == 0, "the moved mapping writes to the file");
+    }
+    close(fd);
+    unlink(path);
+
+    unsigned header[2] = {0x20080522, 0}, caps[6];
+    memset(caps, 0xaa, sizeof(caps));
+    long rc = syscall(SYS_capget, header, caps);
+    check(rc == 0 && caps[3] != 0xaaaaaaaa && (geteuid() != 0 || (caps[0] & 1)), "capget fills in the capabilities");
+}
+
+// psutil, ps and top read these
+static int proc_has(const char *path, const char *text) {
+    char buf[8192];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    return n > 0 && memmem(buf, n, text, strlen(text)) != NULL;
+}
+static void test_proc_pid_files(void) {
+    char line[64];
+    snprintf(line, sizeof(line), "\nPid:\t%d\n", getpid());
+    check(proc_has("/proc/self/status", line), "/proc/self/status has the pid");
+    snprintf(line, sizeof(line), "\nUid:\t%d\t%d\t", getuid(), geteuid());
+    check(proc_has("/proc/self/status", line), "/proc/self/status has the user");
+    check(proc_has("/proc/self/comm", "\n"), "/proc/self/comm");
+    check(proc_has("/proc/self/limits", "Max open files"), "/proc/self/limits");
+    extern char **environ;
+    check(environ[0] == NULL || proc_has("/proc/self/environ", environ[0]), "/proc/self/environ has the environment");
+    check(proc_has("/proc/loadavg", "."), "/proc/loadavg");
+}
+
 // #30 follow-up — O_NOFOLLOW was translated to the host open(), but
 // generic_openat() resolves the final path component itself before the
 // filesystem's open() runs, so the host flag was a no-op and
@@ -1133,6 +1188,8 @@ int main(int argc, char **argv) {
     test_o_directory(file, dir);
     test_o_nofollow(file, link);
     test_append_nonblock();
+    test_mremap_shared_file();
+    test_proc_pid_files();
     test_stat_fstat_agreement(file);
     if (extra_path != NULL)
         test_stat_fstat_agreement(extra_path);

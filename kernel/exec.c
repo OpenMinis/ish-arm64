@@ -398,9 +398,11 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     addr_t file_addr = sp = copy_string(sp, file);
     if (sp == 0)
         goto out_free_interp;
+    current->mm->env_end = sp;
     addr_t envp_addr = sp = args_copy(sp, envp);
     if (sp == 0)
         goto out_free_interp;
+    current->mm->env_start = sp;
     current->mm->argv_end = sp;
     addr_t argv_addr = sp = args_copy(sp, argv);
     if (sp == 0)

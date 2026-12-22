@@ -120,6 +120,21 @@ static int proc_show_uptime(struct proc_entry *UNUSED(entry), struct proc_data *
     return 0;
 }
 
+static int proc_show_loadavg(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    double load[3] = {0};
+#ifndef _WIN32
+    if (getloadavg(load, 3) < 0)
+        memset(load, 0, sizeof(load));
+#endif
+    // Hundredths by hand. Tasks running / tasks, last pid: not kept
+    unsigned long n[3];
+    for (int i = 0; i < 3; i++)
+        n[i] = (unsigned long) (load[i] * 100 + 0.5);
+    proc_printf(buf, "%lu.%02lu %lu.%02lu %lu.%02lu 1/1 %d\n",
+            n[0] / 100, n[0] % 100, n[1] / 100, n[1] % 100, n[2] / 100, n[2] % 100, current->pid);
+    return 0;
+}
+
 static int proc_readlink_self(struct proc_entry *UNUSED(entry), char *buf) {
     sprintf(buf, "%d/", current->pid);
     return 0;
@@ -301,6 +316,7 @@ struct proc_dir_entry proc_root_entries[] = {
     {"cpuinfo", .show = proc_show_cpuinfo},
     {"fs", S_IFDIR, .children = &proc_fs_children},
     {"ish", S_IFDIR, .children = &proc_ish_children},
+    {"loadavg", .show = proc_show_loadavg},
     {"meminfo", .show = proc_show_meminfo},
     {"mounts", .show = proc_show_mounts},
     {"net", S_IFDIR, .children = &proc_net_children},

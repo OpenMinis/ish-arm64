@@ -180,6 +180,27 @@ int_t sys_setgroups(dword_t size, addr_t list) {
 // this does not really work
 int_t sys_capget(addr_t header_addr, addr_t data_addr) {
     STRACE("capget(%#x, %#x)", header_addr, data_addr);
+    struct { dword_t version; dword_t pid; } header;
+    if (user_get(header_addr, header))
+        return _EFAULT;
+    int sets = header.version == 0x19980330 ? 1 :
+        header.version == 0x20071026 || header.version == 0x20080522 ? 2 : 0;
+    if (sets == 0) {
+        // how the caller finds out which version to use
+        header.version = 0x20080522;
+        if (user_put(header_addr, header))
+            return _EFAULT;
+        return data_addr == 0 ? 0 : _EINVAL;
+    }
+    if (data_addr == 0)
+        return 0;
+    struct { dword_t effective, permitted, inheritable; } data[2] = {{0}};
+    if (current->euid == 0)
+        data[0].effective = ROOT_CAPS;
+    if (current->euid == 0 || current->uid == 0)
+        data[0].permitted = ROOT_CAPS;
+    if (user_write(data_addr, data, sizeof(data[0]) * sets))
+        return _EFAULT;
     return 0;
 }
 int_t sys_capset(addr_t header_addr, addr_t data_addr) {
