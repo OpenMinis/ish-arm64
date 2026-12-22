@@ -624,9 +624,79 @@ int_t sys_munmap(addr_t addr, addr_t len) {
 #define MREMAP_MAYMOVE_ 1
 #define MREMAP_FIXED_ 2
 
-addr_t sys_mremap(addr_t addr, dword_t old_len, dword_t new_len, dword_t flags) {
-    STRACE("mremap(%#x, %#x, %#x, %d)", addr, old_len, new_len, flags);
-    if (PGOFFSET(addr) != 0)
+// Map `pages` pages at `start` as the continuation of the shared file mapping
+// `data`, from `offset` in the file.
+static int mremap_map_file(struct data *data, page_t start, pages_t pages, uint64_t offset, dword_t prot) {
+    struct fd *fd = data->fd;
+    int err = fd->ops->mmap(fd, current->mem, start, pages, (off_t) offset, prot, MMAP_SHARED);
+    if (err < 0)
+        return err;
+    struct data *mapped = mem_pt(current->mem, start)->data;
+    mapped->fd = fd_retain(fd);
+    mapped->file_offset = offset;
+    return 0;
+}
+
+static addr_t do_mremap(addr_t addr, pages_t old_pages, pages_t new_pages, dword_t flags) {
+    struct mem *mem = current->mem;
+    page_t start = PAGE(addr);
+
+    // shrinking always works
+    if (new_pages <= old_pages) {
+        if (new_pages < old_pages && pt_unmap(mem, start + new_pages, old_pages - new_pages) < 0)
+            return _EFAULT;
+        return addr;
+    }
+    if (old_pages == 0)
+        return _EINVAL;
+
+    for (page_t page = start; page < start + old_pages; page++) {
+        if (mem_pt(mem, page) == NULL)
+            return _EFAULT;
+    }
+    struct pt_entry *entry = mem_pt(mem, start);
+    dword_t pt_flags = entry->flags & ~P_COW;
+    page_t extra_start = start + old_pages;
+    pages_t extra_pages = new_pages - old_pages;
+    bool room = pt_is_hole(mem, extra_start, extra_pages);
+
+    if (pt_flags & P_ANONYMOUS) {
+        // Not moved: malloc() and the like then copy it themselves
+        if (!room)
+            return _ENOMEM;
+        int err = pt_map_nothing(mem, extra_start, extra_pages, pt_flags);
+        return err < 0 ? (addr_t) err : addr;
+    }
+
+    // A private file mapping may hold changes of its own; not handled
+    struct data *data = entry->data;
+    if (!(pt_flags & P_SHARED) || data->fd == NULL || data->fd->ops->mmap == NULL)
+        return _ENOMEM;
+    dword_t prot = pt_flags & (P_RWX | P_SHARED);
+    // entry->offset counts from the host page the mapping starts in
+    uint64_t offset = data->file_offset + entry->offset - data->file_offset % real_page_size;
+    if (room) {
+        int err = mremap_map_file(data, extra_start, extra_pages,
+                                  offset + ((uint64_t) old_pages << PAGE_BITS), prot);
+        return err < 0 ? (addr_t) err : addr;
+    }
+    if (!(flags & MREMAP_MAYMOVE_))
+        return _ENOMEM;
+    // Shared: both places show the same file, so moving is mapping it anew
+    page_t to = pt_find_hole(mem, new_pages);
+    if (to == BAD_PAGE)
+        return _ENOMEM;
+    int err = mremap_map_file(data, to, new_pages, offset, prot);
+    if (err < 0)
+        return err;
+    pt_unmap_always(mem, start, old_pages);
+    return to << PAGE_BITS;
+}
+
+addr_t sys_mremap(addr_t addr, addr_t old_len, addr_t new_len, dword_t flags) {
+    STRACE("mremap(%#llx, %#llx, %#llx, %d)", (unsigned long long) addr,
+           (unsigned long long) old_len, (unsigned long long) new_len, flags);
+    if (PGOFFSET(addr) != 0 || new_len == 0)
         return _EINVAL;
     if (flags & ~(MREMAP_MAYMOVE_ | MREMAP_FIXED_))
         return _EINVAL;
@@ -634,38 +704,12 @@ addr_t sys_mremap(addr_t addr, dword_t old_len, dword_t new_len, dword_t flags) 
         FIXME("missing MREMAP_FIXED");
         return _EINVAL;
     }
-    pages_t old_pages = PAGE(old_len);
-    pages_t new_pages = PAGE(new_len);
-
-    // shrinking always works
-    if (new_pages <= old_pages) {
-        int err = pt_unmap(current->mem, PAGE(addr) + new_pages, old_pages - new_pages);
-        if (err < 0)
-            return _EFAULT;
-        return addr;
-    }
-
-    struct pt_entry *entry = mem_pt(current->mem, PAGE(addr));
-    if (entry == NULL)
-        return _EFAULT;
-    dword_t pt_flags = entry->flags;
-    for (page_t page = PAGE(addr); page < PAGE(addr) + old_pages; page++) {
-        entry = mem_pt(current->mem, page);
-        if (entry == NULL && entry->flags != pt_flags)
-            return _EFAULT;
-    }
-    if (!(pt_flags & P_ANONYMOUS)) {
-        FIXME("mremap grow on file mappings");
-        return _EFAULT;
-    }
-    page_t extra_start = PAGE(addr) + old_pages;
-    pages_t extra_pages = new_pages - old_pages;
-    if (!pt_is_hole(current->mem, extra_start, extra_pages))
-        return _ENOMEM;
-    int err = pt_map_nothing(current->mem, extra_start, extra_pages, pt_flags);
-    if (err < 0)
-        return err;
-    return addr;
+    pages_t old_pages = PAGE(old_len) + (PGOFFSET(old_len) != 0);
+    pages_t new_pages = PAGE(new_len) + (PGOFFSET(new_len) != 0);
+    write_wrlock(&current->mem->lock);
+    addr_t res = do_mremap(addr, old_pages, new_pages, flags);
+    write_wrunlock(&current->mem->lock);
+    return res;
 }
 
 int_t sys_mprotect(addr_t addr, addr_t len, int_t prot) {
