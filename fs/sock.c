@@ -2674,6 +2674,7 @@ static int sock_close(struct fd *fd) {
 // NetworkInterface enumerates IPv4 interfaces with SIOCGIFCONF and then asks
 // for each one's flags, netmask, broadcast and index; failing them made Gradle
 // stop at "Could not determine a usable wildcard IP for this machine".
+#define SIOCGIFNAME_ 0x8910
 #define SIOCGIFCONF_ 0x8912
 #define SIOCGIFFLAGS_ 0x8913
 #define SIOCGIFADDR_ 0x8915
@@ -2758,6 +2759,13 @@ static int sock_ifconf(struct ifconf_ *ifc) {
 }
 
 static int sock_ifreq(int cmd, struct ifreq_ *req) {
+    if (cmd == SIOCGIFNAME_) {   // if_indextoname()
+        char host_name[IF_NAMESIZE];
+        if (req->ivalue <= 0 || if_indextoname(req->ivalue, host_name) == NULL)
+            return _ENODEV;
+        strncpy(req->name, strcmp(host_name, "lo0") == 0 ? "lo" : host_name, sizeof(req->name));
+        return 0;
+    }
     char name[sizeof(req->name) + 1] = {};
     memcpy(name, req->name, sizeof(req->name));
     if (strcmp(name, "lo") == 0)
@@ -2848,7 +2856,7 @@ static ssize_t sock_ioctl_size(int cmd) {
     switch (cmd) {
         case SIOCGIFCONF_:
             return sizeof(struct ifconf_);
-        case SIOCGIFFLAGS_: case SIOCGIFADDR_: case SIOCGIFBRDADDR_: case SIOCGIFNETMASK_:
+        case SIOCGIFNAME_: case SIOCGIFFLAGS_: case SIOCGIFADDR_: case SIOCGIFBRDADDR_: case SIOCGIFNETMASK_:
         case SIOCGIFMTU_: case SIOCGIFHWADDR_: case SIOCGIFINDEX_: case SIOCGIFTXQLEN_:
             return sizeof(struct ifreq_);
     }
@@ -2876,6 +2884,12 @@ static int sock_ioctl(struct fd *fd, int cmd, void *arg) {
     }
     if (sock_ioctl_size(cmd) == sizeof(struct ifreq_) && realfs_ioctl_size(cmd) < 0) {
         struct ifreq_ *req = arg;
+        if (cmd == SIOCGIFNAME_) {
+            if (req->ivalue != 1)
+                return _ENODEV;
+            strncpy(req->name, "lo", sizeof(req->name));
+            return 0;
+        }
         if (strncmp(req->name, "lo", sizeof(req->name)) != 0)
             return _ENODEV;
         memset(req->pad, 0, sizeof(req->pad));
@@ -2894,7 +2908,7 @@ static int sock_ioctl(struct fd *fd, int cmd, void *arg) {
     switch (cmd) {
         case SIOCGIFCONF_:
             return sock_ifconf(arg);
-        case SIOCGIFFLAGS_: case SIOCGIFADDR_: case SIOCGIFBRDADDR_: case SIOCGIFNETMASK_:
+        case SIOCGIFNAME_: case SIOCGIFFLAGS_: case SIOCGIFADDR_: case SIOCGIFBRDADDR_: case SIOCGIFNETMASK_:
         case SIOCGIFMTU_: case SIOCGIFHWADDR_: case SIOCGIFINDEX_: case SIOCGIFTXQLEN_:
             return sock_ifreq(cmd, arg);
     }

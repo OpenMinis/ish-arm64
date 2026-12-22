@@ -79,6 +79,7 @@ struct rtmsg_l {
 #define RTM_GETADDR_L 22
 #define RTM_NEWROUTE_L 24
 #define RTM_GETROUTE_L 26
+#define RTM_GETNEIGH_L 30
 
 #define RTA_DST_L 1
 #define RTA_OIF_L 4
@@ -768,8 +769,13 @@ int netlink_stub_answer(int protocol, const void *req, size_t req_len,
             err = answer_getroute(&one.h, emit, ctx);
             if (err == 1)
                 err = emit_error(&one.h, EOPNOTSUPP_L, emit, ctx);
+        } else if (h.nlmsg_type == RTM_GETNEIGH_L && (h.nlmsg_flags & NLM_F_DUMP_L)) {
+            // Resolving addresses on the link is the host's business: the
+            // guest itself has no neighbours. pihole-FTL's database thread
+            // does not take a refusal and waits for ever.
+            err = emit_done(h.nlmsg_seq, emit, ctx);
         } else {
-            // One route, rules, neighbours, qdiscs, every change request: the
+            // One route, rules, qdiscs, every change request: the
             // host has no answer, so say so at once.
             err = emit_error(&one.h, EOPNOTSUPP_L, emit, ctx);
         }

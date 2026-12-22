@@ -258,7 +258,10 @@ static int c_refused(void) {
         // the host's routes; a host that does not give them has it refused
         CHECK((d.done && !d.error) || (d.error && d.err == EOPNOTSUPP), "route dump: done=%d error=%d errno=%d count=%d", d.done, d.error, d.err, d.count);
     }
-    int types[] = {RTM_GETNEIGH, RTM_GETRULE, RTM_GETQDISC, RTM_NEWLINK, RTM_DELADDR};
+    fill(&r, RTM_GETNEIGH, NLM_F_DUMP, 402, AF_UNSPEC, sizeof(struct ndmsg));
+    CHECK(write(fd, &r, r.h.nlmsg_len) > 0, "write");
+    CHECK(read_dump(fd, &d, RTM_NEWNEIGH, 402) == 0 && d.done && !d.error, "neighbour dump: expected an empty one");
+    int types[] = {RTM_GETRULE, RTM_GETQDISC, RTM_NEWLINK, RTM_DELADDR};
     for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
         fill(&r, types[i], NLM_F_DUMP, 410 + i, AF_UNSPEC, sizeof(struct rtmsg));
         CHECK(send(fd, &r, r.h.nlmsg_len, 0) > 0, "send");
