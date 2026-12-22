@@ -78,10 +78,10 @@ fiber_ret_chain:
     // Clear last_block so the C main loop doesn't patch fake_ip values
     // (patched values are host code pointers, not guest PCs)
     str xzr, [_cpu, #LOCAL_last_block]
-    b fiber_ret
+    b fiber_ret_now
 #else
     // Check bit 63: if set, it's a fake_ip (unchained) → return to main loop
-    tbnz _pc, #63, fiber_ret
+    tbnz _pc, #63, fiber_ret_now
     // Check if we've been poked (timer interrupt pending)
     ldr x8, [_cpu, #CPU_poked_ptr]
     ldrb w8, [x8]
@@ -123,13 +123,54 @@ poke:
     str x8, [_cpu, #CPU_pc]
     sub x8, _pc, #FIBER_BLOCK_code
     str x8, [_cpu, #LOCAL_last_block]
-    // fallthrough to fiber_ret
+    b fiber_ret_now
 
 /*
- * fiber_ret - Return from fiber with INT_NONE
+ * fiber_ret - Where native code (jit.c, AOT images) leaves for the run loop
+ *
+ * Native code that enters a block without native code of its own comes here
+ * every 16th time, instead of running the block's gadgets, for the run loop to
+ * see whether it is due for translation (emit_native_dispatch_ex()). Unless the
+ * block waits for that there is nothing to see: go on with its gadgets. It
+ * matters where only AOT images run (iOS), and their code is fixed: 50 of 60
+ * million run loop passes of a node test suite were these.
+ *
+ * That exit is told from the others by last_block being the block at CPU_pc
+ * and its count a multiple of 16. The count moves on here, so that anything
+ * else that looks the same gets to the run loop the next time.
  */
 .global fiber_ret
 fiber_ret:
+#if defined(ISH_JIT) && !defined(DISABLE_BLOCK_CHAINING)
+    ldr x8, [_cpu, #LOCAL_last_block]
+    cbz x8, fiber_ret_now
+    ldr x9, [x8, #FIBER_BLOCK_addr]
+    ldr x10, [_cpu, #CPU_pc]
+    cmp x9, x10
+    b.ne fiber_ret_now
+    ldrh w11, [x8, #FIBER_BLOCK_jit_heat]
+    cbz w11, fiber_ret_now
+    tst w11, #0xf
+    b.ne fiber_ret_now
+    add w11, w11, #1
+    strh w11, [x8, #FIBER_BLOCK_jit_heat]
+    ldr x9, [x8, #FIBER_BLOCK_jit_pending]
+    cbnz x9, fiber_ret_now
+    ldr w9, [_cpu, #CPU_cycle]
+    tst w9, #0x3ff
+    b.eq fiber_ret_now
+    ldr x9, [_cpu, #CPU_poked_ptr]
+    ldrb w9, [x9]
+    cbnz w9, fiber_ret_now
+    add _pc, x8, #FIBER_BLOCK_code
+    gret
+#endif
+
+/*
+ * fiber_ret_now - Return from fiber with INT_NONE
+ */
+.global fiber_ret_now
+fiber_ret_now:
     mvn w0, wzr       // w0 = -1 (INT_NONE)
     // fallthrough to fiber_exit
 

@@ -14,7 +14,7 @@
 
 // External symbols from entry.S
 .extern fiber_ret_chain
-.extern fiber_ret
+.extern fiber_ret_now
 .extern fiber_exit
 
 .text
@@ -56,7 +56,7 @@
     gret
 7778:   // poke or timer — exit to main loop
     mov _pc, \reg
-    b fiber_ret
+    b fiber_ret_now
 #endif
 .endm
 
@@ -106,7 +106,7 @@
     gret
 7779:
 #endif
-    b fiber_ret
+    b fiber_ret_now
 .endm
 
 /*
@@ -273,7 +273,7 @@ ret_unchained:
     // so main loop can patch the return_cont on next dispatch
     ldr x8, [x14]                // x14[0] = block_self_ptr
     str x8, [_cpu, #LOCAL_last_block]
-    b fiber_ret
+    b fiber_ret_now
 ret_no_cache:
 #endif
     indirect_dispatch
