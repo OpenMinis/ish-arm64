@@ -1756,6 +1756,17 @@ static int fakefs_fstat(struct fd *fd, struct statbuf *fake_stat) {
                 return 0;
             }
         }
+        // An unlinked file that is still open: another ish that started on
+        // this rootfs took its row for one a dead process left behind
+        // (fake_db_init). What is lost is only what chmod and chown set.
+        if (fake_stat->nlink == 0) {
+            fake_stat->mode = (fake_stat->mode & S_IFMT) | 0600;
+            fake_stat->uid = current->euid;
+            fake_stat->gid = current->egid;
+            fake_stat->rdev = 0;
+            fake_stat->inode = fd->fake_inode;
+            return 0;
+        }
         return _ENOENT;
     }
     db_commit(fs);
