@@ -189,6 +189,7 @@ elif guest_arch == 'arm64'
         gadgets+'/math.S',
         gadgets+'/bits.S',
         gadgets+'/crypto.S',
+        gadgets+'/simd_rare.S',
         offsets,
     ]
     if ish_jit

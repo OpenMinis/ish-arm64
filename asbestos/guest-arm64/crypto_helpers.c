@@ -5,6 +5,7 @@
  * They're called from the gadgets in crypto.S.
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
@@ -23,6 +24,17 @@
  * ISH_HOST_SHA512=0 forces the software path (for testing).
  */
 unsigned char ish_host_sha512 = 0;
+static bool ish_host_dotprod = false;
+
+__attribute__((constructor)) static void detect_host_dotprod(void) {
+#if defined(__APPLE__)
+    int v = 0;
+    size_t n = sizeof(v);
+    ish_host_dotprod = sysctlbyname("hw.optional.arm.FEAT_DotProd", &v, &n, NULL, 0) == 0 && v != 0;
+#elif defined(__linux__) && defined(HWCAP_ASIMDDP)
+    ish_host_dotprod = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+#endif
+}
 
 __attribute__((constructor)) static void detect_host_sha512(void) {
     const char *force = getenv("ISH_HOST_SHA512");
@@ -44,7 +56,7 @@ __attribute__((constructor)) static void detect_host_sha512(void) {
 // left out where that is a helper in C (above): the guest's own code is faster.
 uint32_t guest_arm64_hwcap(void) {
     // FP ASIMD EVTSTRM AES PMULL SHA1 SHA2 CRC32 ATOMICS
-    return 0x1ff | (ish_host_sha512 ? 1u << 21 : 0);
+    return 0x1ff | (ish_host_dotprod ? 1u << 20 : 0) | (ish_host_sha512 ? 1u << 21 : 0);
 }
 
 /* AES S-box */
@@ -811,20 +823,6 @@ void tbx_helper(uint8_t *rd, uint8_t *rn, uint8_t *rm, int len, int Q, uint8_t *
             rd[i] = 0;
         }
     }
-}
-
-/*
- * USRA (scalar) - Unsigned Shift Right and Accumulate (scalar D register)
- */
-void usra_scalar_helper(uint64_t *rd, uint64_t *rn, int shift) {
-    *rd = *rd + (*rn >> shift);
-}
-
-/*
- * SSRA (scalar) - Signed Shift Right and Accumulate (scalar D register)
- */
-void ssra_scalar_helper(int64_t *rd, int64_t *rn, int shift) {
-    *rd = *rd + (*rn >> shift);
 }
 
 /*

@@ -60,7 +60,8 @@ static int proc_show_cpuinfo(struct proc_entry *UNUSED(entry), struct proc_data 
         proc_printf(buf, "BogoMIPS\t: 48.00\n");
         // Include crypto features that iSH ARM64 emulates
         extern uint32_t guest_arm64_hwcap(void);
-        proc_printf(buf, "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics%s\n",
+        proc_printf(buf, "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics%s%s\n",
+                guest_arm64_hwcap() >> 20 & 1 ? " asimddp" : "",
                 guest_arm64_hwcap() >> 21 & 1 ? " sha512" : "");
         proc_printf(buf, "CPU implementer\t: 0x00\n");
         proc_printf(buf, "CPU architecture: 8\n");

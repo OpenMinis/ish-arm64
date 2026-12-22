@@ -8567,105 +8567,32 @@ make_rounding_sra ursra, "urshl v3.8b, v0.8b, v1.8b", "urshl v3.16b, v0.16b, v1.
     gret
 
 /*
- * USHR (scalar, immediate) - Scalar unsigned shift right immediate
+ * USHR, SSHR, USRA, SSRA Dd, Dn, #shift (1 to 64)
  * Code stream: [gadget addr][rd | rn<<8 | shift<<16 | esize<<24]
  */
-.gadget ushr_imm_scalar
+.macro make_shift_right_scalar name, op, accumulate
+.gadget \name\()_imm_scalar
     ldr x8, [_pc]
     add _pc, _pc, #8
-
+    ubfx x11, x8, #16, #8
     and x9, x8, #0x1f
     ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #8
-
+    neg x11, x11
     add x13, _cpu, #CPU_fp
-    lsl x14, x9, #4
-    add x14, x13, x14
-    lsl x15, x10, #4
-    add x15, x13, x15
-
-    ldr x16, [x15]
-    lsr x16, x16, x11
-    str x16, [x14]
-    str xzr, [x14, #8]
+    ldr q0, [x13, x10, lsl #4]
+    fmov d1, x11
+    \op d0, d0, d1
+.if \accumulate
+    ldr q2, [x13, x9, lsl #4]
+    add d0, d0, d2
+.endif
+    str q0, [x13, x9, lsl #4]
     gret
-
-/*
- * SSHR (scalar, immediate) - Scalar signed shift right immediate
- * Code stream: [gadget addr][rd | rn<<8 | shift<<16 | esize<<24]
- */
-.gadget sshr_imm_scalar
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #8
-
-    add x13, _cpu, #CPU_fp
-    lsl x14, x9, #4
-    add x14, x13, x14
-    lsl x15, x10, #4
-    add x15, x13, x15
-
-    ldr x16, [x15]
-    asr x16, x16, x11       // arithmetic (signed) shift right
-    str x16, [x14]
-    str xzr, [x14, #8]
-    gret
-
-/*
- * USRA (scalar, immediate) - Unsigned shift right and accumulate (scalar D)
- * Code stream: [gadget addr][rd | rn<<8 | shift<<16 | esize<<24]
- * rd = rd + (rn >> shift)
- */
-.gadget usra_imm_scalar
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #8
-
-    add x13, _cpu, #CPU_fp
-    lsl x14, x9, #4
-    add x14, x13, x14       // &Dd
-    lsl x15, x10, #4
-    add x15, x13, x15       // &Dn
-
-    ldr x16, [x14]          // current Dd value
-    ldr x17, [x15]          // Dn value
-    lsr x17, x17, x11       // unsigned shift right
-    add x16, x16, x17       // accumulate
-    str x16, [x14]
-    // Don't clear upper bits - accumulate preserves scalar nature
-    gret
-
-/*
- * SSRA (scalar, immediate) - Signed shift right and accumulate (scalar D)
- * Code stream: [gadget addr][rd | rn<<8 | shift<<16 | esize<<24]
- * rd = rd + (rn >> shift) (signed)
- */
-.gadget ssra_imm_scalar
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #8
-
-    add x13, _cpu, #CPU_fp
-    lsl x14, x9, #4
-    add x14, x13, x14
-    lsl x15, x10, #4
-    add x15, x13, x15
-
-    ldr x16, [x14]
-    ldr x17, [x15]
-    asr x17, x17, x11       // arithmetic (signed) shift right
-    add x16, x16, x17
-    str x16, [x14]
-    gret
+.endm
+make_shift_right_scalar ushr, ushl, 0
+make_shift_right_scalar sshr, sshl, 0
+make_shift_right_scalar usra, ushl, 1
+make_shift_right_scalar ssra, sshl, 1
 
 /*
  * ADD (scalar, 64-bit integer) - Add two 64-bit integers in SIMD registers

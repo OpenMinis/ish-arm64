@@ -20,6 +20,7 @@
  */
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -740,6 +741,7 @@ extern void gadget_add_ext(void);
 extern void gadget_sub_ext(void);
 extern void gadget_adds_ext(void);
 extern void gadget_subs_ext(void);
+uint32_t guest_arm64_hwcap(void); // crypto_helpers.c
 extern void gadget_adcs_64(void);
 extern void gadget_adcs_64_x2(void);
 extern void gadget_adcs_64_x4(void);
@@ -4548,6 +4550,8 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
         uint32_t is_imm = (insn >> 11) & 1;
         uint32_t rm_or_imm5 = (insn >> 16) & 0x1f;
         uint32_t cond = (insn >> 12) & 0xf;
+        if (cond == 0xf)
+            cond = 0xe;     // NV is "always", too
         uint32_t rn = (insn >> 5) & 0x1f;
         uint32_t nzcv = insn & 0xf;
 
@@ -4808,7 +4812,84 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
  * - STUR Qn, [Xbase, #imm]
  * - STP Qn, Qm, [Xbase, #imm]
  */
+// The instructions of simd_rare.S: pairs of the instruction, with Vd = 2,
+// Vn = 0, Vm = 1, and a branch
+extern const uint32_t simd_rare_insns[][2], simd_rare_insns_end[][2];
+extern void gadget_simd_rare(void);
+static uint16_t simd_rare_order[2048];
+
+static int simd_rare_compare(const void *a, const void *b) {
+    uint32_t x = simd_rare_insns[*(const uint16_t *) a][0], y = simd_rare_insns[*(const uint16_t *) b][0];
+    return x < y ? -1 : x > y;
+}
+
+static void simd_rare_sort(void) {
+    size_t count = simd_rare_insns_end - simd_rare_insns;
+    assert(count <= array_size(simd_rare_order));
+    for (size_t i = 0; i < count; i++)
+        simd_rare_order[i] = i;
+    qsort(simd_rare_order, count, sizeof(simd_rare_order[0]), simd_rare_compare);
+}
+
+static bool gen_simd_rare(struct gen_state *state, uint32_t insn) {
+    // with the registers of the table: Rm is one if three registers or an
+    // element of the third are operands, and has 4 bits if that is a halfword
+    uint32_t rm_mask = 0;
+    if ((insn & 0x9f200400) == 0x0e200400 || (insn & 0xdf200400) == 0x5e200400 ||  // three same
+            (insn & 0x9f200c00) == 0x0e200000 || (insn & 0xdf200c00) == 0x5e200000)  // three different
+        rm_mask = 0x1f;
+    else if ((insn & 0x9f000400) == 0x0f000000 || (insn & 0xdf000400) == 0x5f000000)  // by element
+        rm_mask = ((insn >> 22) & 3) == 1 ? 0xf : 0x1f;
+    uint32_t key = (insn & ~(0x3ffu | rm_mask << 16)) | 2 | (rm_mask ? 1 << 16 : 0);
+
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, simd_rare_sort);
+    size_t lo = 0, hi = simd_rare_insns_end - simd_rare_insns;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (simd_rare_insns[simd_rare_order[mid]][0] < key)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo == (size_t) (simd_rare_insns_end - simd_rare_insns) || simd_rare_insns[simd_rare_order[lo]][0] != key)
+        return false;
+    gen(state, (uintptr_t) gadget_simd_rare);
+    gen(state, (insn & 0x1f) | ((insn >> 5) & 0x1f) << 8 | ((insn >> 16) & rm_mask) << 16);
+    gen(state, (uintptr_t) simd_rare_insns[simd_rare_order[lo]]);
+    return true;
+}
+
+#define DOT_GADGETS(X) X(sdot) X(udot)
+#define DECLARE_DOT(op) \
+    extern void gadget_##op##_2s(void), gadget_##op##_4s(void), gadget_##op##_2s_0(void), gadget_##op##_2s_1(void), \
+        gadget_##op##_2s_2(void), gadget_##op##_2s_3(void), gadget_##op##_4s_0(void), gadget_##op##_4s_1(void), \
+        gadget_##op##_4s_2(void), gadget_##op##_4s_3(void);
+DOT_GADGETS(DECLARE_DOT)
+#define DOT_ENTRY(op) {{gadget_##op##_2s_0, gadget_##op##_2s_1, gadget_##op##_2s_2, gadget_##op##_2s_3, gadget_##op##_2s}, \
+    {gadget_##op##_4s_0, gadget_##op##_4s_1, gadget_##op##_4s_2, gadget_##op##_4s_3, gadget_##op##_4s}},
+
+// SDOT, UDOT, if the host has them
+static bool gen_dot_product(struct gen_state *state, uint32_t insn) {
+    static void (*const gadgets[2][2][5])(void) = {DOT_GADGETS(DOT_ENTRY)};
+    uint32_t U = (insn >> 29) & 1, Q = (insn >> 30) & 1, element;
+    if ((insn & 0x9fe0fc00) == 0x0e809400)
+        element = 4;
+    else if ((insn & 0x9fc0f400) == 0x0f80e000)
+        element = ((insn >> 11) & 1) << 1 | ((insn >> 21) & 1);
+    else
+        return false;
+    if (!(guest_arm64_hwcap() & 1 << 20))
+        return false;
+    gen(state, (uintptr_t) gadgets[U][Q][element]);
+    gen(state, (insn & 0x1f) | ((insn >> 5) & 0x1f) << 8 | ((insn >> 16) & 0x1f) << 16);
+    return true;
+}
+
 static int gen_simd_fp(struct gen_state *state, uint32_t insn) {
+    if (gen_simd_rare(state, insn) || gen_dot_product(state, insn))
+        return 1;
+
     // FMOV (immediate) - scalar floating-point immediate
     // Pattern: 0b00011110 0/1 1 0 imm8 10000 Rd
     // Mask 0xffa07fe0 ignores imm8 (bits 20-13), Rd (bits 4-0), and type (bit 22)
