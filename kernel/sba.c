@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #endif
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -90,12 +91,16 @@ bool sba_fastmem(void) {
     return fastmem_on();
 }
 
+static bool fastmem_fits(void);
+
+// Decided once, before there is any guest process or native code: the first
+// sba_init() asks (jit_init() comes later and goes by the same answer).
 static bool fastmem_on(void) {
     if (fastmem_state < 0) {
         const char *v = getenv("ISH_FASTMEM");
         // Not for guest code run in a VM (kernel/hvf.h): there the alias
         // would only be kept up to date for nothing.
-        fastmem_state = !(v && v[0] == '0') && !hvf_on();
+        fastmem_state = !(v && v[0] == '0') && !hvf_on() && sba_on() && fastmem_fits();
     }
     return fastmem_state;
 }
@@ -265,31 +270,75 @@ bool sba_map_file(struct mem *mem, void *host, size_t len, int real_fd, off_t of
     return true;
 }
 
+#define ALIAS_SPAN (SBA_GUARD + SBA_SPAN + SBA_CHUNK + SBA_GUARD)
+#define WINDOW_SPAN (SBA_MAP_ENTRIES + SBA_SPAN + SBA_CHUNK)   // [map][window][one chunk of slack]
+
+static void *reserve(size_t size, int prot) {
+    return mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+}
+
 // fastmem without an alias (no window, or the remap failed): one that only
-// faults, so native code takes the TLB path for everything.
-static char *dead_alias(void) {
-    static char *_Atomic dead;
-    char *d = atomic_load(&dead);
-    if (d == NULL) {
-        void *p = mmap(NULL, SBA_GUARD + SBA_SPAN + SBA_CHUNK + SBA_GUARD, PROT_NONE,
-                       MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-        if (p == MAP_FAILED)
-            abort();   // native code would reach host memory below 32GB
-        if (atomic_compare_exchange_strong(&dead, &d, (char *) p + SBA_GUARD))
-            d = (char *) p + SBA_GUARD;
-        else
-            munmap(p, SBA_GUARD + SBA_SPAN + SBA_CHUNK + SBA_GUARD);
+// faults, so native code takes the TLB path for everything. Reserved by
+// fastmem_fits(), so it is there whenever fastmem is on.
+static char *dead_alias;
+
+// Whether the host has the address space fastmem takes: 288GB for the dead
+// alias, then 320GB a process. It does not where addresses are 39 bits
+// (512GB in all, common for arm64 kernels; the first 288GB alone fail when
+// the random layout splits them), nor under a ulimit -v. Room for a few
+// processes is asked for (a shell, what it runs, a pipe): one without an
+// alias takes the TLB path for everything, which costs more than the byte
+// map does for all of them.
+#define FASTMEM_MIN_PROCS 4
+static bool fastmem_fits(void) {
+    char *dead = reserve(ALIAS_SPAN, PROT_NONE);
+    int err = errno;
+    unsigned n = 0;
+    void *al[FASTMEM_MIN_PROCS], *win[FASTMEM_MIN_PROCS];
+    if (dead != MAP_FAILED) {
+        for (; n < FASTMEM_MIN_PROCS; n++) {
+            win[n] = reserve(WINDOW_SPAN, PROT_READ | PROT_WRITE);
+            al[n] = win[n] == MAP_FAILED ? MAP_FAILED : reserve(ALIAS_SPAN, PROT_NONE);
+            if (al[n] == MAP_FAILED) {
+                err = errno;
+                if (win[n] != MAP_FAILED)
+                    munmap(win[n], WINDOW_SPAN);
+                break;
+            }
+        }
+        for (unsigned i = 0; i < n; i++) {
+            munmap(win[i], WINDOW_SPAN);
+            munmap(al[i], ALIAS_SPAN);
+        }
     }
-    return d;
+    if (n == FASTMEM_MIN_PROCS) {
+        dead_alias = dead + SBA_GUARD;
+        return true;
+    }
+    if (dead != MAP_FAILED)
+        munmap(dead, ALIAS_SPAN);
+    fprintf(stderr, "⚠️  SBA: fastmem off, not enough address space (%s: %s): memory accesses are checked one by one (slower)\n",
+            dead == MAP_FAILED ? "no 288GB reservation" : "no room for 4 processes of 320GB", strerror(err));
+    return false;
+}
+
+// Without fastmem, native code looks at the byte map right below the window
+// before it uses the window. A process that got no window has this one, which
+// allows nothing. Never written; not const, which would put its 8MB of zeroes
+// into the binary.
+static char closed_map[SBA_MAP_ENTRIES + 1];
+
+static void no_window(struct mem *mem) {
+    mem->mmu.sba_map = NULL;
+    mem->mmu.sba_base = closed_map + SBA_MAP_ENTRIES;
+    mem->mmu.sba_xbase = fastmem_on() ? dead_alias : NULL;
 }
 
 void sba_init(struct mem *mem) {
     mem->sba = NULL;
     mem->sba_dying = false;
     mem->sba_keep = false;
-    mem->mmu.sba_base = NULL;
-    mem->mmu.sba_map = NULL;
-    mem->mmu.sba_xbase = fastmem_on() && sba_on() ? dead_alias() : NULL;
+    no_window(mem);
     if (!sba_on())
         return;
 #ifdef __linux__
@@ -305,12 +354,21 @@ void sba_init(struct mem *mem) {
     }
 #endif
     // Address space only: the map's pages and the shadow's are committed as
-    // they are touched. [map][window, 4GB][one chunk of slack, for accesses
-    // the map lets start in the last page]
-    size_t size = SBA_MAP_ENTRIES + SBA_SPAN + SBA_CHUNK;
-    char *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED)
+    // they are touched. The chunk of slack is for accesses the map lets start
+    // in the last page.
+    size_t size = WINDOW_SPAN;
+    char *p = reserve(size, PROT_READ | PROT_WRITE);
+    if (p == MAP_FAILED) {
+        static atomic_flag said = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set(&said))
+            fprintf(stderr, "⚠️  SBA: no address space for a process's window (%s): its memory accesses take the TLB path (slowest)\n",
+                    strerror(errno));
+#ifdef __linux__
+        if (fd >= 0)
+            close(fd);
+#endif
         return;
+    }
     struct sba_region *r = malloc(sizeof(*r));
     if (r == NULL) {
         munmap(p, size);
@@ -427,9 +485,7 @@ void sba_region_put(struct sba_region *r) {
 void sba_destroy(struct mem *mem) {
     // the map goes with the region, which data objects of a forked child
     // may still hold
-    mem->mmu.sba_map = NULL;
-    mem->mmu.sba_base = NULL;
-    mem->mmu.sba_xbase = fastmem_on() ? dead_alias() : NULL;
+    no_window(mem);
     sba_region_put(mem->sba);
     mem->sba = NULL;
 }
