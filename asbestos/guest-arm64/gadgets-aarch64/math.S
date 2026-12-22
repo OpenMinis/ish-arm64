@@ -639,6 +639,153 @@ subs_store_flags:
 6:  gret
 
 /*
+ * Multi-word arithmetic (RSA, elliptic curves, bignums): 64-bit, no register 31.
+ *
+ * n ADCS (or SBCS) in a row, with the flags left in the host's between them.
+ * The first may be the ADDS (SUBS) that starts the carry chain: bit 63.
+ * Code stream: [gadget addr][for each: rd | rn<<5 | rm<<10, 15 bits apart]
+ */
+.macro make_carry_chain name, n, op, start
+.gadget \name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    ldr w17, [_cpu, #CPU_nzcv]
+    mov w9, \start
+    tst x8, x8
+    csel w17, w9, w17, mi
+    add x14, _cpu, #CPU_x0
+    msr nzcv, x17
+.set shift, 0
+.rept \n
+    ubfx x10, x8, #(shift + 5), #5
+    ubfx x11, x8, #(shift + 10), #5
+    ubfx x9, x8, #shift, #5
+    ldr x15, [x14, x10, lsl #3]
+    ldr x16, [x14, x11, lsl #3]
+    \op x15, x15, x16
+    str x15, [x14, x9, lsl #3]
+.set shift, shift + 15
+.endr
+    store_flags
+    gret
+.endm
+make_carry_chain adcs_64, 1, adcs, wzr
+make_carry_chain adcs_64_x2, 2, adcs, wzr
+make_carry_chain adcs_64_x4, 4, adcs, wzr
+make_carry_chain sbcs_64, 1, sbcs, #0x20000000
+make_carry_chain sbcs_64_x2, 2, sbcs, #0x20000000
+make_carry_chain sbcs_64_x4, 4, sbcs, #0x20000000
+
+/* ADC Xd, Xn, XZR: take the carry. Code stream: [gadget addr][rd | rn<<8] */
+.gadget adc_zr_64
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    ldr w17, [_cpu, #CPU_nzcv]
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x10, lsl #3]
+    ubfx w17, w17, #29, #1
+    add x15, x15, x17
+    str x15, [x14, x9, lsl #3]
+    gret
+
+/* Code stream: [gadget addr][rd | rn<<8 | rm<<16 | ra<<24] */
+.macro make_mul name, ra, op:vararg
+.gadget \name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #5
+    add x14, _cpu, #CPU_x0
+.if \ra
+    ubfx x12, x8, #24, #5
+    ldr x17, [x14, x12, lsl #3]
+.endif
+    ldr x15, [x14, x10, lsl #3]
+    ldr x16, [x14, x11, lsl #3]
+    \op
+    str x15, [x14, x9, lsl #3]
+    gret
+.endm
+make_mul mul_64, 0, mul x15, x15, x16
+make_mul umulh_64, 0, umulh x15, x15, x16
+make_mul madd_64, 1, madd x15, x15, x16, x17
+
+/*
+ * MUL (UMULH) Xp, Xn, Xm and the ADDS/ADCS after it.
+ * Code stream: [gadget addr][p | n<<5 | m<<10 | (d | n<<5 | m<<10)<<15 | adds<<63]
+ */
+.macro make_mul_adcs name, op
+.gadget \name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    ubfx x10, x8, #5, #5
+    ubfx x11, x8, #10, #5
+    and x9, x8, #0x1f
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x10, lsl #3]
+    ldr x16, [x14, x11, lsl #3]
+    ldr w17, [_cpu, #CPU_nzcv]
+    \op x15, x15, x16
+    str x15, [x14, x9, lsl #3]
+    ubfx x10, x8, #20, #5
+    ubfx x11, x8, #25, #5
+    tst x8, x8
+    csel w17, wzr, w17, mi
+    ubfx x9, x8, #15, #5
+    ldr x15, [x14, x10, lsl #3]
+    ldr x16, [x14, x11, lsl #3]
+    msr nzcv, x17
+    adcs x15, x15, x16
+    str x15, [x14, x9, lsl #3]
+    store_flags
+    gret
+.endm
+make_mul_adcs mul_adcs_64, mul
+make_mul_adcs umulh_adcs_64, umulh
+
+/*
+ * MUL Xlo, Xn, Xm and UMULH Xhi, Xn, Xm, in either order, and with the
+ * ADDS/ADCS that comes next.
+ * Code stream: [gadget addr][lo | hi<<5 | n<<10 | m<<15 | (d | n<<5 | m<<10)<<20 | adds<<63]
+ */
+.macro make_mul_wide name, carry
+.gadget \name
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    ubfx x10, x8, #10, #5
+    ubfx x11, x8, #15, #5
+    and x9, x8, #0x1f
+    ubfx x12, x8, #5, #5
+    add x14, _cpu, #CPU_x0
+    ldr x15, [x14, x10, lsl #3]
+    ldr x16, [x14, x11, lsl #3]
+    mul x3, x15, x16
+    umulh x15, x15, x16
+    str x3, [x14, x9, lsl #3]
+    str x15, [x14, x12, lsl #3]
+.if \carry
+    ldr w17, [_cpu, #CPU_nzcv]
+    ubfx x10, x8, #25, #5
+    ubfx x11, x8, #30, #5
+    tst x8, x8
+    csel w17, wzr, w17, mi
+    ubfx x9, x8, #20, #5
+    ldr x15, [x14, x10, lsl #3]
+    ldr x16, [x14, x11, lsl #3]
+    msr nzcv, x17
+    adcs x15, x15, x16
+    str x15, [x14, x9, lsl #3]
+    store_flags
+.endif
+    gret
+.endm
+make_mul_wide mul_wide_64, 0
+make_mul_wide mul_wide_adcs_64, 1
+
+/*
  * ADC (register) - add with carry, optional flag update
  * Code stream: [gadget addr][rd | rn<<8 | rm<<16 | sf<<24 | S<<25]
  * Used for: ADC, ADCS

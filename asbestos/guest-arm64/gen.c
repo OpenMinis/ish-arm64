@@ -773,6 +773,20 @@ extern void gadget_add_ext(void);
 extern void gadget_sub_ext(void);
 extern void gadget_adds_ext(void);
 extern void gadget_subs_ext(void);
+extern void gadget_adcs_64(void);
+extern void gadget_adcs_64_x2(void);
+extern void gadget_adcs_64_x4(void);
+extern void gadget_sbcs_64(void);
+extern void gadget_sbcs_64_x2(void);
+extern void gadget_sbcs_64_x4(void);
+extern void gadget_adc_zr_64(void);
+extern void gadget_mul_64(void);
+extern void gadget_umulh_64(void);
+extern void gadget_madd_64(void);
+extern void gadget_mul_wide_64(void);
+extern void gadget_mul_adcs_64(void);
+extern void gadget_umulh_adcs_64(void);
+extern void gadget_mul_wide_adcs_64(void);
 extern void gadget_add_uxtw_64(void);
 extern void gadget_add_sxtw_64(void);
 
@@ -1642,6 +1656,81 @@ static int peek_cmp_reg_64(struct gen_state *state) {
     return (int) (a | b << 8);
 }
 // The next instruction, if it is MOV Xd, Xm (ORR Xd, XZR, Xm, d and m not 31): d | m << 16, else -1.
+// Multi-word arithmetic, as RSA and elliptic curves do it: a third of the time
+// of a Go program making an RSA key went to the generic ADC gadget alone.
+
+// rd | rn<<5 | rm<<10 of a 64-bit register instruction without a shift that is
+// `op` apart from its registers, none of them 31; else -1
+static int64_t carry_regs(uint32_t insn, uint32_t op) {
+    uint32_t rd = insn & 0x1f, rn = (insn >> 5) & 0x1f, rm = (insn >> 16) & 0x1f;
+    if ((insn & 0xffe0fc00) != op || rd == 31 || rn == 31 || rm == 31)
+        return -1;
+    return rd | (rn << 5) | (rm << 10);
+}
+#define ADDS_64 0xab000000u
+#define ADCS_64 0xba000000u
+#define SUBS_64 0xeb000000u
+#define SBCS_64 0xfa000000u
+
+// ADCS (SBCS) and those that follow it, or an ADDS (SUBS) followed by one
+static bool gen_carry_chain(struct gen_state *state, uint32_t insn) {
+    bool sub = insn & 0x40000000;
+    uint32_t start = sub ? SUBS_64 : ADDS_64, next_op = sub ? SBCS_64 : ADCS_64;
+    int64_t regs = carry_regs(insn, start);
+    bool starts = regs >= 0;
+    if (!starts)
+        regs = carry_regs(insn, next_op);
+    if (regs < 0)
+        return false;
+    uint64_t arg = regs;
+    unsigned n = 1;
+    for (; n < 4; n++) {
+        uint32_t next;
+        if (!tlb_read(state->tlb, state->ip + 4 * (n - 1), &next, sizeof(next)) || (regs = carry_regs(next, next_op)) < 0)
+            break;
+        arg |= (uint64_t) regs << (15 * n);
+    }
+    if (n == 3)
+        n = 2, arg &= (1ull << 30) - 1;
+    if (starts && n == 1)
+        return false;   // ADDS has a gadget
+    state->ip += 4 * (n - 1);
+    if (sub)
+        gen(state, (uintptr_t) (n == 4 ? gadget_sbcs_64_x4 : n == 2 ? gadget_sbcs_64_x2 : gadget_sbcs_64));
+    else
+        gen(state, (uintptr_t) (n == 4 ? gadget_adcs_64_x4 : n == 2 ? gadget_adcs_64_x2 : gadget_adcs_64));
+    gen(state, arg | (uint64_t) starts << 63);
+    return true;
+}
+
+// MUL and UMULH of the same registers next to each other, and an ADDS or ADCS
+// after them
+static bool gen_mul_wide(struct gen_state *state, uint32_t insn) {
+    uint32_t next;
+    if (!gen_peek_next_insn(state, &next) || ((insn ^ next) & 0x001f03e0) != 0)
+        return false;
+    bool high_first = (insn & 0xffe0fc00) == 0x9bc07c00;
+    if ((insn & 0xffe0fc00) != (high_first ? 0x9bc07c00 : 0x9b007c00) ||
+            (next & 0xffe0fc00) != (high_first ? 0x9b007c00 : 0x9bc07c00))
+        return false;
+    uint32_t n = (insn >> 5) & 0x1f, m = (insn >> 16) & 0x1f, first = insn & 0x1f, second = next & 0x1f;
+    if (n == 31 || m == 31 || first == 31 || second == 31 || first == second || first == n || first == m)
+        return false;
+    uint64_t arg = (high_first ? second | first << 5 : first | second << 5) | n << 10 | m << 15;
+    state->ip += 4;
+    int64_t regs;
+    if (gen_peek_next_insn(state, &next) &&
+            ((regs = carry_regs(next, ADCS_64)) >= 0 || (regs = carry_regs(next, ADDS_64)) >= 0)) {
+        state->ip += 4;
+        gen(state, (uintptr_t) gadget_mul_wide_adcs_64);
+        gen(state, arg | (uint64_t) regs << 20 | (uint64_t) ((next & 0xffe0fc00) == ADDS_64) << 63);
+        return true;
+    }
+    gen(state, (uintptr_t) gadget_mul_wide_64);
+    gen(state, arg);
+    return true;
+}
+
 static int peek_mov_reg_64(struct gen_state *state) {
     uint32_t next;
     if (!gen_peek_next_insn(state, &next))
@@ -4292,6 +4381,8 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
             gen(state, (rn << 8) | (rm << 16));
             return 1;
         }
+        if (can_spec_reg && S && gen_carry_chain(state, insn))
+            return 1;
         if (can_spec_reg && S) {
             gen(state, (uintptr_t)(op ? gadget_subs_reg_64_nshift : gadget_adds_reg_64_nshift));
             gen(state, rd | (rn << 8) | (rm << 16));
@@ -4402,6 +4493,14 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
         uint32_t rm = (insn >> 16) & 0x1f;
         uint32_t rn = (insn >> 5) & 0x1f;
         uint32_t rd = insn & 0x1f;
+
+        if (sf && S && gen_carry_chain(state, insn))
+            return 1;
+        if (sf && !S && !op && rm == 31 && rn != 31 && rd != 31) {
+            gen(state, (uintptr_t) gadget_adc_zr_64);
+            gen(state, rd | (rn << 8));
+            return 1;
+        }
 
         void *gadget = op ? gadget_sbc_reg : gadget_adc_reg;
         gen(state, (uintptr_t) gadget);
@@ -4610,6 +4709,23 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
         uint32_t ra = (insn >> 10) & 0x1f;
         uint32_t rn = (insn >> 5) & 0x1f;
         uint32_t rd = insn & 0x1f;
+
+        if (sf && op54 == 0 && !o0 && (op31 == 0 || op31 == 6) && rd != 31 && rn != 31 && rm != 31) {
+            if (gen_mul_wide(state, insn))
+                return 1;
+            uint32_t next;
+            int64_t regs;
+            if ((op31 == 6 || ra == 31) && gen_peek_next_insn(state, &next) &&
+                    ((regs = carry_regs(next, ADCS_64)) >= 0 || (regs = carry_regs(next, ADDS_64)) >= 0)) {
+                state->ip += 4;
+                gen(state, (uintptr_t) (op31 == 6 ? gadget_umulh_adcs_64 : gadget_mul_adcs_64));
+                gen(state, rd | (rn << 5) | (rm << 10) | (uint64_t) regs << 15 | (uint64_t) ((next & 0xffe0fc00) == ADDS_64) << 63);
+                return 1;
+            }
+            gen(state, (uintptr_t) (op31 == 6 ? gadget_umulh_64 : ra == 31 ? gadget_mul_64 : gadget_madd_64));
+            gen(state, rd | (rn << 8) | (rm << 16) | ((uint64_t) ra << 24));
+            return 1;
+        }
 
         void *gadget = NULL;
 
