@@ -1110,10 +1110,13 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
             // did not show up. Measured 2026-10-01 on the Mac CLI (pure AOT build, node image
             // recorded in this mode): 9 agent workloads 15.6s -> 14.0s, 13 MCP servers start
             // 10-27% faster (mcp-remote only starts in this mode).
+            // TurboFan stays on: it only compiles functions that ran hot in the interpreter, and
+            // even through the gadgets its code beats interpreting them by 3-8 times. CPU time
+            // measured 2026-12-23: a counting loop 7.2s -> 2.1s, animejs 7.9s -> 6.3s, start-up
+            // and short commands the same. Maglev on top gained nothing.
             static const char *inject_args_default[] = {
                 "--no-sparkplug",
                 "--no-maglev",
-                "--no-opt",
                 "--regexp-interpret-all",
                 "--max-old-space-size=512",
                 "--no-concurrent-marking",
@@ -1228,6 +1231,14 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
             while (*q != '\0') {
                 if (strncmp(q, "LD_PRELOAD=", 11) == 0) { found = true; break; }
                 q += strlen(q) + 1;
+            }
+            // Only Minis' rootfs has it. Without this check ld.so of a glibc
+            // node complained on stderr at every start.
+            if (!found) {
+                struct fd *lib = generic_open("/lib/zero_free.so", O_RDONLY_, 0);
+                found = IS_ERR(lib);
+                if (!found)
+                    fd_close(lib);
             }
             if (!found) {
                 char *p = envp;
