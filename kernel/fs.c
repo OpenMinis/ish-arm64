@@ -28,15 +28,20 @@ static void apply_umask(mode_t_ *mode) {
 }
 
 int access_check(struct statbuf *stat, int check) {
-    if (superuser()) return 0;
     if (check == 0) return 0;
+    if (superuser()) {
+        // root may read and write anything, but execute only what somebody may
+        if (check & AC_X && !S_ISDIR(stat->mode) && !(stat->mode & 0111))
+            return _EACCES;
+        return 0;
+    }
     // Align check with the correct bits in mode
     if (current->euid == stat->uid) {
         check <<= 6;
     } else if (current->egid == stat->gid) {
         check <<= 3;
     }
-    if (!(stat->mode & check))
+    if ((stat->mode & check) != (mode_t_) check)
         return _EACCES;
     return 0;
 }
@@ -1224,6 +1229,33 @@ dword_t sys_fchmodat(fd_t at_f, addr_t path_addr, dword_t mode) {
         return _EBADF;
     mode &= ~S_IFMT;
     return generic_setattrat(at, path, make_attr(mode, mode), true);
+}
+
+// fchmodat() of glibc and musl with AT_SYMLINK_NOFOLLOW. Without it glibc 2.39+
+// opens the file with O_PATH instead, which fails on a symlink with ELOOP:
+// GNU tar as root then gave up on every archive with a symlink in it.
+dword_t sys_fchmodat2(fd_t at_f, addr_t path_addr, dword_t mode, dword_t flags) {
+    if (flags & ~(AT_SYMLINK_NOFOLLOW_ | AT_EMPTY_PATH_))
+        return _EINVAL;
+    char path[MAX_PATH];
+    if (user_read_string(path_addr, path, sizeof(path)))
+        return _EFAULT;
+    if (flags & AT_EMPTY_PATH_ && path[0] == '\0')
+        return sys_fchmod(at_f, mode);
+    if (!(flags & AT_SYMLINK_NOFOLLOW_))
+        return sys_fchmodat(at_f, path_addr, mode);
+    STRACE("fchmodat2(%d, \"%s\", %o, %#x)", at_f, path, mode, flags);
+    struct fd *at = at_fd(at_f);
+    if (at == NULL)
+        return _EBADF;
+    struct statbuf stat;
+    int err = generic_statat(at, path, &stat, false);
+    if (err < 0)
+        return err;
+    if (S_ISLNK(stat.mode))
+        return _EOPNOTSUPP;   // a symlink has no mode of its own
+    mode &= ~S_IFMT;
+    return generic_setattrat(at, path, make_attr(mode, mode), false);
 }
 
 dword_t sys_chmod(addr_t path_addr, dword_t mode) {

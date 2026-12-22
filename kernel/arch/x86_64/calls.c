@@ -369,6 +369,7 @@ syscall_t syscall_table[] = {
     [439] = (syscall_t) sys_faccessat, // faccessat2
     [440] = (syscall_t) syscall_silent_stub, // process_madvise
     [441] = (syscall_t) syscall_silent_stub, // epoll_pwait2 (libuv falls back)
+    [452] = (syscall_t) sys_fchmodat2,
     [442 ... 449] = (syscall_t) syscall_stub,
 };
 

@@ -207,7 +207,7 @@ fd_t f_install(struct fd *fd, int flags) {
         if (flags & O_CLOEXEC_)
             bit_set(f, current->files->cloexec);
         if (flags & O_NONBLOCK_)
-            fd_setflags(fd, O_NONBLOCK_);
+            fd_setflags(fd, fd_getflags(fd) | O_NONBLOCK_);   // keeping O_APPEND: it sets both
     }
     unlock(&current->files->lock);
     return f;

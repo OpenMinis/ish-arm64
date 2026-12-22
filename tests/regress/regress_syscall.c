@@ -131,6 +131,35 @@ static void test_o_directory(const char *file, const char *dir) {
 }
 
 // ---------------------------------------------------------------------------
+// Opening with O_NONBLOCK cleared O_APPEND, so appends overwrote the start of
+// the file; and root was told it may execute a file nobody may.
+static void test_append_nonblock(void) {
+    section("O_APPEND with O_NONBLOCK; access(X_OK) as root");
+    const char *path = "/tmp/regress_append";
+    unlink(path);
+    for (int i = 0; i < 2; i++) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK, 0600);
+        check(fcntl(fd, F_GETFL) & O_APPEND, "F_GETFL shows O_APPEND");
+        write(fd, "line\n", 5);
+        close(fd);
+    }
+    struct stat st;
+    check(stat(path, &st) == 0 && st.st_size == 10, "the second append follows the first");
+    check(access(path, X_OK) == -1 && errno == EACCES, "access(X_OK) of a 0600 file");
+    check(access(path, R_OK | W_OK) == 0, "access(R_OK | W_OK)");
+    chmod(path, 0700);
+    check(access(path, X_OK) == 0, "access(X_OK) of a 0700 file");
+    unlink(path);
+
+    // fchmodat2: without it GNU tar failed on archives with symlinks
+    const char *link = "/tmp/regress_append_link";
+    unlink(link);
+    symlink("nowhere", link);
+    long rc = syscall(452, AT_FDCWD, link, 0777, AT_SYMLINK_NOFOLLOW);
+    check(rc == -1 && errno == EOPNOTSUPP, "fchmodat2(symlink, NOFOLLOW) is EOPNOTSUPP");
+    unlink(link);
+}
+
 // #30 follow-up — O_NOFOLLOW was translated to the host open(), but
 // generic_openat() resolves the final path component itself before the
 // filesystem's open() runs, so the host flag was a no-op and
@@ -1103,6 +1132,7 @@ int main(int argc, char **argv) {
 
     test_o_directory(file, dir);
     test_o_nofollow(file, link);
+    test_append_nonblock();
     test_stat_fstat_agreement(file);
     if (extra_path != NULL)
         test_stat_fstat_agreement(extra_path);
