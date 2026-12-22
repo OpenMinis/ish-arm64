@@ -4143,7 +4143,7 @@ static struct mod_info *mod_info_get(int mod) {
 }
 
 static bool key_is_gadget(unsigned i) {
-    return i >= 7 && (i - 7) % 9 >= 7;
+    return i >= REG_KEY_HDR && (i - REG_KEY_HDR) % 9 >= 7;
 }
 
 
@@ -4253,7 +4253,7 @@ static const struct aot_trans *aot_find(unsigned img, const struct fiber_block *
 
 // Instruction words of a key: the guest words of each unit.
 static bool key_is_insn(unsigned i) {
-    return i >= 7 && ((i - 7) % 9 == 5 || (i - 7) % 9 == 6);
+    return i >= REG_KEY_HDR && ((i - REG_KEY_HDR) % 9 == 5 || (i - REG_KEY_HDR) % 9 == 6);
 }
 
 // A guest word with the pc-relative immediate left out where the translation
@@ -4360,7 +4360,7 @@ static bool aot_fits_moved(const struct aot_trans *t, const uint32_t *k, unsigne
         fixed |= w != k[i];
     }
     for (unsigned u = 0; u < k[4]; u++) {
-        const uint32_t *ku = &k[7 + 9 * u];
+        const uint32_t *ku = &k[REG_KEY_HDR + 9 * u];
         uint64_t dpc = ku[3] | (uint64_t) ku[4] << 32;
         for (unsigned j = 0; j < (ku[2] & 0xff) && j < 2; j++) {
             if ((ku[5 + j] & 0x1F000000u) != 0x10000000u)
