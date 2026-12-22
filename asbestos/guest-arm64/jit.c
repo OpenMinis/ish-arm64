@@ -3774,11 +3774,24 @@ struct ctx_node {
     void *map;              // the mapping: ctx_far() of every index, then ctx
     struct jit_ctx *ctx;
 };
-static pthread_mutex_t ctx_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t ctx_lock = PTHREAD_MUTEX_INITIALIZER;   // adding to an address space's jit_ctxs
+
+// Every guest process compiles in this one host process, and each block takes
+// a slot and may look in the memo: one lock for all of them had the threads
+// of a few node processes starting together wait more than they translated.
+#define STRIPES 256
+static struct { _Alignas(128) pthread_mutex_t m; } stripe[STRIPES] = {[0 ... STRIPES - 1] = {PTHREAD_MUTEX_INITIALIZER}};
+static pthread_mutex_t *stripe_of(uint64_t v) {
+    return &stripe[(v * 0x9E3779B97F4A7C15ull) >> 56].m;
+}
 
 static struct jit_ctx *ctx_get(struct asbestos *a, int mod, uint64_t base, const struct aot_module *owner) {
-    pthread_mutex_lock(&ctx_lock);
+    // Nodes are only added, at the head, until the address space goes away
     struct ctx_node *n;
+    for (n = __atomic_load_n(&a->jit_ctxs, __ATOMIC_ACQUIRE); n; n = n->next)
+        if (n->mod == mod && n->base == base && n->owner == owner)
+            return n->ctx;
+    pthread_mutex_lock(&ctx_lock);
     for (n = a->jit_ctxs; n; n = n->next)
         if (n->mod == mod && n->base == base && n->owner == owner)
             break;
@@ -3805,7 +3818,7 @@ static struct jit_ctx *ctx_get(struct asbestos *a, int mod, uint64_t base, const
             n->ctx = (struct jit_ctx *) ((char *) p + far);
             n->ctx->base = base;
             n->next = a->jit_ctxs;
-            a->jit_ctxs = n;
+            __atomic_store_n(&a->jit_ctxs, n, __ATOMIC_RELEASE);
         }
     }
     pthread_mutex_unlock(&ctx_lock);
@@ -3884,12 +3897,13 @@ static void slot_set(struct jit_ctx *ctx, unsigned idx, struct fiber_block *b, u
 // Take slot idx for b if it is free (or b's already): a slot has one owner,
 // whose native code its translation's direct links were made to reach.
 static bool slot_claim(struct jit_ctx *ctx, unsigned idx, struct fiber_block *b, uint64_t base, uint64_t dbase) {
-    pthread_mutex_lock(&ctx_lock);
-    struct fiber_block *owner = ctx->slot[idx].blk;
+    pthread_mutex_t *lock = stripe_of((uintptr_t) &ctx->slot[idx]);
+    pthread_mutex_lock(lock);
+    struct fiber_block *owner = __atomic_load_n(&ctx->slot[idx].blk, __ATOMIC_ACQUIRE);
     bool ok = !owner || owner == b;
     if (ok)
         slot_set(ctx, idx, b, base, dbase);
-    pthread_mutex_unlock(&ctx_lock);
+    pthread_mutex_unlock(lock);
     return ok;
 }
 
@@ -3918,11 +3932,17 @@ static bool rec_module(int mod) {
 }
 
 static unsigned *mod_next_idx;   // per module: indices handed out (reg_lock)
-static const struct aot_module **mod_aot;   // per module: its AOT image, if any (reg_lock)
-static uint8_t *mod_aot_known;
-static uint64_t *mod_same, *mod_family;   // per module: bit i = aot_images[i] is its build / of its family (reg_lock)
-static uint64_t *mod_blocks, *mod_hits, *mod_moved;   // per module: blocks translated or looked up, AOT installs,
-                                                     // of which from an image of another version
+
+// What the images have for a module. Made once, under reg_lock, and never
+// changed after that but for the counters: read without a lock.
+struct mod_info {
+    const struct aot_module *aot;   // the first image of the module, NULL if none
+    uint64_t same, family;          // bit i = aot_images[i] is its build / of its family
+    _Atomic uint64_t blocks, hits, moved;   // blocks translated or looked up, AOT installs, of
+                                            // which from an image of another version
+};
+#define MOD_INFO_MAX 65536   // files past this many get no images
+static struct mod_info *mod_infos[MOD_INFO_MAX];
 static unsigned mod_next_cap;
 
 #if ISH_JIT_FLUSH
@@ -4024,6 +4044,33 @@ static uint32_t jit_abi(void) {
     return h ? h : 1;
 }
 
+// Where each image's translations of a file offset start: its
+// trans[] is sorted by offset, and a lookup reads first[] for its bucket of
+// offsets instead of binary-searching the whole table (about 15 steps for
+// libpython, most of them cache misses). Made when the image is first
+// looked up, about one bucket per translation.
+struct aot_offidx {
+    uint32_t *first;            // bucket -> index of its first translation; nb + 1 entries
+    uint64_t lo;                // offset of trans[0]
+    size_t nb;
+    unsigned shift;             // bucket = (off - lo) >> shift
+    bool made;
+};
+static struct aot_offidx *aot_offidx;   // one per aot_images[]
+
+// What aot_find_family() found for a key, kept for the next block with the same
+// key (in any process of this ish): another version's module only costs its
+// search once. Keyed by the key's two independent hashes; a translation that
+// no image has is remembered too (that is the costly search).
+struct aot_memo {
+    uint64_t h, h2;
+    int32_t img, trans;        // trans < 0: no image has it
+    int64_t dshift;            // dbase - (b->addr - off)
+    uint32_t fixed, valid;
+};
+#define AOT_MEMO_BITS 17   // entries, 2-way: a python start looks up ~40k blocks
+static struct aot_memo *aot_memo;   // each set under its stripe
+
 static void aot_init(void) {
     unsigned n = aot_nregistered;
     aot_images = n ? malloc(n * sizeof(*aot_images)) : NULL;
@@ -4042,6 +4089,10 @@ static void aot_init(void) {
         }
         aot_images[aot_nimages++] = m;
     }
+    if (aot_nimages) {
+        aot_offidx = calloc(aot_nimages, sizeof(*aot_offidx));
+        aot_memo = calloc((size_t) 1 << AOT_MEMO_BITS, sizeof(*aot_memo));
+    }
 }
 
 enum { IMG_NONE, IMG_SAME, IMG_FAMILY };
@@ -4054,40 +4105,22 @@ static bool mod_tables_fit(int mod) {   // reg_lock held
     while (cap <= (unsigned) mod) cap *= 2;
     unsigned *idx = realloc(mod_next_idx, cap * sizeof(*idx));
     if (idx) mod_next_idx = idx;
-    const struct aot_module **img = realloc(mod_aot, cap * sizeof(*img));
-    if (img) mod_aot = img;
-    uint8_t *known = realloc(mod_aot_known, cap);
-    if (known) mod_aot_known = known;
-    uint64_t *blocks = realloc(mod_blocks, cap * sizeof(*blocks));
-    if (blocks) mod_blocks = blocks;
-    uint64_t *hits = realloc(mod_hits, cap * sizeof(*hits));
-    if (hits) mod_hits = hits;
-    uint64_t *moved = realloc(mod_moved, cap * sizeof(*moved));
-    if (moved) mod_moved = moved;
-    uint64_t *same = realloc(mod_same, cap * sizeof(*same));
-    if (same) mod_same = same;
-    uint64_t *family = realloc(mod_family, cap * sizeof(*family));
-    if (family) mod_family = family;
-    if (!idx || !img || !known || !blocks || !hits || !moved || !same || !family)
+    if (!idx)
         return false;
     memset(mod_next_idx + mod_next_cap, 0, (cap - mod_next_cap) * sizeof(*idx));
-    memset(mod_aot + mod_next_cap, 0, (cap - mod_next_cap) * sizeof(*img));
-    memset(mod_aot_known + mod_next_cap, 0, cap - mod_next_cap);
-    memset(mod_blocks + mod_next_cap, 0, (cap - mod_next_cap) * sizeof(*blocks));
-    memset(mod_hits + mod_next_cap, 0, (cap - mod_next_cap) * sizeof(*hits));
-    memset(mod_moved + mod_next_cap, 0, (cap - mod_next_cap) * sizeof(*moved));
-    memset(mod_same + mod_next_cap, 0, (cap - mod_next_cap) * sizeof(*same));
-    memset(mod_family + mod_next_cap, 0, (cap - mod_next_cap) * sizeof(*family));
     mod_next_cap = cap;
     return true;
 }
 
-// The first image of a module (reg_lock held), NULL if none.
-static const struct aot_module *mod_image(int mod) {
-    if (!mod_tables_fit(mod))
+static struct mod_info *mod_info_get(int mod) {
+    if ((unsigned) mod >= MOD_INFO_MAX)
         return NULL;
-    if (!mod_aot_known[mod]) {
-        mod_aot_known[mod] = 1;
+    struct mod_info *mi = __atomic_load_n(&mod_infos[mod], __ATOMIC_ACQUIRE);
+    if (mi)
+        return mi;
+    pthread_mutex_lock(&reg_lock);
+    mi = mod_infos[mod];
+    if (!mi && (mi = calloc(1, sizeof(*mi)))) {
         // Several images may fit one module (versions of a file without a
         // build-id share its path); each block matches at most the one
         // recorded from its bytes.
@@ -4096,47 +4129,28 @@ static const struct aot_module *mod_image(int mod) {
             if (match == IMG_NONE)
                 continue;
             if (match == IMG_SAME)
-                mod_same[mod] |= 1ULL << i;
+                mi->same |= 1ULL << i;
             else
-                mod_family[mod] |= 1ULL << i;
+                mi->family |= 1ULL << i;
             // shown in /proc/ish/jit: this build's image if there is one
-            if (!mod_aot[mod] || (match == IMG_SAME && !(mod_same[mod] & ((1ULL << i) - 1))))
-                mod_aot[mod] = aot_images[i];
+            if (!mi->aot || (match == IMG_SAME && !(mi->same & ((1ULL << i) - 1))))
+                mi->aot = aot_images[i];
         }
+        __atomic_store_n(&mod_infos[mod], mi, __ATOMIC_RELEASE);
     }
-    return mod_aot[mod];
+    pthread_mutex_unlock(&reg_lock);
+    return mi;
 }
 
 static bool key_is_gadget(unsigned i) {
     return i >= 7 && (i - 7) % 9 >= 7;
 }
 
-// Where each image's translations of a file offset start (reg_lock): its
-// trans[] is sorted by offset, and a lookup reads first[] for its bucket of
-// offsets instead of binary-searching the whole table (about 15 steps for
-// libpython, most of them cache misses). Made when the image is first
-// looked up, about one bucket per translation.
-struct aot_offidx {
-    uint32_t *first;            // bucket -> index of its first translation; nb + 1 entries
-    uint64_t lo;                // offset of trans[0]
-    size_t nb;
-    unsigned shift;             // bucket = (off - lo) >> shift
-    bool made;
-};
-static struct aot_offidx *aot_offidx;   // one per aot_images[]
 
-static const struct aot_offidx *aot_offidx_get(unsigned img) {
-    if (!aot_offidx)
-        aot_offidx = calloc(aot_nimages ? aot_nimages : 1, sizeof(*aot_offidx));
-    if (!aot_offidx)
-        return NULL;
-    struct aot_offidx *x = &aot_offidx[img];
-    if (x->made)
-        return x->first ? x : NULL;
-    x->made = true;
+static void aot_offidx_make(struct aot_offidx *x, unsigned img) {
     const struct aot_module *m = aot_images[img];
     if (!m->ntrans || m->ntrans > UINT32_MAX)
-        return NULL;
+        return;
     uint64_t lo = m->trans[0].off, span = m->trans[m->ntrans - 1].off - lo + 1;
     unsigned shift = 0;
     while ((span >> shift) > m->ntrans)
@@ -4144,16 +4158,35 @@ static const struct aot_offidx *aot_offidx_get(unsigned img) {
     size_t nb = ((span - 1) >> shift) + 1;
     uint32_t *first = malloc((nb + 1) * sizeof(*first));
     if (!first)
-        return NULL;
+        return;
     size_t t = 0;
     for (size_t bk = 0; bk <= nb; bk++) {
         while (t < m->ntrans && ((m->trans[t].off - lo) >> shift) < bk)
             t++;
         first[bk] = (uint32_t) t;
     }
-    *x = (struct aot_offidx) {first, lo, nb, shift, true};
-    return x;
+    x->lo = lo;
+    x->nb = nb;
+    x->shift = shift;
+    x->first = first;
 }
+
+static const struct aot_offidx *aot_offidx_get(unsigned img) {
+    if (!aot_offidx)   // aot_init() makes it
+        return NULL;
+    struct aot_offidx *x = &aot_offidx[img];
+    if (!__atomic_load_n(&x->made, __ATOMIC_ACQUIRE)) {
+        static pthread_mutex_t make_lock = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&make_lock);
+        if (!x->made) {
+            aot_offidx_make(x, img);
+            __atomic_store_n(&x->made, true, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&make_lock);
+    }
+    return x->first ? x : NULL;
+}
+
 
 // Key words of a recorded translation against a block's (gadgets excepted:
 // the image has 0 there, the pointers are compared separately).
@@ -4383,9 +4416,8 @@ static const struct aot_trans *aot_find_moved(const struct aot_module *m, const 
 }
 
 // Look b up in the images recorded from this very file (at its file offset).
-static const struct aot_trans *aot_find_same(int mod, const struct fiber_block *b, const struct jit_units *U,
+static const struct aot_trans *aot_find_same(uint64_t images, const struct fiber_block *b, const struct jit_units *U,
                                              const uint32_t *key, unsigned nkey, const struct aot_module **found) {
-    uint64_t images = mod_same[mod];   // mod_image() made it
     for (unsigned i = 0; images; i++, images >>= 1) {
         if (!(images & 1))
             continue;
@@ -4400,11 +4432,10 @@ static const struct aot_trans *aot_find_same(int mod, const struct fiber_block *
 
 // Look b up in the images of other versions of its module: at its offset,
 // else wherever its code was recorded.
-static const struct aot_trans *aot_find_family(int mod, const struct fiber_block *b, const struct jit_units *U,
+static const struct aot_trans *aot_find_family(uint64_t images, const struct fiber_block *b, const struct jit_units *U,
                                                const uint32_t *key, unsigned nkey, struct aot_place *place,
                                                uint64_t off, const struct aot_module **found, uint64_t *dbase,
                                                bool *fixed) {
-    uint64_t images = mod_family[mod];
     for (unsigned i = 0; images; i++, images >>= 1) {
         if (!(images & 1))
             continue;
@@ -4457,18 +4488,6 @@ static bool in_aot_text(uintptr_t pc, const struct aot_module **img) {
     return false;
 }
 
-// What aot_find_family() found for a key, kept for the next block with the same
-// key (in any process of this ish): another version's module only costs its
-// search once. Keyed by the key's two independent hashes; a translation that
-// no image has is remembered too (that is the costly search).
-struct aot_memo {
-    uint64_t h, h2;
-    int32_t img, trans;        // trans < 0: no image has it
-    int64_t dshift;            // dbase - (b->addr - off)
-    uint32_t fixed, valid;
-};
-#define AOT_MEMO_BITS 17   // entries, 2-way: a python start looks up ~40k blocks
-static struct aot_memo *aot_memo;   // reg_lock
 static _Atomic uint64_t st_memo_hits, st_search_n, st_search_ticks;
 
 // [FEAT-261027-15] For kernel/diag.c (crash dump and snapshots): atomic loads only.
@@ -4484,53 +4503,53 @@ __attribute__((constructor)) static void jit_diag_register(void) {
     ish_diag_jit_counts = jit_diag_counts;
 }
 
-// Look b up in the images of its module (reg_lock held): those recorded from
+// Look b up in the images of its module: those recorded from
 // this very file first, so that with several images of one family linked in,
 // the one made from this build wins wherever it has the block; then other
 // versions, through the memo.
-static const struct aot_trans *aot_lookup(int mod, const struct fiber_block *b, const struct jit_units *U,
+static const struct aot_trans *aot_lookup(const struct mod_info *mi, const struct fiber_block *b, const struct jit_units *U,
                                           const uint32_t *key, unsigned nkey, struct aot_place *place, uint64_t off,
                                           const struct aot_module **found, uint64_t *dbase, bool *fixed) {
     *dbase = b->addr - off;
     *fixed = false;
-    const struct aot_trans *t = aot_find_same(mod, b, U, key, nkey, found);
-    if (t || !mod_family[mod])
+    const struct aot_trans *t = aot_find_same(mi->same, b, U, key, nkey, found);
+    if (t || !mi->family)
         return t;
     uint64_t h2, h = reg_hash(key, nkey, &h2);
-    if (!aot_memo)
-        aot_memo = calloc((size_t) 1 << AOT_MEMO_BITS, sizeof(*aot_memo));
-    struct aot_memo *mo = NULL;
-    if (aot_memo) {
-        struct aot_memo *set = &aot_memo[h & ((1u << AOT_MEMO_BITS) - 2)];
-        mo = set[0].valid && set[0].h == h && set[0].h2 == h2 ? &set[0] :
-             set[1].valid && set[1].h == h && set[1].h2 == h2 ? &set[1] : NULL;
-        if (!mo)   // to fill: an empty way, else the one not refilled last time
-            mo = !set[0].valid ? &set[0] : !set[1].valid ? &set[1] : &set[(h >> AOT_MEMO_BITS) & 1];
-    }
-    if (mo && mo->valid && mo->h == h && mo->h2 == h2) {
-        // (its slot may be taken in this address space: aot_install() says)
-        atomic_fetch_add_explicit(&st_memo_hits, 1, memory_order_relaxed);
-        if (mo->trans < 0)
-            return NULL;
-        *found = aot_images[mo->img];
-        *dbase = b->addr - off + (uint64_t) mo->dshift;
-        *fixed = mo->fixed;
-        return &(*found)->trans[mo->trans];
+    struct aot_memo *set = aot_memo ? &aot_memo[h & ((1u << AOT_MEMO_BITS) - 2)] : NULL;
+    pthread_mutex_t *lock = stripe_of((uintptr_t) set);
+    if (set) {
+        pthread_mutex_lock(lock);
+        struct aot_memo mo = set[0].h == h && set[0].h2 == h2 ? set[0] : set[1];
+        pthread_mutex_unlock(lock);
+        if (mo.valid && mo.h == h && mo.h2 == h2) {
+            // (its slot may be taken in this address space: aot_install() says)
+            atomic_fetch_add_explicit(&st_memo_hits, 1, memory_order_relaxed);
+            if (mo.trans < 0)
+                return NULL;
+            *found = aot_images[mo.img];
+            *dbase = b->addr - off + (uint64_t) mo.dshift;
+            *fixed = mo.fixed;
+            return &(*found)->trans[mo.trans];
+        }
     }
     uint64_t ts = jit_ticks();
-    t = aot_find_family(mod, b, U, key, nkey, place, off, found, dbase, fixed);
+    t = aot_find_family(mi->family, b, U, key, nkey, place, off, found, dbase, fixed);
     atomic_fetch_add_explicit(&st_search_ticks, jit_ticks() - ts, memory_order_relaxed);
     atomic_fetch_add_explicit(&st_search_n, 1, memory_order_relaxed);
-    if (mo) {
-        mo->h = h; mo->h2 = h2; mo->valid = 1;
-        mo->trans = -1;
+    if (set) {
+        struct aot_memo mo = {.h = h, .h2 = h2, .trans = -1, .valid = 1};
         if (t) {
             for (unsigned i = 0; i < aot_nimages; i++)
-                if (aot_images[i] == *found) mo->img = (int32_t) i;
-            mo->trans = (int32_t) (t - (*found)->trans);
-            mo->dshift = (int64_t) (*dbase - (b->addr - off));
-            mo->fixed = *fixed;
+                if (aot_images[i] == *found) mo.img = (int32_t) i;
+            mo.trans = (int32_t) (t - (*found)->trans);
+            mo.dshift = (int64_t) (*dbase - (b->addr - off));
+            mo.fixed = *fixed;
         }
+        // an empty way, else the one not refilled last time
+        pthread_mutex_lock(lock);
+        set[!set[0].valid ? 0 : !set[1].valid ? 1 : (h >> AOT_MEMO_BITS) & 1] = mo;
+        pthread_mutex_unlock(lock);
     }
     return t;
 }
@@ -4553,23 +4572,25 @@ static void jit_translate(struct fiber_block *b, const struct jit_units *U, stru
     struct jit_ctx *ctx = NULL;
     if (!aot_only && !(ctx = ctx_get(a, mod, base, NULL)))
         return;
+    // Go programs, code a guest JIT made: most modules have no image
+    struct mod_info *mi = aot_nimages ? mod_info_get(mod) : NULL;
+    const struct aot_module *img = mi ? mi->aot : NULL;
+    if (aot_only && !img)
+        return;
     unsigned nkey = reg_key(b, U, mod, off, key);
     // for the registry (images are found by offset; aot_lookup() hashes for its memo)
     uint64_t h2 = 0, h = aot_only ? 0 : reg_hash(key, nkey, &h2);
-    pthread_mutex_lock(&reg_lock);
-    const struct aot_module *img = mod_image(mod);
     struct aot_place place = {a, mod, base, NULL, NULL};
     uint64_t dbase = base;
     bool fixed = false;
     uint64_t t0 = jit_ticks();
-    const struct aot_trans *at = img && !aot_off ? aot_lookup(mod, b, U, key, nkey, &place, off, &img, &dbase, &fixed)
+    const struct aot_trans *at = img && !aot_off ? aot_lookup(mi, b, U, key, nkey, &place, off, &img, &dbase, &fixed)
                                                  : NULL;
-    if (img)
+    if (img) {
         atomic_fetch_add_explicit(&st_find_ticks, jit_ticks() - t0, memory_order_relaxed);
-    if ((unsigned) mod < mod_next_cap)
-        mod_blocks[mod]++;
+        atomic_fetch_add_explicit(&mi->blocks, 1, memory_order_relaxed);
+    }
     if (at) {
-        pthread_mutex_unlock(&reg_lock);
         struct jit_ctx *actx = ctx_get(a, mod, base, img);
         if (!actx)
             return;
@@ -4585,25 +4606,19 @@ static void jit_translate(struct fiber_block *b, const struct jit_units *U, stru
             atomic_fetch_add_explicit(&st_aot_fixed, 1, memory_order_relaxed);
             diag_count_fixed(at, key, nkey);
         }
-        pthread_mutex_lock(&reg_lock);
-        if ((unsigned) mod < mod_next_cap) {
-            mod_hits[mod]++;
-            mod_moved[mod] += moved;
-        }
-        pthread_mutex_unlock(&reg_lock);
+        atomic_fetch_add_explicit(&mi->hits, 1, memory_order_relaxed);
+        if (moved)
+            atomic_fetch_add_explicit(&mi->moved, 1, memory_order_relaxed);
         return;
     }
-    if (aot_only) {
-        pthread_mutex_unlock(&reg_lock);
+    if (aot_only)
         return;
-    }
     // Recording translates only the recorded module: the others' code would
     // only take room in the code region (once it is full nothing more is
     // translated, so nothing more recorded) and their blocks run as gadgets.
-    if (rec_file && !rec_module(mod)) {
-        pthread_mutex_unlock(&reg_lock);
+    if (rec_file && !rec_module(mod))
         return;
-    }
+    pthread_mutex_lock(&reg_lock);
     if (!reg_table)
         reg_table = calloc(REG_BUCKETS, sizeof(*reg_table));
     struct reg_entry *r = reg_table ? reg_table[h & (REG_BUCKETS - 1)] : NULL;
@@ -4818,7 +4833,7 @@ static int cm_module_of(const char *path, const uint8_t *id, unsigned id_len) {
     return (int) cm_nmods++;
 }
 
-// Module and file offset of guest address pc (cm_lock held), and the data
+// Module and file offset of guest address pc, and the data
 // mapped there. The caller runs guest code, so the address space is
 // read-locked.
 static int cm_locate(addr_t pc, uint64_t *off, struct data **datap) {
@@ -4837,8 +4852,9 @@ static int cm_locate(addr_t pc, uint64_t *off, struct data **datap) {
     if (data->fd)
         *off = data->file_offset - data->file_offset % real_page_size + pt->offset + PGOFFSET(pc);
     // Looked up once per mapping (shared by forked address spaces).
-    if (data->jit_mod)
-        return data->jit_mod - 1;
+    int known = __atomic_load_n(&data->jit_mod, __ATOMIC_ACQUIRE);
+    if (known)
+        return known - 1;
     char path[MAX_PATH] = "[anon]";
     uint8_t id[20];
     unsigned id_len = 0;
@@ -4849,18 +4865,18 @@ static int cm_locate(addr_t pc, uint64_t *off, struct data **datap) {
             snprintf(path, sizeof(path), "[unnamed file]");
         id_len = elf_build_id(data->fd, id);
     }
+    pthread_mutex_lock(&cm_lock);
     int mod = cm_module_of(path, id, id_len);
+    pthread_mutex_unlock(&cm_lock);
     if (mod >= 0)
-        data->jit_mod = mod + 1;
+        __atomic_store_n(&data->jit_mod, mod + 1, __ATOMIC_RELEASE);
     return mod;
 }
 
 static int jit_locate(addr_t pc, uint64_t *off, uint64_t *base) {
-    pthread_mutex_lock(&cm_lock);
     struct data *data;
     int mod = cm_locate(pc, off, &data);
     bool anon = mod >= 0 && !data->fd;
-    pthread_mutex_unlock(&cm_lock);
     if (mod < 0)
         return -1;
     if (anon)
@@ -5091,9 +5107,9 @@ static void rec_write(const char *path) {
 }
 
 static void cm_block(struct fiber_block *b) {
-    pthread_mutex_lock(&cm_lock);
     uint64_t off;
     int mod = cm_locate(b->addr, &off, NULL);
+    pthread_mutex_lock(&cm_lock);
     if (mod >= 0)
         cm_mods[mod].blocks++;
     pthread_mutex_unlock(&cm_lock);
@@ -5111,9 +5127,9 @@ static void cm_segment(const struct jit_units *U, unsigned first, unsigned end,
 static void cm_segment(const struct jit_units *U, unsigned first, unsigned end,
                        const uint8_t *code, unsigned words) {
 #endif
-    pthread_mutex_lock(&cm_lock);
     uint64_t off;
     int mod = cm_locate(U->u[first].pc, &off, NULL);
+    pthread_mutex_lock(&cm_lock);
     if (mod >= 0) {
         cm_mods[mod].units += end - first;
         cm_mods[mod].segments++;
@@ -5217,20 +5233,22 @@ size_t jit_describe(char *buf, size_t size) {
     // one the image was recorded from (no hits at all: a different version).
     pthread_mutex_lock(&reg_lock);
     OUT("modules with an image (blocks / AOT hits / of which moved):\n");
-    for (unsigned m = 0; m < mod_next_cap; m++) {
-        if (!mod_aot[m])
+    unsigned nmods = cm_nmods < MOD_INFO_MAX ? cm_nmods : MOD_INFO_MAX;
+    uint64_t loaded = 0;
+    for (unsigned m = 0; m < nmods; m++) {
+        const struct mod_info *mi = mod_infos[m];
+        if (!mi || !mi->aot)
             continue;
+        loaded |= mi->same | mi->family;
         pthread_mutex_lock(&cm_lock);
-        const char *path = (unsigned) m < cm_nmods ? cm_mods[m].path : mod_aot[m]->path;
+        const char *path = cm_mods[m].path;
         pthread_mutex_unlock(&cm_lock);
-        OUT("  %-40s %8llu / %-8llu / %-8llu %s\n", path, (unsigned long long) mod_blocks[m],
-            (unsigned long long) mod_hits[m], (unsigned long long) mod_moved[m],
-            mod_hits[m] ? "" : mod_blocks[m] ? "<- no match: module file differs from the recorded one" : "");
+        OUT("  %-40s %8llu / %-8llu / %-8llu %s\n", path, (unsigned long long) mi->blocks,
+            (unsigned long long) mi->hits, (unsigned long long) mi->moved,
+            mi->hits ? "" : mi->blocks ? "<- no match: module file differs from the recorded one" : "");
     }
     for (unsigned i = 0; i < aot_nimages; i++) {
-        bool seen = false;
-        for (unsigned m = 0; m < mod_next_cap && !seen; m++)
-            seen = mod_aot_known[m] && ((mod_same[m] | mod_family[m]) >> i & 1);
+        bool seen = loaded >> i & 1;
         if (!seen)
             OUT("  %-40s not loaded by any process yet\n", aot_images[i]->path);
     }
