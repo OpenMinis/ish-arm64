@@ -17,6 +17,7 @@
 #include "fs/stat.h"
 #include "fs/fd.h"
 #include "fs/dev.h"
+#include "fs/notify.h"
 #include "fs/real.h"
 
 // Linux never maps below vm.mmap_min_addr (64KB by default), so a read there
@@ -1771,6 +1772,7 @@ static inline int fast_write(struct cpu_state *cpu) {
     if (res < 0)
         return errno_map();
 
+    inotify_note_write(fd, res);
     return res;
 }
 

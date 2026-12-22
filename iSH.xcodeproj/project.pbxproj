@@ -71,6 +71,7 @@
 		497F6D1D254E5EA600C82F46 /* epoll.c in Sources */ = {isa = PBXBuildFile; fileRef = 497F6C7D254E5C9700C82F46 /* epoll.c */; };
 		497F6D1E254E5EA600C82F46 /* errno.c in Sources */ = {isa = PBXBuildFile; fileRef = 497F6C91254E5C9800C82F46 /* errno.c */; };
 		497F6D1F254E5EA600C82F46 /* eventfd.c in Sources */ = {isa = PBXBuildFile; fileRef = 497F6C95254E5C9800C82F46 /* eventfd.c */; };
+		51FD6D1F254E5EA600C82F46 /* signalfd.c in Sources */ = {isa = PBXBuildFile; fileRef = 51FD6C95254E5C9800C82F46 /* signalfd.c */; };
 		497F6D20254E5EA600C82F46 /* exec.c in Sources */ = {isa = PBXBuildFile; fileRef = 497F6C81254E5C9700C82F46 /* exec.c */; };
 		497F6D21254E5EA600C82F46 /* exit.c in Sources */ = {isa = PBXBuildFile; fileRef = 497F6C90254E5C9700C82F46 /* exit.c */; };
 		497F6D22254E5EA600C82F46 /* fork.c in Sources */ = {isa = PBXBuildFile; fileRef = 497F6C8D254E5C9700C82F46 /* fork.c */; };
@@ -676,6 +677,7 @@
 		497F6C93254E5C9800C82F46 /* uname.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = uname.c; sourceTree = "<group>"; };
 		497F6C94254E5C9800C82F46 /* poll.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = poll.c; sourceTree = "<group>"; };
 		497F6C95254E5C9800C82F46 /* eventfd.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = eventfd.c; sourceTree = "<group>"; };
+		51FD6C95254E5C9800C82F46 /* signalfd.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = signalfd.c; sourceTree = "<group>"; };
 		497F6C96254E5C9800C82F46 /* fs_info.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = fs_info.c; sourceTree = "<group>"; };
 		497F6C97254E5C9800C82F46 /* init.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = init.h; sourceTree = "<group>"; };
 		497F6C98254E5C9800C82F46 /* fs.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = fs.c; sourceTree = "<group>"; };
@@ -1270,6 +1272,7 @@
 				497F6C91254E5C9800C82F46 /* errno.c */,
 				497F6C80254E5C9700C82F46 /* errno.h */,
 				497F6C95254E5C9800C82F46 /* eventfd.c */,
+				51FD6C95254E5C9800C82F46 /* signalfd.c */,
 				497F6C81254E5C9700C82F46 /* exec.c */,
 				497F6C90254E5C9700C82F46 /* exit.c */,
 				497F6C8D254E5C9700C82F46 /* fork.c */,
@@ -2452,6 +2455,7 @@
 				497F6D1D254E5EA600C82F46 /* epoll.c in Sources */,
 				497F6D1E254E5EA600C82F46 /* errno.c in Sources */,
 				497F6D1F254E5EA600C82F46 /* eventfd.c in Sources */,
+				51FD6D1F254E5EA600C82F46 /* signalfd.c in Sources */,
 				497F6D20254E5EA600C82F46 /* exec.c in Sources */,
 				497F6D21254E5EA600C82F46 /* exit.c in Sources */,
 				497F6D22254E5EA600C82F46 /* fork.c in Sources */,

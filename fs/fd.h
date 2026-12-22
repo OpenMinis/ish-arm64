@@ -52,6 +52,10 @@ struct fd {
             uint64_t expirations;
         } timerfd;
         struct {
+            uint64_t mask; // sigset_t_
+            struct list links;
+        } signalfd;
+        struct {
             int domain;
             int type;
             int protocol;

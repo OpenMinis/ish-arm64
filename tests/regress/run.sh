@@ -638,6 +638,18 @@ else
     echo "failed to build regress_eventfd" >&2
     status=1
 fi
+# inotify events for every kind of change, signalfd, and a sigwait loop.
+echo
+echo "########## inotify / signalfd ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_inotify" tests/regress/regress_inotify.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_inotify 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^PASS' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=} (139: the emulator crashed)"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_inotify"
+else
+    echo "failed to build regress_inotify" >&2
+    status=1
+fi
 # What headless Chromium and Firefox need: SO_PASSCRED/SCM_CREDENTIALS,
 # /proc/self/task's link count, the CPU-time clocks, PI futexes, poll of a
 # one-way socketpair, and /proc/self/fd/N of a pipe.

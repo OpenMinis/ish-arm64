@@ -1814,6 +1814,7 @@ if get_option('kernel') == 'ish'
         'kernel/eventfd.c',
         'kernel/pidfd.c',
         'kernel/inotify.c',
+        'kernel/signalfd.c',
         'kernel/ipc.c',
         'kernel/ptrace.c',
         'kernel/native_offload.c',

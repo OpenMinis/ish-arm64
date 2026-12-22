@@ -7,6 +7,7 @@
 #include "fs/inode.h"
 #include "fs/path.h"
 #include "fs/dev.h"
+#include "fs/notify.h"
 #include "fs/xattr.h"
 #include "kernel/task.h"
 #include "kernel/errno.h"
@@ -30,6 +31,13 @@ bool contains_mount_point(const char *path) {
             return true;
     }
     return false;
+}
+
+// What an inotify event says about a file that is about to change. Looked up
+// only while something is being watched.
+static bool notify_stat(struct mount *mount, const char *path, struct statbuf *stat) {
+    memset(stat, 0, sizeof(*stat));
+    return mount->fs->stat(mount, path, stat) >= 0;
 }
 
 struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mode) {
@@ -56,7 +64,15 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
             (flags & O_CREAT_ ? N_PARENT_DIR_WRITE : 0));
     if (err < 0)
         return ERR_PTR(err);
+    bool watched = inotify_active();
+    char full_path[MAX_PATH];
+    if (watched)
+        strcpy(full_path, path);
     struct mount *mount = find_mount_and_trim_path(path);
+    struct statbuf before;
+    bool existed = true;
+    if (watched && flags & (O_CREAT_ | O_TRUNC_))
+        existed = notify_stat(mount, path, &before);
     struct fd *fd = mount->fs->open(mount, path, flags, mode);
     if (IS_ERR(fd)) {
         // if an error happens after this point, fd_close will release the
@@ -137,6 +153,13 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     err = _ENOTDIR;
     if (!S_ISDIR(fd->type) && flags & O_DIRECTORY_)
         goto error;
+    if (watched && (S_ISREG(fd->type) || S_ISDIR(fd->type))) {
+        if (!existed)
+            inotify_path_event(full_path, IN_CREATE_);
+        else if (flags & O_TRUNC_ && before.size != 0)
+            inotify_path_event(full_path, IN_MODIFY_);
+        inotify_path_event(full_path, IN_OPEN_ | (S_ISDIR(fd->type) ? IN_ISDIR_ : 0));
+    }
     return fd;
 
 error:
@@ -185,6 +208,10 @@ int generic_linkat(struct fd *src_at, const char *src_raw, struct fd *dst_at, co
     err = path_normalize(dst_at, dst_raw, dst, N_SYMLINK_NOFOLLOW | N_PARENT_DIR_WRITE);
     if (err < 0)
         return err;
+    char full_path[MAX_PATH];
+    bool watched = inotify_active();
+    if (watched)
+        strcpy(full_path, dst);
     struct mount *mount = find_mount_and_trim_path(src);
     struct mount *dst_mount = find_mount_and_trim_path(dst);
     if (mount != dst_mount)
@@ -194,6 +221,8 @@ int generic_linkat(struct fd *src_at, const char *src_raw, struct fd *dst_at, co
     else
         err = mount->fs->link(mount, src, dst);
     path_cache_invalidate();
+    if (watched && err == 0)
+        inotify_path_event(full_path, IN_CREATE_);
     mount_release(mount);
     mount_release(dst_mount);
     return err;
@@ -222,7 +251,13 @@ int generic_unlinkat(struct fd *at, const char *path_raw) {
     int err = path_normalize(at, path_raw, path, N_SYMLINK_NOFOLLOW | N_PARENT_DIR_WRITE);
     if (err < 0)
         return err;
+    bool watched = inotify_active();
+    char full_path[MAX_PATH];
+    if (watched)
+        strcpy(full_path, path);
     struct mount *mount = find_mount_and_trim_path(path);
+    struct statbuf removed;
+    bool have_removed = watched && notify_stat(mount, path, &removed);
     struct statbuf victim;
     bool forget = xattr_victim(mount, path, &victim);
     err = _EPERM;
@@ -241,6 +276,8 @@ int generic_unlinkat(struct fd *at, const char *path_raw) {
             err = _EISDIR;
     }
     path_cache_invalidate();
+    if (have_removed && err == 0)
+        inotify_removed(full_path, false, removed.nlink <= 1);
     mount_release(mount);
     return err;
 }
@@ -270,6 +307,12 @@ int generic_renameat2(struct fd *src_at, const char *src_raw, struct fd *dst_at,
         return err;
     if (contains_mount_point(src))
         return _EBUSY;
+    bool watched = inotify_active();
+    char full_src[MAX_PATH], full_dst[MAX_PATH];
+    if (watched) {
+        strcpy(full_src, src);
+        strcpy(full_dst, dst);
+    }
     struct mount *mount = find_mount_and_trim_path(src);
     struct mount *dst_mount = find_mount_and_trim_path(dst);
     if (noreplace)
@@ -294,6 +337,9 @@ int generic_renameat2(struct fd *src_at, const char *src_raw, struct fd *dst_at,
             xattr_store_forget(mount, victim.inode);
     }
     path_cache_invalidate();
+    struct statbuf renamed;
+    if (watched && err == 0 && strcmp(full_src, full_dst) != 0 && notify_stat(dst_mount, dst, &renamed))
+        inotify_renamed(full_src, full_dst, S_ISDIR(renamed.mode));
     mount_release(mount);
     mount_release(dst_mount);
     return err;
@@ -304,11 +350,17 @@ int generic_symlinkat(const char *target, struct fd *at, const char *link_raw) {
     int err = path_normalize(at, link_raw, link, N_SYMLINK_NOFOLLOW | N_PARENT_DIR_WRITE);
     if (err < 0)
         return err;
+    bool watched = inotify_active();
+    char full_path[MAX_PATH];
+    if (watched)
+        strcpy(full_path, link);
     struct mount *mount = find_mount_and_trim_path(link);
     err = _EPERM;
     if (mount->fs->symlink)
         err = mount->fs->symlink(mount, target, link);
     path_cache_invalidate();
+    if (watched && err == 0)
+        inotify_path_event(full_path, IN_CREATE_);
     mount_release(mount);
     return err;
 }
@@ -323,11 +375,17 @@ int generic_mknodat(struct fd *at, const char *path_raw, mode_t_ mode, dev_t_ de
     int err = path_normalize(at, path_raw, path, N_SYMLINK_NOFOLLOW | N_PARENT_DIR_WRITE);
     if (err < 0)
         return err;
+    bool watched = inotify_active();
+    char full_path[MAX_PATH];
+    if (watched)
+        strcpy(full_path, path);
     struct mount *mount = find_mount_and_trim_path(path);
     err = _EPERM;
     if (mount->fs->mknod)
         err = mount->fs->mknod(mount, path, mode, dev);
     path_cache_invalidate();
+    if (watched && err == 0)
+        inotify_path_event(full_path, IN_CREATE_);
     mount_release(mount);
     return err;
 }
@@ -337,10 +395,17 @@ int generic_setattrat(struct fd *at, const char *path_raw, struct attr attr, boo
     int err = path_normalize(at, path_raw, path, follow_links ? N_SYMLINK_FOLLOW : N_SYMLINK_NOFOLLOW);
     if (err < 0)
         return err;
+    bool watched = inotify_active();
+    char full_path[MAX_PATH];
+    if (watched)
+        strcpy(full_path, path);
     struct mount *mount = find_mount_and_trim_path(path);
     err = _EPERM;
     if (mount->fs->setattr)
         err = mount->fs->setattr(mount, path, attr);
+    struct statbuf changed;
+    if (watched && err >= 0 && notify_stat(mount, path, &changed))
+        inotify_path_event(full_path, (attr.type == attr_size ? IN_MODIFY_ : IN_ATTRIB_) | (S_ISDIR(changed.mode) ? IN_ISDIR_ : 0));
     mount_release(mount);
     // a directory's mode and owner decide who may walk through it
     if (err >= 0 && attr.type != attr_size)
@@ -353,10 +418,17 @@ int generic_utime(struct fd *at, const char *path_raw, struct timespec atime, st
     int err = path_normalize(at, path_raw, path, follow_links ? N_SYMLINK_FOLLOW : N_SYMLINK_NOFOLLOW);
     if (err < 0)
         return err;
+    bool watched = inotify_active();
+    char full_path[MAX_PATH];
+    if (watched)
+        strcpy(full_path, path);
     struct mount *mount = find_mount_and_trim_path(path);
     err = _EPERM;
     if (mount->fs->utime)
         err = mount->fs->utime(mount, path, atime, mtime);
+    struct statbuf changed;
+    if (watched && err >= 0 && notify_stat(mount, path, &changed))
+        inotify_path_event(full_path, IN_ATTRIB_ | (S_ISDIR(changed.mode) ? IN_ISDIR_ : 0));
     mount_release(mount);
     return err;
 }
@@ -379,11 +451,17 @@ int generic_mkdirat(struct fd *at, const char *path_raw, mode_t_ mode) {
     int err = path_normalize(at, path_raw, path, N_SYMLINK_FOLLOW | N_PARENT_DIR_WRITE);
     if (err < 0)
         return err;
+    bool watched = inotify_active();
+    char full_path[MAX_PATH];
+    if (watched)
+        strcpy(full_path, path);
     struct mount *mount = find_mount_and_trim_path(path);
     err = _EPERM;
     if (mount->fs->mkdir)
         err = mount->fs->mkdir(mount, path, mode);
     path_cache_invalidate();
+    if (watched && err == 0)
+        inotify_path_event(full_path, IN_CREATE_ | IN_ISDIR_);
     mount_release(mount);
     return err;
 }
@@ -395,6 +473,10 @@ int generic_rmdirat(struct fd *at, const char *path_raw) {
         return err;
     if (contains_mount_point(path))
         return _EBUSY;
+    bool watched = inotify_active();
+    char full_path[MAX_PATH];
+    if (watched)
+        strcpy(full_path, path);
     struct mount *mount = find_mount_and_trim_path(path);
     struct statbuf victim;
     bool forget = xattr_victim(mount, path, &victim);
@@ -404,6 +486,8 @@ int generic_rmdirat(struct fd *at, const char *path_raw) {
     if (forget && err == 0)
         xattr_store_forget(mount, victim.inode);
     path_cache_invalidate();
+    if (watched && err == 0)
+        inotify_removed(full_path, true, true);
     mount_release(mount);
     return err;
 }

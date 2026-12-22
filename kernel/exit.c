@@ -77,6 +77,8 @@ static struct task *find_new_parent(struct task *task) {
     return pid_get_task(1);
 }
 
+static void waitid_decode_status(struct siginfo_ *info);
+
 noreturn void do_exit(int status) {
     if (current && sctimes_enabled())
         sctimes_task_exit(current);
@@ -278,13 +280,15 @@ noreturn void do_exit(int status) {
             // Wake any pidfd poller waiting on this pid.
             pidfd_notify_exit(leader->pid);
             struct siginfo_ info = {
-                .code = SI_KERNEL_,
-                .child.pid = current->pid,
+                .child.pid = leader->pid,
                 .child.uid = current->uid,
                 .child.status = current->exit_code,
                 .child.utime = clock_from_timeval(group_rusage.utime),
                 .child.stime = clock_from_timeval(group_rusage.stime),
             };
+            // The exit code and CLD_ code, not the raw wait status: script(1)
+            // waited for ever for a SIGCHLD that says CLD_EXITED.
+            waitid_decode_status(&info);
             if (leader->exit_signal != 0)
                 send_signal(parent, leader->exit_signal, info);
         }

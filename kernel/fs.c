@@ -10,6 +10,7 @@
 #include "fs/poll.h"
 #include "fs/path.h"
 #include "fs/dev.h"
+#include "fs/notify.h"
 #include "fs/real.h"
 #include "fs/xattr.h"
 
@@ -387,6 +388,7 @@ static ssize_t sys_write_buf(fd_t fd_no, void *buf, size_t size) {
     } else {
         return _EBADF;
     }
+    inotify_note_write(fd, res);
     return res;
 }
 
@@ -653,6 +655,7 @@ dword_t sys_pwrite(fd_t f, addr_t buf_addr, dword_t size, off_t_ off) {
         }
     }
     unlock(&fd->lock);
+    inotify_note_write(fd, res);
     io_buf_put(buf);
     return res;
 }
@@ -770,6 +773,7 @@ dword_t sys_pwritev(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
         res = _ESPIPE;
     }
     unlock(&fd->lock);
+    inotify_note_write(fd, res);
 
 error:
     io_buf_put(buf);
@@ -1193,6 +1197,8 @@ static int generic_fsetattr(struct fd *fd, struct attr attr) {
     if (fd->mount->fs->fsetattr == NULL)
         return _EPERM;
     int err = fd->mount->fs->fsetattr(fd, attr);
+    if (err >= 0 && inotify_active())
+        inotify_fd_event(fd, attr.type == attr_size ? IN_MODIFY_ : IN_ATTRIB_);
     // as generic_setattrat: what path walks know of a directory
     if (err >= 0 && attr.type != attr_size)
         path_cache_invalidate();
@@ -1439,6 +1445,7 @@ dword_t sys_sendfile64(fd_t out_fd, fd_t in_fd, addr_t offset_addr, dword_t coun
             break;
     }
 
+    inotify_note_write(out, total);
     if (offset_addr != 0) {
         if (user_put(offset_addr, offset))
             return _EFAULT;
@@ -1527,6 +1534,7 @@ dword_t sys_copy_file_range(fd_t in_fd, addr_t in_off_addr, fd_t out_fd,
             break;
     }
 
+    inotify_note_write(out, total);
     if (in_off_addr != 0) {
         if (user_put(in_off_addr, in_off))
             return _EFAULT;

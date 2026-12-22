@@ -8,6 +8,7 @@
 #include "fs/fd.h"
 #include "fs/netfs.h"
 #include "fs/inode.h"
+#include "fs/notify.h"
 
 struct fd *fd_create(const struct fd_ops *ops) {
     struct fd *fd = malloc(sizeof(struct fd));
@@ -35,6 +36,8 @@ struct fd *fd_retain(struct fd *fd) {
 int fd_close(struct fd *fd) {
     int err = 0;
     if (--fd->refcount == 0) {
+        if (inotify_active())
+            inotify_fd_event(fd, (fd->flags & O_ACCMODE_) == O_RDONLY_ ? IN_CLOSE_NOWRITE_ : IN_CLOSE_WRITE_);
         poll_cleanup_fd(fd);
         if (fd->ops->close)
             err = fd->ops->close(fd);

@@ -188,6 +188,7 @@ void deliver_signal(struct task *task, int sig, struct siginfo_ info) {
         deliver_signal_unlocked(task, sighand, sig, info);
     unlock(&sighand->lock);
     sighand_release(sighand);
+    signalfd_wake(sig);
     cpu_poke(&task->cpu);
 #if ISH_HVF
     hvf_kick(task);
@@ -232,7 +233,9 @@ void send_signal(struct task *task, int sig, struct siginfo_ info) {
         sighand_release(sighand);
         return;
     }
-    if (signal_action(sighand, sig) != SIGNAL_IGNORE) {
+    // A blocked signal waits even if its action is to be ignored: sigwait() and
+    // signalfd take SIGCHLD and SIGWINCH that way. It is dropped if unblocked.
+    if (signal_action(sighand, sig) != SIGNAL_IGNORE || sigset_has(task->blocked, sig)) {
         deliver_signal_unlocked(task, sighand, sig, info);
         // Poke the target CPU so it exits the JIT loop at the next gadget
         // boundary instead of waiting for INT_TIMER (up to 1024 cycles).
@@ -244,6 +247,7 @@ void send_signal(struct task *task, int sig, struct siginfo_ info) {
     }
     unlock(&sighand->lock);
     sighand_release(sighand);
+    signalfd_wake(sig);
 
     if (sig == SIGCONT_ || sig == SIGKILL_) {
         lock(&task->group->lock);
@@ -1480,21 +1484,33 @@ int_t sys_pause() {
     return _EINTR;
 }
 
-int_t sys_rt_sigtimedwait(addr_t set_addr, addr_t info_addr, addr_t timeout_addr, uint_t set_size) {
-    sigset_t_ set;
-    int err = user_get_sigset(set_addr, set_size, &set);
-    if (err)
-        return err;
-    struct timespec timeout;
-    if (timeout_addr != 0) {
-        struct timespec_ fake_timeout;
-        if (user_get(timeout_addr, fake_timeout))
-            return _EFAULT;
-        timeout.tv_sec = fake_timeout.sec;
-        timeout.tv_nsec = fake_timeout.nsec;
+// Take the oldest queued signal in `set` off a task's queue. sighand->lock is held.
+static bool take_signal(struct task *task, sigset_t_ set, struct siginfo_ *info) {
+    struct sigqueue *sigqueue, *tmp;
+    list_for_each_entry_safe(&task->queue, sigqueue, tmp, queue) {
+        int sig = sigqueue->info.sig;
+        if (!sigset_has(set, sig))
+            continue;
+        *info = sigqueue->info;
+        list_remove(&sigqueue->queue);
+        free(sigqueue);
+        // The signal stays pending only while another instance of it is
+        // queued (real-time signals). Left set, the bit made every later one
+        // look like a duplicate, so a sigwait() loop saw each signal once.
+        list_for_each_entry(&task->queue, sigqueue, queue) {
+            if (sigqueue->info.sig == sig)
+                return true;
+        }
+        sigset_del(&task->pending, sig);
+        return true;
     }
-    STRACE("sigtimedwait(%#llx, %#x, %#x) = ...\n", (long long) set, info_addr, timeout_addr);
+    return false;
+}
 
+// Consume a signal in `set` pending for this thread, or for `other` (NULL, or
+// a thread sharing this one's sighand), waiting for one if `wait`: until
+// `timeout` has passed, or for ever if it is NULL.
+static int dequeue_signal(sigset_t_ set, bool wait, struct timespec *timeout, struct task *other, struct siginfo_ *info) {
     lock(&current->sighand->lock);
     assert(current->waiting == 0);
     current->waiting = set;
@@ -1513,33 +1529,44 @@ int_t sys_rt_sigtimedwait(addr_t set_addr, addr_t info_addr, addr_t timeout_addr
     // The loop must therefore check for awaited-signal arrival itself, before
     // every sleep — which also consumes a signal that was already pending on
     // entry, as POSIX requires.
-    int wait_err = 0;
-    while (!(current->pending & set)) {
-        wait_err = wait_for(&current->pause, &current->sighand->lock, timeout_addr == 0 ? NULL : &timeout);
-        if (wait_err != 0)
-            break;
-    }
-    current->waiting = 0;
-    if (wait_err == _ETIMEDOUT) {
-        unlock(&current->sighand->lock);
-        STRACE("sigtimedwait timed out\n");
-        return _EAGAIN;
-    }
-
-    struct sigqueue *sigqueue;
-    bool found = false;
-    list_for_each_entry(&current->queue, sigqueue, queue) {
-        if (sigset_has(set, sigqueue->info.sig)) {
-            found = true;
-            list_remove(&sigqueue->queue);
+    int err = 0;
+    while (!take_signal(current, set, info) && !(other != NULL && take_signal(other, set, info))) {
+        err = wait ? wait_for(&current->pause, &current->sighand->lock, timeout) : _EAGAIN;
+        if (err != 0) {
+            // It may have come with whatever ended the wait
+            if (take_signal(current, set, info))
+                err = 0;
             break;
         }
     }
+    current->waiting = 0;
     unlock(&current->sighand->lock);
-    if (!found)
-        return _EINTR;
-    struct siginfo_ info = sigqueue->info;
-    free(sigqueue);
+    return err == _ETIMEDOUT ? _EAGAIN : err;
+}
+
+int signal_dequeue(sigset_t_ set, bool wait, struct task *other, struct siginfo_ *info) {
+    return dequeue_signal(set, wait, NULL, other, info);
+}
+
+int_t sys_rt_sigtimedwait(addr_t set_addr, addr_t info_addr, addr_t timeout_addr, uint_t set_size) {
+    sigset_t_ set;
+    int err = user_get_sigset(set_addr, set_size, &set);
+    if (err)
+        return err;
+    struct timespec timeout;
+    if (timeout_addr != 0) {
+        struct timespec_ fake_timeout;
+        if (user_get(timeout_addr, fake_timeout))
+            return _EFAULT;
+        timeout.tv_sec = fake_timeout.sec;
+        timeout.tv_nsec = fake_timeout.nsec;
+    }
+    STRACE("sigtimedwait(%#llx, %#x, %#x) = ...\n", (long long) set, info_addr, timeout_addr);
+
+    struct siginfo_ info;
+    err = dequeue_signal(set, true, timeout_addr == 0 ? NULL : &timeout, NULL, &info);
+    if (err < 0)
+        return err;
     if (info_addr != 0)
         if (user_put(info_addr, info))
             return _EFAULT;
@@ -1584,7 +1611,7 @@ static int kill_task(struct task *task, dword_t sig) {
         return _EPERM;
     struct siginfo_ info = {
         .code = SI_USER_,
-        .kill.pid = current->pid,
+        .kill.pid = current->tgid,
         .kill.uid = current->uid,
     };
     send_signal(task, sig, info);
