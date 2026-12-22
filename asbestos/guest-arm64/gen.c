@@ -299,8 +299,6 @@ extern void gadget_movi_v(void);           // MOVI/MVNI Vd, #imm
 extern void gadget_set_vec_imm(void);      // Set vector immediate (raw 128-bit)
 extern void gadget_orr_imm_vec(void);      // ORR Vd, #imm (vector)
 extern void gadget_bic_imm_vec(void);      // BIC Vd, #imm (vector)
-extern void gadget_ushl_vec(void);         // USHL Vd, Vn, Vm (vector shift left)
-extern void gadget_sshl_vec(void);         // SSHL Vd, Vn, Vm (signed shift left)
 extern void gadget_sshll_vec_s_to_d(void); // SSHLL Vd.2D, Vn.2S, #imm
 extern void gadget_ushll_vec_s_to_d(void); // USHLL Vd.2D, Vn.2S, #imm
 extern void gadget_sshll_vec_b_to_h(void); // SSHLL Vd.8H, Vn.8B, #imm
@@ -319,15 +317,10 @@ extern void gadget_shll_vec_s_to_d(void);  // SHLL Vd.2D, Vn.2S, #32
 extern void gadget_shll2_vec_b_to_h(void); // SHLL2 Vd.8H, Vn.16B, #8
 extern void gadget_shll2_vec_h_to_s(void); // SHLL2 Vd.4S, Vn.8H, #16
 extern void gadget_shll2_vec_s_to_d(void); // SHLL2 Vd.2D, Vn.4S, #32
-extern void gadget_shl_imm_vec(void);      // SHL Vd, Vn, #imm (shift left immediate)
 extern void gadget_shl_imm_scalar(void);   // SHL Dd, Dn, #imm (scalar shift left immediate)
-extern void gadget_sshr_imm_vec(void);     // SSHR Vd, Vn, #imm (signed shift right immediate)
 extern void gadget_sshr_imm_scalar(void);  // SSHR Dd, Dn, #imm (scalar signed shift right)
-extern void gadget_ushr_imm_vec(void);     // USHR Vd, Vn, #imm (unsigned shift right immediate)
 extern void gadget_ushr_imm_scalar(void);  // USHR Dd, Dn, #imm (scalar unsigned shift right)
-extern void gadget_ssra_imm_vec(void);     // SSRA Vd, Vn, #imm (signed shift right and accumulate)
 extern void gadget_ssra_imm_scalar(void);  // SSRA Dd, Dn, #imm (scalar signed shift right and accumulate)
-extern void gadget_usra_imm_vec(void);     // USRA Vd, Vn, #imm (unsigned shift right and accumulate)
 extern void gadget_usra_imm_scalar(void);  // USRA Dd, Dn, #imm (scalar unsigned shift right and accumulate)
 extern void gadget_srshr_imm_vec(void);    // SRSHR Vd, Vn, #imm (signed rounding shift right)
 extern void gadget_urshr_imm_vec(void);    // URSHR Vd, Vn, #imm (unsigned rounding shift right)
@@ -367,12 +360,6 @@ extern void gadget_fp_facge_vec(void);
 extern void gadget_fp_facgt_vec(void);
 extern void gadget_fp_fabd_vec(void);
 // Integer vector three-same shifts
-extern void gadget_srshl_vec(void);           // SRSHL Vd, Vn, Vm (signed rounding shift left)
-extern void gadget_urshl_vec(void);           // URSHL Vd, Vn, Vm (unsigned rounding shift left)
-extern void gadget_sqshl_vec(void);           // SQSHL Vd, Vn, Vm (signed saturating shift left)
-extern void gadget_uqshl_vec(void);           // UQSHL Vd, Vn, Vm (unsigned saturating shift left)
-extern void gadget_sqrshl_vec(void);          // SQRSHL Vd, Vn, Vm (signed saturating rounding shift left)
-extern void gadget_uqrshl_vec(void);          // UQRSHL Vd, Vn, Vm (unsigned saturating rounding shift left)
 extern void gadget_ushl_scalar_i64(void);     // USHL Dd, Dn, Dm (scalar unsigned shift left)
 extern void gadget_sshl_scalar_i64(void);     // SSHL Dd, Dn, Dm (scalar signed shift left)
 extern void gadget_cmhi_scalar_i64(void);     // CMHI Dd, Dn, Dm (scalar compare higher unsigned)
@@ -380,11 +367,6 @@ extern void gadget_cmhs_scalar_i64(void);     // CMHS Dd, Dn, Dm (scalar compare
 extern void gadget_cmgt_scalar_i64(void);     // CMGT Dd, Dn, Dm (scalar compare greater than)
 extern void gadget_cmge_scalar_i64(void);     // CMGE Dd, Dn, Dm (scalar compare greater or equal)
 extern void gadget_cmeq_scalar_i64(void);     // CMEQ Dd, Dn, Dm (scalar compare equal)
-extern void gadget_sri_imm_vec(void);      // SRI Vd, Vn, #imm (shift right and insert)
-extern void gadget_sli_imm_vec(void);      // SLI Vd, Vn, #imm (shift left and insert)
-extern void gadget_cmhi_vec(void);         // CMHI Vd, Vn, Vm (unsigned compare greater)
-extern void gadget_cmhs_vec(void);         // CMHS Vd, Vn, Vm (unsigned compare greater or equal)
-extern void gadget_cmeq_vec(void);         // CMEQ Vd, Vn, Vm (compare equal)
 extern void gadget_cmeq_zero_vec(void);    // CMEQ Vd, Vn, #0 (compare equal to zero)
 extern void gadget_ld1r_vec(void);          // LD1R {Vt.T}, [Xn] (load single and replicate)
 extern void gadget_ld2r_vec(void);          // LD2R {Vt.T, Vt2.T}, [Xn]
@@ -416,27 +398,12 @@ extern void gadget_bic_vec(void);          // BIC Vd, Vn, Vm (bit clear)
 extern void gadget_bsl_vec(void);          // BSL Vd, Vn, Vm (bitwise select)
 extern void gadget_bit_vec(void);          // BIT Vd, Vn, Vm (bitwise insert)
 extern void gadget_bif_vec(void);          // BIF Vd, Vn, Vm (bitwise insert if false)
-extern void gadget_addp_vec(void);         // ADDP Vd, Vn, Vm (add pairwise)
-extern void gadget_umaxp_vec(void);        // UMAXP Vd, Vn, Vm (unsigned max pairwise)
-extern void gadget_uminp_vec(void);        // UMINP Vd, Vn, Vm (unsigned min pairwise)
-extern void gadget_smaxp_vec(void);        // SMAXP Vd, Vn, Vm (signed max pairwise)
-extern void gadget_sminp_vec(void);        // SMINP Vd, Vn, Vm (signed min pairwise)
-extern void gadget_sqdmulh_vec(void);      // SQDMULH Vd, Vn, Vm (signed sat doubling mul high)
-extern void gadget_sqrdmulh_vec(void);     // SQRDMULH Vd, Vn, Vm (signed sat rounding doubling mul high)
 extern void gadget_abs_vec(void);          // ABS Vd, Vn (absolute value)
 extern void gadget_neg_vec(void);          // NEG Vd, Vn (negate)
 extern void gadget_clz_vec(void);          // CLZ Vd, Vn (count leading zeros)
 extern void gadget_cls_vec(void);          // CLS Vd, Vn (count leading sign bits)
 extern void gadget_not_vec(void);          // NOT Vd, Vn (bitwise NOT, bytes only)
 extern void gadget_rbit_vec(void);         // RBIT Vd, Vn (reverse bits, bytes only)
-extern void gadget_mul_vec(void);          // MUL Vd, Vn, Vm (integer multiply)
-extern void gadget_pmul_vec(void);         // PMUL Vd.16B, Vn.16B, Vm.16B (polynomial multiply)
-extern void gadget_mla_vec(void);          // MLA Vd, Vn, Vm (multiply-accumulate)
-extern void gadget_mls_vec(void);          // MLS Vd, Vn, Vm (multiply-subtract)
-extern void gadget_smax_vec(void);         // SMAX Vd, Vn, Vm (signed maximum)
-extern void gadget_umax_vec(void);         // UMAX Vd, Vn, Vm (unsigned maximum)
-extern void gadget_smin_vec(void);         // SMIN Vd, Vn, Vm (signed minimum)
-extern void gadget_umin_vec(void);         // UMIN Vd, Vn, Vm (unsigned minimum)
 extern void gadget_mul_elem_vec(void);     // MUL Vd, Vn, Vm[idx] (multiply by element)
 extern void gadget_mla_elem_vec(void);     // MLA Vd, Vn, Vm[idx] (multiply-accumulate by element)
 extern void gadget_mls_elem_vec(void);     // MLS Vd, Vn, Vm[idx] (multiply-subtract by element)
@@ -458,9 +425,6 @@ extern void gadget_sqrdmulh_elem_vec(void);// SQRDMULH Vd, Vn, Vm[idx] (sat roun
 extern void gadget_sqdmull_elem_vec(void); // SQDMULL Vd, Vn, Vm[idx] (sat doubling mul long by element)
 extern void gadget_sqdmlal_elem_vec(void); // SQDMLAL Vd, Vn, Vm[idx] (sat doubling mul-accum long by element)
 extern void gadget_sqdmlsl_elem_vec(void); // SQDMLSL Vd, Vn, Vm[idx] (sat doubling mul-subtract long by element)
-extern void gadget_sabd_vec(void);         // SABD Vd, Vn, Vm (signed abs diff)
-extern void gadget_uabd_vec(void);         // UABD Vd, Vn, Vm (unsigned abs diff)
-extern void gadget_cmtst_vec(void);        // CMTST Vd, Vn, Vm (compare bitwise test)
 extern void gadget_aese(void);             // AESE Vd.16B, Vn.16B (AES encrypt)
 extern void gadget_aesd(void);             // AESD Vd.16B, Vn.16B (AES decrypt)
 extern void gadget_aesmc(void);            // AESMC Vd.16B, Vn.16B (AES mix columns)
@@ -530,12 +494,6 @@ extern void gadget_fmaxv_vec(void);       // FMAXV Sd, Vn.4S (FP max across vect
 extern void gadget_fminv_vec(void);       // FMINV Sd, Vn.4S (FP min across vector)
 extern void gadget_fmaxnmv_vec(void);    // FMAXNMV Sd, Vn.4S (FP maxnum across vector)
 extern void gadget_fminnmv_vec(void);    // FMINNMV Sd, Vn.4S (FP minnum across vector)
-extern void gadget_add_vec(void);          // ADD Vd, Vn, Vm (vector add)
-extern void gadget_sub_vec(void);          // SUB Vd, Vn, Vm (vector subtract)
-extern void gadget_shadd_vec(void);        // SHADD Vd, Vn, Vm (signed halving add)
-extern void gadget_uhadd_vec(void);        // UHADD Vd, Vn, Vm (unsigned halving add)
-extern void gadget_srhadd_vec(void);       // SRHADD Vd, Vn, Vm (signed rounding halving add)
-extern void gadget_urhadd_vec(void);       // URHADD Vd, Vn, Vm (unsigned rounding halving add)
 extern void gadget_saddw_vec(void);        // SADDW Vd, Vn, Vm (signed add wide)
 extern void gadget_uaddw_vec(void);        // UADDW Vd, Vn, Vm (unsigned add wide)
 extern void gadget_saddl_vec(void);        // SADDL Vd, Vn, Vm (signed add long)
@@ -558,17 +516,7 @@ extern void gadget_smlsl_vec(void);        // SMLSL Vd, Vn, Vm (signed multiply-
 extern void gadget_umlsl_vec(void);        // UMLSL Vd, Vn, Vm (unsigned multiply-subtract long)
 extern void gadget_ssubw_vec(void);        // SSUBW Vd, Vn, Vm (signed subtract wide)
 extern void gadget_usubw_vec(void);        // USUBW Vd, Vn, Vm (unsigned subtract wide)
-extern void gadget_sqadd_vec(void);        // SQADD Vd, Vn, Vm (signed saturating add)
-extern void gadget_uqadd_vec(void);        // UQADD Vd, Vn, Vm (unsigned saturating add)
-extern void gadget_sqsub_vec(void);        // SQSUB Vd, Vn, Vm (signed saturating sub)
-extern void gadget_uqsub_vec(void);        // UQSUB Vd, Vn, Vm (unsigned saturating sub)
-extern void gadget_shsub_vec(void);        // SHSUB Vd, Vn, Vm (signed halving sub)
-extern void gadget_uhsub_vec(void);        // UHSUB Vd, Vn, Vm (unsigned halving sub)
-extern void gadget_cmgt_reg_vec(void);     // CMGT Vd, Vn, Vm (signed compare greater than)
-extern void gadget_cmge_reg_vec(void);     // CMGE Vd, Vn, Vm (signed compare greater or equal)
 extern void gadget_orn_vec(void);          // ORN Vd, Vn, Vm (bitwise OR NOT)
-extern void gadget_saba_vec(void);         // SABA Vd, Vn, Vm (signed abs diff accumulate)
-extern void gadget_uaba_vec(void);         // UABA Vd, Vn, Vm (unsigned abs diff accumulate)
 
 // Vector FP two-register misc conversions
 extern void gadget_scvtf_int_vec(void);    // SCVTF Vd.xS/Vd.2D, Vn.xS/Vn.2D (signed int to FP)
@@ -1359,6 +1307,68 @@ static bool simd_modimm_pattern(uint32_t cmode, uint8_t imm8, uint64_t *pattern)
  */
 static bool gen_peek_next_insn(struct gen_state *state, uint32_t *next_insn) {
     return tlb_read(state->tlb, state->ip, next_insn, sizeof(*next_insn));
+}
+
+// Integer vector instructions of three registers: a gadget for each element
+// size and vector length, [U][opcode][size << 1 | Q].
+#define VEC_THREE_SAME(X) \
+    X(0, 0x00, shadd, VEC_BHS) X(1, 0x00, uhadd, VEC_BHS) X(0, 0x01, sqadd, VEC_BHSD) \
+    X(1, 0x01, uqadd, VEC_BHSD) X(0, 0x02, srhadd, VEC_BHS) X(1, 0x02, urhadd, VEC_BHS) \
+    X(0, 0x04, shsub, VEC_BHS) X(1, 0x04, uhsub, VEC_BHS) X(0, 0x05, sqsub, VEC_BHSD) \
+    X(1, 0x05, uqsub, VEC_BHSD) X(0, 0x06, cmgt, VEC_BHSD) X(1, 0x06, cmhi, VEC_BHSD) \
+    X(0, 0x07, cmge, VEC_BHSD) X(1, 0x07, cmhs, VEC_BHSD) X(0, 0x08, sshl, VEC_BHSD) \
+    X(1, 0x08, ushl, VEC_BHSD) X(0, 0x09, sqshl, VEC_BHSD) X(1, 0x09, uqshl, VEC_BHSD) \
+    X(0, 0x0a, srshl, VEC_BHSD) X(1, 0x0a, urshl, VEC_BHSD) X(0, 0x0b, sqrshl, VEC_BHSD) \
+    X(1, 0x0b, uqrshl, VEC_BHSD) X(0, 0x0c, smax, VEC_BHS) X(1, 0x0c, umax, VEC_BHS) \
+    X(0, 0x0d, smin, VEC_BHS) X(1, 0x0d, umin, VEC_BHS) X(0, 0x0e, sabd, VEC_BHS) \
+    X(1, 0x0e, uabd, VEC_BHS) X(0, 0x0f, saba, VEC_BHS) X(1, 0x0f, uaba, VEC_BHS) \
+    X(0, 0x10, add, VEC_BHSD) X(1, 0x10, sub, VEC_BHSD) X(0, 0x11, cmtst, VEC_BHSD) \
+    X(1, 0x11, cmeq, VEC_BHSD) X(0, 0x12, mla, VEC_BHS) X(1, 0x12, mls, VEC_BHS) \
+    X(0, 0x13, mul, VEC_BHS) X(1, 0x13, pmul, VEC_B) X(0, 0x14, smaxp, VEC_BHS) \
+    X(1, 0x14, umaxp, VEC_BHS) X(0, 0x15, sminp, VEC_BHS) X(1, 0x15, uminp, VEC_BHS) \
+    X(0, 0x16, sqdmulh, VEC_HS) X(1, 0x16, sqrdmulh, VEC_HS) X(0, 0x17, addp, VEC_BHSD)
+// Immediate shifts: [op][size << 1 | Q]
+#define VEC_SHIFT_IMM(X) X(shl) X(ushr) X(sshr) X(usra) X(ssra) X(sri) X(sli)
+
+#define VEC_B(X, n) X(n, 8b) X(n, 16b)
+#define VEC_HS(X, n) X(n, 4h) X(n, 8h) X(n, 2s) X(n, 4s)
+#define VEC_BHS(X, n) VEC_B(X, n) VEC_HS(X, n)
+#define VEC_BHSD(X, n) VEC_BHS(X, n) X(n, 2d)
+enum { VEC_8b, VEC_16b, VEC_4h, VEC_8h, VEC_2s, VEC_4s, VEC_1d, VEC_2d };
+#define DECLARE_VEC(n, arrangement) extern void gadget_v_##n##_##arrangement(void);
+#define DECLARE_THREE_SAME(u, opcode, n, sizes) sizes(DECLARE_VEC, n)
+#define DECLARE_SHIFT(n) VEC_BHSD(DECLARE_VEC, n##_imm)
+VEC_THREE_SAME(DECLARE_THREE_SAME)
+VEC_SHIFT_IMM(DECLARE_SHIFT)
+#define VEC_ENTRY(n, arrangement) [VEC_##arrangement] = gadget_v_##n##_##arrangement,
+#define THREE_SAME_ENTRY(u, opcode, n, sizes) [u][opcode] = {sizes(VEC_ENTRY, n)},
+static void (*const vec_three_same[2][24][8])(void) = {VEC_THREE_SAME(THREE_SAME_ENTRY)};
+#define SHIFT_ENTRY(n) [SHIFT_##n] = {VEC_BHSD(VEC_ENTRY, n##_imm)},
+#define SHIFT_NAME(n) SHIFT_##n,
+enum vec_shift { VEC_SHIFT_IMM(SHIFT_NAME) VEC_SHIFTS };
+static void (*const vec_shift_imm[VEC_SHIFTS][8])(void) = {VEC_SHIFT_IMM(SHIFT_ENTRY)};
+
+// SHL, USHR, ... Vd, Vn, #shift: the host's shift by register, whose counts
+// (negative: to the right) come from the code stream, as do the bits SRI and
+// SLI replace
+static int gen_vec_shift_imm(struct gen_state *state, enum vec_shift op, uint32_t insn) {
+    uint32_t immhb = (insn >> 16) & 0x7f, Q = (insn >> 30) & 1;
+    uint32_t esize = 31 - __builtin_clz(immhb >> 3), bits = 8 << esize;
+    bool left = op == SHIFT_shl || op == SHIFT_sli;
+    void *gadget = vec_shift_imm[op][esize << 1 | Q];
+    if (gadget == NULL) {
+        gen_interrupt(state, INT_UNDEFINED);
+        return 0;
+    }
+    int shift = left ? (int) (immhb - bits) : -(int) (2 * bits - immhb);
+    uint64_t ones = bits == 64 ? 1 : ~0ull / ((1ull << bits) - 1);  // 1 in every element
+    uint64_t all = ~0ull >> (64 - bits);
+    gen(state, (uintptr_t) gadget);
+    gen(state, (insn & 0x1f) | ((insn >> 5) & 0x1f) << 8);
+    gen(state, ones * ((uint64_t) shift & all));
+    if (op == SHIFT_sri || op == SHIFT_sli)
+        gen(state, ones * (left ? all << shift & all : shift == -(int) bits ? 0 : all >> -shift));
+    return 1;
 }
 
 /*
@@ -4889,174 +4899,36 @@ static int gen_simd_fp(struct gen_state *state, uint32_t insn) {
     // For 2D/1D (doublewords): immh=1xxx, shift = immh:immb - 64 (0-63)
     // Mask: 0xbf80fc00 keeps bit 31, U, bits 28-23, and opcode; Value: 0x0f005400
     // NOTE: immh must be non-zero for SHL; immh=0 encodes MOVI/MVNI instead
-    if ((insn & 0xbf80fc00) == 0x0f005400) {
-        uint32_t immh = (insn >> 19) & 0xf;
-        if (immh != 0) {
-            uint32_t Q = (insn >> 30) & 1;
-            uint32_t immb = (insn >> 16) & 0x7;
-            uint32_t rd = insn & 0x1f;
-            uint32_t rn = (insn >> 5) & 0x1f;
-
-            // Determine element size and shift from immh
-            uint32_t esize, shift;
-            if (immh & 0x8) {           // 64-bit
-                esize = 3;
-                shift = ((immh << 3) | immb) - 64;
-            } else if (immh & 0x4) {    // 32-bit
-                esize = 2;
-                shift = ((immh << 3) | immb) - 32;
-            } else if (immh & 0x2) {    // 16-bit
-                esize = 1;
-                shift = ((immh << 3) | immb) - 16;
-            } else {                    // 8-bit (immh & 0x1)
-                esize = 0;
-                shift = ((immh << 3) | immb) - 8;
-            }
-
-            gen(state, (uintptr_t) gadget_shl_imm_vec);
-            // Pack: rd | rn<<8 | shift<<16 | esize<<24 | Q<<28
-            gen(state, rd | (rn << 8) | (shift << 16) | (esize << 24) | (Q << 28));
-            return 1;
-        }
-        // Fall through to MOVI/MVNI handler when immh=0
-    }
+    if ((insn & 0xbf80fc00) == 0x0f005400 && ((insn >> 19) & 0xf) != 0)
+        return gen_vec_shift_imm(state, SHIFT_shl, insn);
 
     // USHR (vector, immediate) - unsigned shift right immediate
     // 0 Q U 0 1 1 1 1 0 immh immb 0 0 0 0 0 1 Rn Rd  (U=1 for USHR)
     // Mask: 0xbf80fc00, Value: 0x2f000400
     // NOTE: immh must be non-zero for USHR; immh=0 encodes MOVI/MVNI instead
-    if ((insn & 0xbf80fc00) == 0x2f000400) {
-        uint32_t immh = (insn >> 19) & 0xf;
-        // immh=0 is not a valid shift encoding - this is MOVI/MVNI, not USHR
-        if (immh != 0) {
-            uint32_t Q = (insn >> 30) & 1;
-            uint32_t immb = (insn >> 16) & 0x7;
-            uint32_t rd = insn & 0x1f;
-            uint32_t rn = (insn >> 5) & 0x1f;
-
-            uint32_t esize, shift;
-            if (immh & 0x8) {
-                esize = 3;
-                shift = 128 - ((immh << 3) | immb);  // USHR: shift = 2*esize - imm
-            } else if (immh & 0x4) {
-                esize = 2;
-                shift = 64 - ((immh << 3) | immb);
-            } else if (immh & 0x2) {
-                esize = 1;
-                shift = 32 - ((immh << 3) | immb);
-            } else {
-                esize = 0;
-                shift = 16 - ((immh << 3) | immb);
-            }
-
-            gen(state, (uintptr_t) gadget_ushr_imm_vec);
-            gen(state, rd | (rn << 8) | (shift << 16) | (esize << 24) | (Q << 28));
-            return 1;
-        }
-        // Fall through to MOVI/MVNI handler when immh=0
-    }
+    if ((insn & 0xbf80fc00) == 0x2f000400 && ((insn >> 19) & 0xf) != 0)
+        return gen_vec_shift_imm(state, SHIFT_ushr, insn);
 
     // SSHR (vector, immediate) - signed shift right immediate
     // 0 Q U 0 1 1 1 1 0 immh immb 0 0 0 0 0 1 Rn Rd  (U=0 for SSHR)
     // Mask: 0xbf80fc00, Value: 0x0f000400
     // IMPORTANT: immh must be non-zero for SSHR; immh=0 encodes MOVI/MVNI instead
-    if ((insn & 0xbf80fc00) == 0x0f000400) {
-        uint32_t immh = (insn >> 19) & 0xf;
-        // immh=0 is not a valid shift encoding - this is MOVI/MVNI, not SSHR
-        if (immh != 0) {
-            uint32_t Q = (insn >> 30) & 1;
-            uint32_t immb = (insn >> 16) & 0x7;
-            uint32_t rd = insn & 0x1f;
-            uint32_t rn = (insn >> 5) & 0x1f;
-
-            uint32_t esize, shift;
-            if (immh & 0x8) {
-                esize = 3;
-                shift = 128 - ((immh << 3) | immb);
-            } else if (immh & 0x4) {
-                esize = 2;
-                shift = 64 - ((immh << 3) | immb);
-            } else if (immh & 0x2) {
-                esize = 1;
-                shift = 32 - ((immh << 3) | immb);
-            } else {
-                esize = 0;
-                shift = 16 - ((immh << 3) | immb);
-            }
-
-            gen(state, (uintptr_t) gadget_sshr_imm_vec);
-            gen(state, rd | (rn << 8) | (shift << 16) | (esize << 24) | (Q << 28));
-            return 1;
-        }
-        // Fall through to MOVI/MVNI handler when immh=0
-    }
+    if ((insn & 0xbf80fc00) == 0x0f000400 && ((insn >> 19) & 0xf) != 0)
+        return gen_vec_shift_imm(state, SHIFT_sshr, insn);
 
     // USRA (vector, immediate) - unsigned shift right and accumulate
     // 0 Q 1 0 1 1 1 1 0 immh immb 0 0 0 1 0 1 Rn Rd  (U=1, opcode=00010)
     // Mask: 0xbf80fc00, Value: 0x2f001400
     // NOTE: immh must be non-zero (immh=0 encodes other instructions)
-    if ((insn & 0xbf80fc00) == 0x2f001400) {
-        uint32_t immh = (insn >> 19) & 0xf;
-        if (immh != 0) {
-            uint32_t Q = (insn >> 30) & 1;
-            uint32_t immb = (insn >> 16) & 0x7;
-            uint32_t rd = insn & 0x1f;
-            uint32_t rn = (insn >> 5) & 0x1f;
-
-            uint32_t esize, shift;
-            if (immh & 0x8) {
-                esize = 3;
-                shift = 128 - ((immh << 3) | immb);
-            } else if (immh & 0x4) {
-                esize = 2;
-                shift = 64 - ((immh << 3) | immb);
-            } else if (immh & 0x2) {
-                esize = 1;
-                shift = 32 - ((immh << 3) | immb);
-            } else {
-                esize = 0;
-                shift = 16 - ((immh << 3) | immb);
-            }
-
-            gen(state, (uintptr_t) gadget_usra_imm_vec);
-            gen(state, rd | (rn << 8) | (shift << 16) | (esize << 24) | (Q << 28));
-            return 1;
-        }
-        // Fall through when immh=0 - might be another instruction
-    }
+    if ((insn & 0xbf80fc00) == 0x2f001400 && ((insn >> 19) & 0xf) != 0)
+        return gen_vec_shift_imm(state, SHIFT_usra, insn);
 
     // SSRA (vector, immediate) - signed shift right and accumulate
     // 0 Q 0 0 1 1 1 1 0 immh immb 0 0 0 1 0 1 Rn Rd  (U=0, opcode=00010)
     // Mask: 0xbf80fc00, Value: 0x0f001400
     // NOTE: Like SSHR, immh must be non-zero (immh=0 encodes other instructions)
-    if ((insn & 0xbf80fc00) == 0x0f001400) {
-        uint32_t immh = (insn >> 19) & 0xf;
-        if (immh != 0) {
-            uint32_t Q = (insn >> 30) & 1;
-            uint32_t immb = (insn >> 16) & 0x7;
-            uint32_t rd = insn & 0x1f;
-            uint32_t rn = (insn >> 5) & 0x1f;
-
-            uint32_t esize, shift;
-            if (immh & 0x8) {
-                esize = 3;
-                shift = 128 - ((immh << 3) | immb);
-            } else if (immh & 0x4) {
-                esize = 2;
-                shift = 64 - ((immh << 3) | immb);
-            } else if (immh & 0x2) {
-                esize = 1;
-                shift = 32 - ((immh << 3) | immb);
-            } else {
-                esize = 0;
-                shift = 16 - ((immh << 3) | immb);
-            }
-
-            gen(state, (uintptr_t) gadget_ssra_imm_vec);
-            gen(state, rd | (rn << 8) | (shift << 16) | (esize << 24) | (Q << 28));
-            return 1;
-        }
-    }
+    if ((insn & 0xbf80fc00) == 0x0f001400 && ((insn >> 19) & 0xf) != 0)
+        return gen_vec_shift_imm(state, SHIFT_ssra, insn);
 
     // SRSHR (vector, immediate) - signed rounding shift right
     // 0 Q 0 01111 0 immh immb 00100 1 Rn Rd  (U=0, opcode=00100)
@@ -5217,66 +5089,14 @@ static int gen_simd_fp(struct gen_state *state, uint32_t insn) {
     // SRI (vector, immediate) - shift right and insert
     // 0 Q 1 01111 0 immh immb 01000 1 Rn Rd  (U=1, opcode=01000)
     // Mask: 0xbf80fc00, Value: 0x2f004400
-    if ((insn & 0xbf80fc00) == 0x2f004400) {
-        uint32_t immh = (insn >> 19) & 0xf;
-        if (immh != 0) {
-            uint32_t Q = (insn >> 30) & 1;
-            uint32_t immb = (insn >> 16) & 0x7;
-            uint32_t rd = insn & 0x1f;
-            uint32_t rn = (insn >> 5) & 0x1f;
-
-            uint32_t esize, shift;
-            if (immh & 0x8) {
-                esize = 3;
-                shift = 128 - ((immh << 3) | immb);
-            } else if (immh & 0x4) {
-                esize = 2;
-                shift = 64 - ((immh << 3) | immb);
-            } else if (immh & 0x2) {
-                esize = 1;
-                shift = 32 - ((immh << 3) | immb);
-            } else {
-                esize = 0;
-                shift = 16 - ((immh << 3) | immb);
-            }
-
-            gen(state, (uintptr_t) gadget_sri_imm_vec);
-            gen(state, rd | (rn << 8) | (shift << 16) | (esize << 24) | (Q << 28));
-            return 1;
-        }
-    }
+    if ((insn & 0xbf80fc00) == 0x2f004400 && ((insn >> 19) & 0xf) != 0)
+        return gen_vec_shift_imm(state, SHIFT_sri, insn);
 
     // SLI (vector, immediate) - shift left and insert
     // 0 Q 1 01111 0 immh immb 01010 1 Rn Rd  (U=1, opcode=01010)
     // Mask: 0xbf80fc00, Value: 0x2f005400
-    if ((insn & 0xbf80fc00) == 0x2f005400) {
-        uint32_t immh = (insn >> 19) & 0xf;
-        if (immh != 0) {
-            uint32_t Q = (insn >> 30) & 1;
-            uint32_t immb = (insn >> 16) & 0x7;
-            uint32_t rd = insn & 0x1f;
-            uint32_t rn = (insn >> 5) & 0x1f;
-
-            uint32_t esize, shift;
-            if (immh & 0x8) {
-                esize = 3;
-                shift = ((immh << 3) | immb) - 64;
-            } else if (immh & 0x4) {
-                esize = 2;
-                shift = ((immh << 3) | immb) - 32;
-            } else if (immh & 0x2) {
-                esize = 1;
-                shift = ((immh << 3) | immb) - 16;
-            } else {
-                esize = 0;
-                shift = ((immh << 3) | immb) - 8;
-            }
-
-            gen(state, (uintptr_t) gadget_sli_imm_vec);
-            gen(state, rd | (rn << 8) | (shift << 16) | (esize << 24) | (Q << 28));
-            return 1;
-        }
-    }
+    if ((insn & 0xbf80fc00) == 0x2f005400 && ((insn >> 19) & 0xf) != 0)
+        return gen_vec_shift_imm(state, SHIFT_sli, insn);
 
     // SSHLL/USHLL/SSHLL2/USHLL2 (vector, immediate) - signed/unsigned shift left long
     // Encoding: 0 Q U 011110 immh immb 10100 1 Rn Rd
@@ -5734,180 +5554,18 @@ static int gen_simd_fp(struct gen_state *state, uint32_t insn) {
         uint32_t rd = insn & 0x1f;
 
         void *gadget = NULL;
-        if (U == 0 && opcode == 0x00) {
-            // SHADD - Signed halving add
-            gadget = gadget_shadd_vec;
-        } else if (U == 1 && opcode == 0x00) {
-            // UHADD - Unsigned halving add
-            gadget = gadget_uhadd_vec;
-        } else if (U == 0 && opcode == 0x02) {
-            // SRHADD - Signed rounding halving add
-            gadget = gadget_srhadd_vec;
-        } else if (U == 1 && opcode == 0x02) {
-            // URHADD - Unsigned rounding halving add
-            gadget = gadget_urhadd_vec;
-        } else if (U == 0 && opcode == 0x08) {
-            // SSHL - Signed shift left (by register)
-            gadget = gadget_sshl_vec;
-        } else if (U == 1 && opcode == 0x08) {
-            // USHL - Unsigned shift left (by register)
-            gadget = gadget_ushl_vec;
-        } else if (U == 0 && opcode == 0x09) {
-            // SQSHL - Signed saturating shift left (by register)
-            gadget = gadget_sqshl_vec;
-        } else if (U == 1 && opcode == 0x09) {
-            // UQSHL - Unsigned saturating shift left (by register)
-            gadget = gadget_uqshl_vec;
-        } else if (U == 0 && opcode == 0x0a) {
-            // SRSHL - Signed rounding shift left (by register)
-            gadget = gadget_srshl_vec;
-        } else if (U == 1 && opcode == 0x0a) {
-            // URSHL - Unsigned rounding shift left (by register)
-            gadget = gadget_urshl_vec;
-        } else if (U == 0 && opcode == 0x0b) {
-            // SQRSHL - Signed saturating rounding shift left (by register)
-            gadget = gadget_sqrshl_vec;
-        } else if (U == 1 && opcode == 0x0b) {
-            // UQRSHL - Unsigned saturating rounding shift left (by register)
-            gadget = gadget_uqrshl_vec;
-        } else if (U == 0 && opcode == 0x10) {
-            // ADD - Vector add
-            if (size == 3 && Q == 0) {
-                gen_interrupt(state, INT_UNDEFINED);
-                return 0;
-            }
-            gadget = gadget_add_vec;
-        } else if (U == 1 && opcode == 0x10) {
-            // SUB - Vector subtract
-            if (size == 3 && Q == 0) {
-                gen_interrupt(state, INT_UNDEFINED);
-                return 0;
-            }
-            gadget = gadget_sub_vec;
-        } else if (U == 1 && opcode == 0x06) {
-            // CMHI - Compare higher (unsigned >)
-            gadget = gadget_cmhi_vec;
-        } else if (U == 1 && opcode == 0x07) {
-            // CMHS - Compare higher or same (unsigned >=)
-            gadget = gadget_cmhs_vec;
-        } else if (U == 1 && opcode == 0x11) {
-            // CMEQ - Compare equal
-            gadget = gadget_cmeq_vec;
-        } else if (U == 0 && opcode == 0x01) {
-            // SQADD - Signed saturating add
-            gadget = gadget_sqadd_vec;
-        } else if (U == 1 && opcode == 0x01) {
-            // UQADD - Unsigned saturating add
-            gadget = gadget_uqadd_vec;
-        } else if (opcode == 0x03) {
+        if (opcode == 0x03) {
             // Logic group: distinguished by U and size
-            if (U == 0) {
-                if (size == 0) gadget = gadget_and_vec;      // AND
-                else if (size == 1) gadget = gadget_bic_vec;  // BIC
-                else if (size == 2) gadget = gadget_orr_vec;  // ORR
-                else gadget = gadget_orn_vec;                  // ORN
-            } else {
-                if (size == 0) gadget = gadget_eor_vec;       // EOR
-                else if (size == 1) gadget = gadget_bsl_vec;  // BSL
-                else if (size == 2) gadget = gadget_bit_vec;  // BIT
-                else gadget = gadget_bif_vec;                  // BIF
+            static void (*const logic[2][4])(void) = {
+                {gadget_and_vec, gadget_bic_vec, gadget_orr_vec, gadget_orn_vec},
+                {gadget_eor_vec, gadget_bsl_vec, gadget_bit_vec, gadget_bif_vec}};
+            gadget = logic[U][size];
+        } else if (opcode < 0x18) {
+            gadget = vec_three_same[U][opcode][size << 1 | Q];
+            if (gadget == NULL) {
+                gen_interrupt(state, INT_UNDEFINED);
+                return 0;
             }
-        } else if (U == 0 && opcode == 0x04) {
-            // SHSUB - Signed halving subtract (not for size=3)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_shsub_vec;
-        } else if (U == 1 && opcode == 0x04) {
-            // UHSUB - Unsigned halving subtract (not for size=3)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_uhsub_vec;
-        } else if (U == 0 && opcode == 0x05) {
-            // SQSUB - Signed saturating subtract
-            gadget = gadget_sqsub_vec;
-        } else if (U == 1 && opcode == 0x05) {
-            // UQSUB - Unsigned saturating subtract
-            gadget = gadget_uqsub_vec;
-        } else if (U == 0 && opcode == 0x06) {
-            // CMGT - Signed compare greater than (register)
-            gadget = gadget_cmgt_reg_vec;
-        } else if (U == 0 && opcode == 0x07) {
-            // CMGE - Signed compare greater or equal (register)
-            gadget = gadget_cmge_reg_vec;
-        } else if (U == 0 && opcode == 0x17) {
-            // ADDP - Add pairwise
-            gadget = gadget_addp_vec;
-        } else if (U == 1 && opcode == 0x14) {
-            // UMAXP - Unsigned maximum pairwise
-            gadget = gadget_umaxp_vec;
-        } else if (U == 1 && opcode == 0x15) {
-            // UMINP - Unsigned minimum pairwise
-            gadget = gadget_uminp_vec;
-        } else if (U == 0 && opcode == 0x14) {
-            // SMAXP - Signed maximum pairwise (not for size=3/D)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_smaxp_vec;
-        } else if (U == 0 && opcode == 0x15) {
-            // SMINP - Signed minimum pairwise (not for size=3/D)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_sminp_vec;
-        } else if (U == 0 && opcode == 0x16) {
-            // SQDMULH - Signed saturating doubling multiply high (H/S only)
-            if (size == 0 || size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_sqdmulh_vec;
-        } else if (U == 1 && opcode == 0x16) {
-            // SQRDMULH - Signed saturating rounding doubling multiply high (H/S only)
-            if (size == 0 || size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_sqrdmulh_vec;
-        } else if (U == 0 && opcode == 0x13) {
-            // MUL - Integer multiply (not for size=3/D)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_mul_vec;
-        } else if (U == 1 && opcode == 0x13) {
-            // PMUL - Polynomial multiply (size must be 0/bytes)
-            if (size != 0) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_pmul_vec;
-        } else if (U == 0 && opcode == 0x12) {
-            // MLA - Multiply-accumulate (not for size=3/D)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_mla_vec;
-        } else if (U == 1 && opcode == 0x12) {
-            // MLS - Multiply-subtract (not for size=3/D)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_mls_vec;
-        } else if (U == 0 && opcode == 0x0c) {
-            // SMAX - Signed maximum (not for size=3/D)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_smax_vec;
-        } else if (U == 1 && opcode == 0x0c) {
-            // UMAX - Unsigned maximum (not for size=3/D)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_umax_vec;
-        } else if (U == 0 && opcode == 0x0d) {
-            // SMIN - Signed minimum (not for size=3/D)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_smin_vec;
-        } else if (U == 1 && opcode == 0x0d) {
-            // UMIN - Unsigned minimum (not for size=3/D)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_umin_vec;
-        } else if (U == 0 && opcode == 0x0e) {
-            // SABD - Signed absolute difference (not for size=3/D)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_sabd_vec;
-        } else if (U == 1 && opcode == 0x0e) {
-            // UABD - Unsigned absolute difference (not for size=3/D)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_uabd_vec;
-        } else if (U == 0 && opcode == 0x0f) {
-            // SABA - Signed absolute difference accumulate (not for size=3/D)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_saba_vec;
-        } else if (U == 1 && opcode == 0x0f) {
-            // UABA - Unsigned absolute difference accumulate (not for size=3/D)
-            if (size == 3) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            gadget = gadget_uaba_vec;
-        } else if (U == 0 && opcode == 0x11) {
-            // CMTST - Compare bitwise test (Vn AND Vm != 0)
-            gadget = gadget_cmtst_vec;
         }
 
         if (gadget) {

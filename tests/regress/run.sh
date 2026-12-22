@@ -671,14 +671,14 @@ else
     echo "failed to build regress_carry" >&2
     status=1
 fi
-# TBL/TBX, PMULL, EOR3
-if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_simd_tbl" tests/regress/regress_simd_tbl.c; then
-    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_simd_tbl 2>/dev/null; echo "rc=$?")
+# integer vector instructions against known results
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_simd_int" tests/regress/regress_simd_int.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_simd_int 2>/dev/null; echo "rc=$?")
     echo "$out" | grep -v '^rc='
     echo "$out" | grep -q '^PASS' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=} (139: the emulator crashed)"; status=1; }
-    rm -f "$GUEST_ROOT/tmp/regress_simd_tbl"
+    rm -f "$GUEST_ROOT/tmp/regress_simd_int"
 else
-    echo "failed to build regress_simd_tbl" >&2
+    echo "failed to build regress_simd_int" >&2
     status=1
 fi
 # times, getrusage, process CPU clock, /proc/pid/stat

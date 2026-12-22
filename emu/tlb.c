@@ -778,6 +778,53 @@ __no_instrument int c_stp32(struct tlb *tlb, addr_t addr, uint32_t val1, uint32_
     return 0;
 }
 
+#ifdef __aarch64__
+// The host's LD2/LD3/LD4 and ST2/ST3/ST4, for whole vectors (Q) and halves
+#define INTERLEAVED(insn, arrangement, last) \
+    __asm__ volatile("ld1 {v0.16b-v3.16b}, [%0]\n" insn " {v0." arrangement "-v" last "." arrangement "}, [%1]\n" \
+                     "st1 {v0.16b-v3.16b}, [%0]" : : "r"(v), "r"(mem) : "v0", "v1", "v2", "v3", "memory"); return
+#define INTERLEAVED_SIZES(insn, last) \
+    switch (elem_size << 1 | (Q != 0)) { \
+        case 0: INTERLEAVED(insn, "8b", last); \
+        case 1: INTERLEAVED(insn, "16b", last); \
+        case 2: INTERLEAVED(insn, "4h", last); \
+        case 3: INTERLEAVED(insn, "8h", last); \
+        case 4: INTERLEAVED(insn, "2s", last); \
+        case 5: INTERLEAVED(insn, "4s", last); \
+        case 7: INTERLEAVED(insn, "2d", last); \
+        default: return; \
+    }
+static __no_instrument void deinterleave(uint8_t (*v)[16], const void *mem, uint32_t num_regs, uint32_t elem_size, uint32_t Q) {
+    switch (num_regs) {
+        case 2: INTERLEAVED_SIZES("ld2", "1");
+        case 3: INTERLEAVED_SIZES("ld3", "2");
+        case 4: INTERLEAVED_SIZES("ld4", "3");
+    }
+}
+static __no_instrument void interleave(void *mem, uint8_t (*v)[16], uint32_t num_regs, uint32_t elem_size, uint32_t Q) {
+    switch (num_regs) {
+        case 2: INTERLEAVED_SIZES("st2", "1");
+        case 3: INTERLEAVED_SIZES("st3", "2");
+        case 4: INTERLEAVED_SIZES("st4", "3");
+    }
+}
+#else
+static __no_instrument void deinterleave(uint8_t (*v)[16], const void *mem, uint32_t num_regs, uint32_t elem_size, uint32_t Q) {
+    unsigned elem_bytes = 1u << elem_size, elems = (Q ? 16 : 8) / elem_bytes;
+    for (unsigned r = 0; r < num_regs; r++) {
+        memset(v[r], 0, 16);
+        for (unsigned e = 0; e < elems; e++)
+            memcpy(&v[r][e * elem_bytes], (const char *) mem + (e * num_regs + r) * elem_bytes, elem_bytes);
+    }
+}
+static __no_instrument void interleave(void *mem, uint8_t (*v)[16], uint32_t num_regs, uint32_t elem_size, uint32_t Q) {
+    unsigned elem_bytes = 1u << elem_size, elems = (Q ? 16 : 8) / elem_bytes;
+    for (unsigned r = 0; r < num_regs; r++)
+        for (unsigned e = 0; e < elems; e++)
+            memcpy((char *) mem + (e * num_regs + r) * elem_bytes, &v[r][e * elem_bytes], elem_bytes);
+}
+#endif
+
 // Interleaved SIMD load (LD2/LD3/LD4)
 // Reads interleaved elements from memory and deinterleaves into consecutive Vt registers.
 // num_regs: 2 (LD2), 3 (LD3), or 4 (LD4)
@@ -787,34 +834,20 @@ __no_instrument int c_stp32(struct tlb *tlb, addr_t addr, uint32_t val1, uint32_
 __no_instrument int c_simd_load_interleaved(struct cpu_state *cpu, struct tlb *tlb,
                                              addr_t addr, uint32_t rt, uint32_t num_regs,
                                              uint32_t elem_size, uint32_t Q) {
-    unsigned elem_bytes = 1u << elem_size;
-    unsigned elems_per_reg = (Q ? 16 : 8) / elem_bytes;
-    unsigned total_bytes = num_regs * elems_per_reg * elem_bytes;
-    if (total_bytes > 64 || num_regs > 4 || elem_size > 3) return -1;
+    unsigned total_bytes = num_regs * (Q ? 16 : 8);
+    if (num_regs < 2 || num_regs > 4 || elem_size > 3) return -1;
 
-    // Read all raw bytes from guest memory (bulk read via host pointer)
-    uint8_t buf[64];
+    uint8_t v[4][16], buf[64];
+    const void *mem = buf;
     if (PGOFFSET(addr) + total_bytes <= PAGE_SIZE) {
-        // Fast path: entire access fits within one page
-        char *ptr = __tlb_read_ptr(tlb, addr);
-        if (ptr == NULL) return -1;
-        memcpy(buf, ptr, total_bytes);
-    } else {
-        // Slow path: crosses page boundary
-        if (!__tlb_read_cross_page(tlb, addr, (char *)buf, total_bytes))
-            return -1;
+        mem = __tlb_read_ptr(tlb, addr);
+        if (mem == NULL) return -1;
+    } else if (!__tlb_read_cross_page(tlb, addr, (char *) buf, total_bytes)) {
+        return -1;
     }
-
-    // Deinterleave: memory has [elem0_reg0, elem0_reg1, ..., elem0_regN-1, elem1_reg0, ...]
-    for (unsigned r = 0; r < num_regs; r++) {
-        uint32_t vt = (rt + r) & 0x1f;
-        cpu->fp[vt].q = 0;
-        for (unsigned e = 0; e < elems_per_reg; e++) {
-            unsigned src_offset = (e * num_regs + r) * elem_bytes;
-            unsigned dst_offset = e * elem_bytes;
-            memcpy(&cpu->fp[vt].b[dst_offset], &buf[src_offset], elem_bytes);
-        }
-    }
+    deinterleave(v, mem, num_regs, elem_size, Q);
+    for (unsigned r = 0; r < num_regs; r++)
+        memcpy(&cpu->fp[(rt + r) & 0x1f], v[r], 16);
     return 0;
 }
 
@@ -823,29 +856,19 @@ __no_instrument int c_simd_load_interleaved(struct cpu_state *cpu, struct tlb *t
 __no_instrument int c_simd_store_interleaved(struct cpu_state *cpu, struct tlb *tlb,
                                               addr_t addr, uint32_t rt, uint32_t num_regs,
                                               uint32_t elem_size, uint32_t Q) {
-    unsigned elem_bytes = 1u << elem_size;
-    unsigned elems_per_reg = (Q ? 16 : 8) / elem_bytes;
-    unsigned total_bytes = num_regs * elems_per_reg * elem_bytes;
-    if (total_bytes > 64 || num_regs > 4 || elem_size > 3) return -1;
+    unsigned total_bytes = num_regs * (Q ? 16 : 8);
+    if (num_regs < 2 || num_regs > 4 || elem_size > 3) return -1;
 
-    // Interleave register data into buffer
-    uint8_t buf[64];
-    for (unsigned r = 0; r < num_regs; r++) {
-        uint32_t vt = (rt + r) & 0x1f;
-        for (unsigned e = 0; e < elems_per_reg; e++) {
-            unsigned dst_offset = (e * num_regs + r) * elem_bytes;
-            unsigned src_offset = e * elem_bytes;
-            memcpy(&buf[dst_offset], &cpu->fp[vt].b[src_offset], elem_bytes);
-        }
-    }
-
-    // Write all bytes to guest memory (bulk write via host pointer)
+    uint8_t v[4][16], buf[64];
+    for (unsigned r = 0; r < num_regs; r++)
+        memcpy(v[r], &cpu->fp[(rt + r) & 0x1f], 16);
     if (PGOFFSET(addr) + total_bytes <= PAGE_SIZE) {
-        char *ptr = __tlb_write_ptr(tlb, addr);
-        if (ptr == NULL) return -1;
-        memcpy(ptr, buf, total_bytes);
+        void *mem = __tlb_write_ptr(tlb, addr);
+        if (mem == NULL) return -1;
+        interleave(mem, v, num_regs, elem_size, Q);
     } else {
-        if (!__tlb_write_cross_page(tlb, addr, (char *)buf, total_bytes))
+        interleave(buf, v, num_regs, elem_size, Q);
+        if (!__tlb_write_cross_page(tlb, addr, (char *) buf, total_bytes))
             return -1;
     }
     return 0;
