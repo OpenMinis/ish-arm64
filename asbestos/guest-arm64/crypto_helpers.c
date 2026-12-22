@@ -25,14 +25,20 @@
  */
 unsigned char ish_host_sha512 = 0;
 static bool ish_host_dotprod = false;
+static uint32_t ish_host_hwcap = 0xf8;
 
-__attribute__((constructor)) static void detect_host_dotprod(void) {
+__attribute__((constructor)) static void detect_host_features(void) {
 #if defined(__APPLE__)
     int v = 0;
     size_t n = sizeof(v);
     ish_host_dotprod = sysctlbyname("hw.optional.arm.FEAT_DotProd", &v, &n, NULL, 0) == 0 && v != 0;
-#elif defined(__linux__) && defined(HWCAP_ASIMDDP)
-    ish_host_dotprod = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+    // every arm64 iPhone has the crypto instructions, but CRC32 came with A10
+    n = sizeof(v);
+    if (sysctlbyname("hw.optional.armv8_crc32", &v, &n, NULL, 0) != 0 || v == 0)
+        ish_host_hwcap &= ~(1u << 7);
+#elif defined(__linux__)
+    ish_host_hwcap = getauxval(AT_HWCAP);
+    ish_host_dotprod = (ish_host_hwcap & 1u << 20) != 0;
 #endif
 }
 
@@ -52,11 +58,13 @@ __attribute__((constructor)) static void detect_host_sha512(void) {
 #endif
 }
 
-// AT_HWCAP: the optional instructions, whose gadgets run the host's. SHA512 is
-// left out where that is a helper in C (above): the guest's own code is faster.
+// AT_HWCAP: of the optional instructions, those the host has, as the gadgets
+// run them there. (SHA512 has a helper in C, above, but the guest's own code is
+// faster.) Atomics are the host's compiler's business.
 uint32_t guest_arm64_hwcap(void) {
-    // FP ASIMD EVTSTRM AES PMULL SHA1 SHA2 CRC32 ATOMICS
-    return 0x1ff | (ish_host_dotprod ? 1u << 20 : 0) | (ish_host_sha512 ? 1u << 21 : 0);
+    // FP ASIMD EVTSTRM ATOMICS; AES PMULL SHA1 SHA2 CRC32
+    static const uint32_t always = 0x107, optional = 0xf8;
+    return always | (ish_host_hwcap & optional) | (ish_host_dotprod ? 1u << 20 : 0) | (ish_host_sha512 ? 1u << 21 : 0);
 }
 
 /* AES S-box */
