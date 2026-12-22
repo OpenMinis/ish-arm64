@@ -829,7 +829,9 @@ static bool reap_if_zombie(struct task *task, struct siginfo_ *info_out, struct 
     struct rusage_ rusage = task->group->rusage;
     if (!(options & WNOWAIT_)) {
         lock(&current->group->lock);
+        // the child's own reaped children count too
         rusage_add(&current->group->children_rusage, &rusage);
+        rusage_add(&current->group->children_rusage, &task->group->children_rusage);
         unlock(&current->group->lock);
     }
     if (rusage_out != NULL)

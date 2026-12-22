@@ -68,6 +68,17 @@ int main(void) {
     wait(NULL);
     times(&t1);
     CHECK(t1.tms_cutime + t1.tms_cstime >= 18 && t1.tms_cutime + t1.tms_cstime < 200, "%ld %ld", t1.tms_cutime, t1.tms_cstime);
+
+    // a child's own reaped children count too
+    long before = t1.tms_cutime + t1.tms_cstime;
+    if (fork() == 0) {
+        if (fork() == 0) { burn(.2); _exit(0); }
+        wait(NULL);
+        _exit(0);
+    }
+    wait(NULL);
+    times(&t1);
+    CHECK(t1.tms_cutime + t1.tms_cstime - before >= 18, "%ld after %ld", t1.tms_cutime + t1.tms_cstime, before);
     printf("%s CPU time accounting\n", bad ? "FAIL" : "PASS");
     return bad != 0;
 }
