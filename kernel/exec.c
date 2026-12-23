@@ -980,17 +980,11 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
         // page table modifications. GOMAXPROCS=2 is sufficient for most Go CLI
         // tools and eliminates nearly all multi-thread race conditions.
         { "GOMAXPROCS=2", 11, 0 },             // Limit Go thread count
-        // libuv's default worker pool is 4 threads. On iSH jitless node,
-        // short scripts never use them but pay the futex sync cost. Setting
-        // to 1 saves ~1s on `node -e 0`. Apps that genuinely need more
-        // worker threads can override via the user environment (mode=0).
-        { "UV_THREADPOOL_SIZE=1", 19, 0 },
     };
     for (size_t vi = 0; vi < sizeof(inject_envs)/sizeof(inject_envs[0]); vi++) {
 #if ISH_HVF
         if (native && (strncmp(inject_envs[vi].kv, "PYTHONMALLOC=", 13) == 0 ||
-                       strncmp(inject_envs[vi].kv, "GOMAXPROCS=", 11) == 0 ||
-                       strncmp(inject_envs[vi].kv, "UV_THREADPOOL_SIZE=", 19) == 0))
+                       strncmp(inject_envs[vi].kv, "GOMAXPROCS=", 11) == 0))
             continue;
 #endif
         char *e = envp;

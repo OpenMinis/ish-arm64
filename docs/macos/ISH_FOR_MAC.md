@@ -239,7 +239,6 @@ VM 相關的一個細節：guest 對**唯讀開啟的檔案做 `MAP_SHARED` 唯�
 | node `LD_PRELOAD=/lib/zero_free.so` | 注入 | **不注入** |
 | `PYTHONMALLOC=malloc` | 注入 | **不注入**（用 pymalloc） |
 | `GOMAXPROCS=2` | 注入 | **不注入** |
-| `UV_THREADPOOL_SIZE=1` | 注入 | **不注入** |
 | `GODEBUG=asyncpreemptoff=1` | 注入 | **保留**：Go 的非同步搶佔在 iSH 的訊號實作下會壞，JIT 模式也是（esbuild 12 次壞 2 次，§7 [G1]） |
 | `NO_COLOR=1`、`PIP_PROGRESS_BAR=off`、`PYTHONDONTWRITEBYTECODE=1` | 注入 | 保留 |
 

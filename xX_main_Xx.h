@@ -337,15 +337,11 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
             "NO_COLOR=1",                 // Disable color output
             "PYTHONMALLOC=malloc",        // Bypass pymalloc arenas
             "PYTHONDONTWRITEBYTECODE=1",  // Skip .pyc generation
-            // Reduce libuv worker pool from 4→1: short scripts never use them
-            // but pay the futex sync cost. Saves ~1s on `node -e 0`.
-            "UV_THREADPOOL_SIZE=1",
         };
         for (size_t vi = 0; vi < sizeof(inject_vars)/sizeof(inject_vars[0]); vi++) {
 #if ISH_HVF
             if (!EMULATED && (strncmp(inject_vars[vi], "GOMAXPROCS=", 11) == 0 ||
-                              strncmp(inject_vars[vi], "PYTHONMALLOC=", 13) == 0 ||
-                              strncmp(inject_vars[vi], "UV_THREADPOOL_SIZE=", 19) == 0))
+                              strncmp(inject_vars[vi], "PYTHONMALLOC=", 13) == 0))
                 continue;
 #endif
             // Check if already present (search by prefix up to '=')
