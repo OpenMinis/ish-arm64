@@ -247,6 +247,16 @@ static void db_checkpoint(struct fakefs_db *fs) {
     sqlite3_wal_checkpoint_v2(fs->checkpoint_db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
     sqlite3_mutex_leave(fs->checkpoint_lock);
 }
+static _Thread_local bool checkpoint_held, checkpoint_due;
+void db_checkpoint_hold(void) {
+    checkpoint_held = true;
+}
+void db_checkpoint_release(struct fakefs_db *fs) {
+    checkpoint_held = false;
+    if (checkpoint_due)
+        db_checkpoint(fs);
+    checkpoint_due = false;
+}
 
 void db_commit(struct fakefs_db *fs) {
     if (fs->txn == TXN_OPEN)
@@ -262,7 +272,9 @@ void db_commit(struct fakefs_db *fs) {
         }
     }
     sqlite3_mutex_leave(fs->lock);
-    if (checkpoint)
+    if (checkpoint && checkpoint_held)
+        checkpoint_due = true;
+    else if (checkpoint)
         db_checkpoint(fs);
 }
 void db_rollback(struct fakefs_db *fs) {

@@ -627,8 +627,8 @@ static struct fd_ops fakefs_fdops;
 // are done under a lock of that path's, one of PATH_LOCKS by hash, and
 // fs->lock is only taken for the change: other paths go on meanwhile, and a
 // create and a remove of the same path still come one after the other, as
-// host file and row. A rename moves the rows of everything below it, so it
-// keeps all of these out (paths_moving). Order: paths_moving, path locks,
+// host file and row. The rename of a directory moves the rows of everything
+// below it, so it keeps all of these out (paths_moving). Order: paths_moving, path locks,
 // fs->lock.
 //
 // Not for paths under a bind mount: their host calls can take minutes.
@@ -647,22 +647,46 @@ static lock_t *path_lock_of(const char *path) {
         h = (h ^ (uint8_t) *p) * 16777619u;
     return &path_locks[h % PATH_LOCKS];
 }
-static lock_t *path_lock(const char *path) {
+struct path_lock {
+    lock_t *a, *b;   // NULL: not taken
+};
+static struct path_lock path_lock2(const char *a, const char *b) {
+    struct path_lock pl = {path_lock_of(a), path_lock_of(b)};
+    if (pl.a > pl.b) {
+        lock_t *t = pl.a; pl.a = pl.b; pl.b = t;
+    }
+    if (pl.a == pl.b)
+        pl.b = NULL;
+    db_checkpoint_hold();
     pthread_rwlock_rdlock(&paths_moving);
-    lock_t *pl = path_lock_of(path);
-    lock(pl);
+    lock(pl.a);
+    if (pl.b != NULL)
+        lock(pl.b);
     return pl;
 }
-static void path_unlock(lock_t *pl) {
-    unlock(pl);
+static struct path_lock path_lock(const char *path) {
+    return path_lock2(path, path);
+}
+// keeps everybody out
+static struct path_lock path_lock_all(void) {
+    db_checkpoint_hold();
+    pthread_rwlock_wrlock(&paths_moving);
+    return (struct path_lock) {0};
+}
+static void path_unlock(struct fakefs_db *fs, struct path_lock pl) {
+    if (pl.b != NULL)
+        unlock(pl.b);
+    if (pl.a != NULL)
+        unlock(pl.a);
     pthread_rwlock_unlock(&paths_moving);
+    db_checkpoint_release(fs);
 }
 
 static struct fd *fakefs_open_(struct mount *mount, const char *path, int flags, int mode);
 static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, int mode) {
     if (!(flags & O_CREAT_) || is_under_bind_mount(path))
         return fakefs_open_(mount, path, flags, mode);
-    lock_t *pl = path_lock(path);
+    struct path_lock pl = path_lock(path);
     // opening a FIFO waits for the other end: not with the lock (mknod takes
     // it too, so what is no FIFO now does not become one)
     struct fakefs_db *fs = &mount->fakefs;
@@ -671,11 +695,11 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
     bool fifo = path_read_stat(fs, path, &ishstat, NULL) && S_ISFIFO(ishstat.mode);
     db_commit(fs);
     if (fifo) {
-        path_unlock(pl);
+        path_unlock(fs, pl);
         return fakefs_open_(mount, path, flags, mode);
     }
     struct fd *fd = fakefs_open_(mount, path, flags, mode);
-    path_unlock(pl);
+    path_unlock(fs, pl);
     return fd;
 }
 
@@ -889,14 +913,7 @@ static int fakefs_link(struct mount *mount, const char *src, const char *dst) {
     (void)src_bind; (void)dst_bind;
     // outside fs->lock (git makes a hard link per object), under the locks of
     // both paths
-    pthread_rwlock_rdlock(&paths_moving);
-    lock_t *la = path_lock_of(src), *lb = path_lock_of(dst);
-    if (la > lb) {
-        lock_t *t = la; la = lb; lb = t;
-    }
-    lock(la);
-    if (lb != la)
-        lock(lb);
+    struct path_lock pl = path_lock2(src, dst);
     int err = realfs.link(mount, src, dst);
     if (err == 0) {
         db_begin_write(fs);
@@ -907,10 +924,7 @@ static int fakefs_link(struct mount *mount, const char *src, const char *dst) {
             err = _ENOENT;
         }
     }
-    if (lb != la)
-        unlock(lb);
-    unlock(la);
-    pthread_rwlock_unlock(&paths_moving);
+    path_unlock(fs, pl);
     return err;
 }
 
@@ -1260,20 +1274,20 @@ static int fakefs_unlink(struct mount *mount, const char *path) {
      * (bind_mount_ensure_inode), so the brief gap between the two is benign. */
     if (via_bind && !removed && unlink(host_abs) < 0)
         return errno_map();
-    lock_t *pl = NULL;
+    struct path_lock pl;
     if (!via_bind) {
         pl = path_lock(path);
         int err = removed ? 0 : realfs.unlink(mount, path);
         if (err < 0) {
-            path_unlock(pl);
+            path_unlock(fs, pl);
             return err;
         }
     }
     db_begin_write(fs);
     ino_t ino = path_unlink(fs, path);
     db_commit(fs);
-    if (pl != NULL)
-        path_unlock(pl);
+    if (!via_bind)
+        path_unlock(fs, pl);
     if (via_bind)
         fakefs_record_change(path, FAKEFS_CHANGE_OP_UNLINK);
     inode_check_orphaned(mount, ino);
@@ -1323,20 +1337,20 @@ static int fakefs_rmdir(struct mount *mount, const char *path) {
     /* [T-ish-bind-host-op-unlocked] Host call first, outside fs->lock. */
     if (via_bind && rmdir(host_abs) < 0)
         return errno_map();
-    lock_t *pl = NULL;
+    struct path_lock pl;
     if (!via_bind) {
         pl = path_lock(path);
         int err = realfs.rmdir(mount, path);
         if (err < 0) {
-            path_unlock(pl);
+            path_unlock(fs, pl);
             return err;
         }
     }
     db_begin_write(fs);
     ino_t ino = path_unlink(fs, path);
     db_commit(fs);
-    if (pl != NULL)
-        path_unlock(pl);
+    if (!via_bind)
+        path_unlock(fs, pl);
     if (via_bind)
         fakefs_record_change(path, FAKEFS_CHANGE_OP_UNLINK);
     inode_check_orphaned(mount, ino);
@@ -1418,8 +1432,18 @@ static int fakefs_rename(struct mount *mount, const char *src, const char *dst) 
     /* [T-ish-bind-host-op-unlocked] Host call first, outside fs->lock. */
     if (src_bind && rename(host_src, host_dst) < 0)
         return errno_map();
-    if (!src_bind)
-        pthread_rwlock_wrlock(&paths_moving);
+    struct path_lock pl;
+    if (!src_bind) {
+        pl = path_lock2(src, dst);
+        struct ish_stat ishstat;
+        db_begin_read(fs);
+        bool is_file = path_read_stat(fs, src, &ishstat, NULL) && !S_ISDIR(ishstat.mode);
+        db_commit(fs);
+        if (!is_file) {
+            path_unlock(fs, pl);
+            pl = path_lock_all();
+        }
+    }
     db_begin_write(fs);
     // [T-ish-inode-orphan-pending] `update or replace` overwrites dst's
     // paths row, so the inode dst pointed at loses its last path. Give it
@@ -1432,7 +1456,7 @@ static int fakefs_rename(struct mount *mount, const char *src, const char *dst) 
         // two names of one file: nothing happens, and both stay
         db_rollback(fs);
         if (!src_bind)
-            pthread_rwlock_unlock(&paths_moving);
+            path_unlock(fs, pl);
         return 0;
     }
     path_rename(fs, src, dst);
@@ -1442,13 +1466,13 @@ static int fakefs_rename(struct mount *mount, const char *src, const char *dst) 
         int err = realfs.rename(mount, src, dst);
         if (err < 0) {
             db_rollback(fs);
-            pthread_rwlock_unlock(&paths_moving);
+            path_unlock(fs, pl);
             return err;
         }
     }
     db_commit(fs);
     if (!src_bind)
-        pthread_rwlock_unlock(&paths_moving);
+        path_unlock(fs, pl);
     if (src_bind)
         fakefs_record_change(dst, FAKEFS_CHANGE_OP_RENAME);
     if (replaced_ino != 0)
@@ -1475,13 +1499,15 @@ static int fakefs_symlink(struct mount *mount, const char *target, const char *l
     // name, one that no later open or stat of it could reach.
     if (link_bind && bind_mount_is_path_too_long(host_chk))
         return _ENAMETOOLONG;
-    lock_t *pl = link_bind ? NULL : path_lock(link);
+    struct path_lock pl;
+    if (!link_bind)
+        pl = path_lock(link);
     // create a file containing the target
     int fd = openat(mount->root_fd, fix_path(link), O_WRONLY | O_CREAT | O_EXCL, 0666);
     if (fd < 0) {
         int err = errno_map();
-        if (pl != NULL)
-            path_unlock(pl);
+        if (!link_bind)
+            path_unlock(fs, pl);
         return err;
     }
     ssize_t res = write(fd, target, strlen(target));
@@ -1489,8 +1515,8 @@ static int fakefs_symlink(struct mount *mount, const char *target, const char *l
     if (res < 0) {
         int err = errno_map();
         unlinkat(mount->root_fd, fix_path(link), 0);
-        if (pl != NULL)
-            path_unlock(pl);
+        if (!link_bind)
+            path_unlock(fs, pl);
         return err;
     }
 
@@ -1503,8 +1529,8 @@ static int fakefs_symlink(struct mount *mount, const char *target, const char *l
     db_begin_write(fs);
     path_create(fs, link, &ishstat);
     db_commit(fs);
-    if (pl != NULL)
-        path_unlock(pl);
+    if (!link_bind)
+        path_unlock(fs, pl);
     return 0;
 }
 
@@ -1521,11 +1547,14 @@ static int fakefs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev
         real_mode |= S_IFREG;
     else
         real_mode |= mode & S_IFMT;
-    lock_t *pl = is_under_bind_mount(path) ? NULL : path_lock(path);
+    bool under_bind = is_under_bind_mount(path);
+    struct path_lock pl;
+    if (!under_bind)
+        pl = path_lock(path);
     int err = realfs.mknod(mount, path, real_mode, 0);
     if (err < 0 && err != _EEXIST) {
-        if (pl != NULL)
-            path_unlock(pl);
+        if (!under_bind)
+            path_unlock(fs, pl);
         return err;
     }
     db_begin_write(fs);
@@ -1539,8 +1568,8 @@ static int fakefs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev
     if (path_get_inode(fs, path) == 0)
         path_create(fs, path, &stat);
     db_commit(fs);
-    if (pl != NULL)
-        path_unlock(pl);
+    if (!under_bind)
+        path_unlock(fs, pl);
     return 0;
 }
 
@@ -1973,20 +2002,20 @@ static int fakefs_mkdir(struct mount *mount, const char *path, mode_t_ mode) {
     ishstat.uid = current->euid;
     ishstat.gid = current->egid;
     ishstat.rdev = 0;
-    lock_t *pl = NULL;
+    struct path_lock pl;
     if (!via_bind) {
         pl = path_lock(path);
         int err = realfs.mkdir(mount, path, 0777);
         if (err < 0) {
-            path_unlock(pl);
+            path_unlock(fs, pl);
             return err;
         }
     }
     db_begin_write(fs);
     path_create(fs, path, &ishstat);
     db_commit(fs);
-    if (pl != NULL)
-        path_unlock(pl);
+    if (!via_bind)
+        path_unlock(fs, pl);
     if (via_bind)
         fakefs_record_change(path, FAKEFS_CHANGE_OP_WRITE);
     return 0;
