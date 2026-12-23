@@ -247,21 +247,19 @@ int f_close(fd_t f) {
     struct fdtable *table = current->files;
     lock(&table->lock);
     struct fd *fd = fdtable_get(table, f);
-    // [FEAT-261125-NETMOUNT-RW] Closing a netfs file opened for writing
-    // uploads it, which can take minutes: take it out of the table under the
-    // lock (as Linux does), then close it without the lock, so the process's
-    // other threads keep using their descriptors meanwhile.
-    if (fd != NULL && fd->mount != NULL && fd->mount->fs == &netfs) {
-        if (fd->inode != NULL)
-            file_lock_remove_owned_by(fd, table);
-        table->files[f] = NULL;
-        bit_clear(f, table->cloexec);
+    if (fd == NULL) {
         unlock(&table->lock);
-        return fd_close(fd);
+        return _EBADF;
     }
-    int err = fdtable_close(table, f);
+    // Out of the table under the lock, closed without it, as Linux does: a
+    // close can take long (a written file on a slow disk, a netfs upload),
+    // and the process's other threads use their descriptors meanwhile.
+    if (fd->inode != NULL)
+        file_lock_remove_owned_by(fd, table);
+    table->files[f] = NULL;
+    bit_clear(f, table->cloexec);
     unlock(&table->lock);
-    return err;
+    return fd_close(fd);
 }
 
 dword_t sys_close(fd_t f) {
