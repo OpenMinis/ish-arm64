@@ -1298,6 +1298,29 @@ static int proc_line(const char *path, char *buf, size_t size) {
     buf[n < 0 ? 0 : n] = '\0';
     return n < 0 ? -1 : 0;
 }
+static void test_listen_again(void) {
+    printf("\n=== listen() on a listening socket ===\n");
+    int ok = 1;
+    struct sockaddr_in any = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    // A socket listened on twice stayed in a list of ish's after its close.
+    // What then had its memory, another socket, was written to by the next
+    // listen(), and its close crashed all of ish.
+    for (int round = 0; round < 50; round++) {
+        int a = socket(AF_INET, SOCK_STREAM, 0);
+        ok &= bind(a, (struct sockaddr *) &any, sizeof(any)) == 0 && listen(a, 5) == 0 && listen(a, 10) == 0;
+        close(a);
+        int idle[8];
+        for (int i = 0; i < 8; i++)
+            idle[i] = socket(AF_INET, SOCK_STREAM, 0);
+        int b = socket(AF_INET, SOCK_STREAM, 0);
+        ok &= bind(b, (struct sockaddr *) &any, sizeof(any)) == 0 && listen(b, 5) == 0;
+        for (int i = 0; i < 8; i++)
+            close(idle[i]);
+        close(b);
+    }
+    check(ok, "is allowed, and the sockets close");
+}
+
 static void test_drop_root(void) {
     printf("\n=== giving up root ===\n");
     check(prctl(PR_CAPBSET_READ, 7, 0, 0, 0) == 1, "root has CAP_SETUID in its bounding set");
@@ -1613,6 +1636,7 @@ int main(int argc, char **argv) {
     test_mremap_move_anon();
     test_empty_path(file);
     test_smaps();
+    test_listen_again();
     test_drop_root();
     test_sys_cpu();
     test_poll_proc();

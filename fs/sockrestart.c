@@ -15,7 +15,10 @@ void sockrestart_begin_listen(struct fd *sock) {
     if (sock->ops != &socket_fdops)
         return;
     lock(&sockrestart_lock);
-    list_add(&listen_fds, &sock->sockrestart.listen);
+    // listen() again only changes the backlog; added twice, it left the list
+    // broken, for a later close to crash on
+    if (list_null(&sock->sockrestart.listen))
+        list_add(&listen_fds, &sock->sockrestart.listen);
     unlock(&sockrestart_lock);
 }
 
