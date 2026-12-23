@@ -1116,10 +1116,13 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
             // did not show up. Measured 2026-10-01 on the Mac CLI (pure AOT build, node image
             // recorded in this mode): 9 agent workloads 15.6s -> 14.0s, 13 MCP servers start
             // 10-27% faster (mcp-remote only starts in this mode).
-            // TurboFan stays on: it only compiles functions that ran hot in the interpreter, and
-            // even through the gadgets its code beats interpreting them by 3-8 times. CPU time
-            // measured 2026-12-23: a counting loop 7.2s -> 2.1s, animejs 7.9s -> 6.3s, start-up
-            // and short commands the same. Maglev on top gained nothing.
+            // TurboFan stays on: even through the gadgets its code beats interpreting by 3-8 times
+            // (a counting loop 18s -> 12s on the iPhone, 3.0s -> 2.0s with the JIT). But at V8's
+            // own threshold (500) it compiles functions that a short command never earns back:
+            // npm --version and a 0.3 s script took 13-16% longer than with --no-opt. Waiting for
+            // 100000 invocations takes that away and keeps the gain, as a hot loop is replaced
+            // while it runs. This flag, not --invocation-count-for-turbofan: node 20 refuses to
+            // start with that one. Maglev on top gained nothing. Measured 2026-12-23.
             static const char *inject_args_default[] = {
                 "--no-sparkplug",
                 "--no-maglev",
@@ -1129,6 +1132,7 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
                 "--no-concurrent-recompilation",
                 "--no-lazy-compile-dispatcher",
                 "--single-generation",
+                "--minimum-invocations-after-ic-update=100000",
             };
             // The jitless fallback is explicit: ISH_NODE_MODE=jitless in the new program's
             // environment (so it also reaches the node that npx or a shebang starts), or a
