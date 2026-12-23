@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <string.h>
 #include "debug.h"
 #include "kernel/calls.h"
@@ -289,35 +290,55 @@ void fdtable_do_cloexec(struct fdtable *table) {
 #define F_SETLKW64_ 14
 
 #define F_DUPFD_CLOEXEC_ 1030
+#define F_SETPIPE_SZ_ 1031
+#define F_GETPIPE_SZ_ 1032
+#define PIPE_CAPACITY 65536
 
 dword_t sys_dup(fd_t f) {
     STRACE("dup(%d)", f);
-    struct fd *fd = f_get(f);
+    struct fd *fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
-    fd->refcount++;
     return f_install(fd, 0);
 }
 
-dword_t sys_dup3(fd_t f, fd_t new_f, int_t flags) {
-    STRACE("dup3(%d, %d, %d)", f, new_f, flags);
-    struct fdtable *table = current->files;
-    struct fd *fd = f_get(f);
-    if (fd == NULL)
+static int do_dup3(fd_t f, fd_t new_f, int_t flags) {
+    if (new_f < 0 || (rlim_t_) new_f >= rlimit(RLIMIT_NOFILE_))
         return _EBADF;
-    int err = fdtable_expand(table, new_f);
-    if (err < 0)
+    // All under the lock, as other threads open files at the same time: they
+    // got the same number, or had the table resized under them.
+    struct fdtable *table = current->files;
+    lock(&table->lock);
+    struct fd *fd = fdtable_get(table, f);
+    int err = fd == NULL ? _EBADF : fdtable_expand(table, new_f);
+    if (err < 0) {
+        unlock(&table->lock);
         return err;
-    fd_retain(fd);
-    f_close(new_f);
-    table->files[new_f] = fd;
+    }
+    struct fd *old = table->files[new_f];
+    if (old != NULL && old->inode != NULL)
+        file_lock_remove_owned_by(old, table);
+    table->files[new_f] = fd_retain(fd);
     if (flags & O_CLOEXEC_)
         bit_set(new_f, table->cloexec);
+    else
+        bit_clear(new_f, table->cloexec);
+    unlock(&table->lock);
+    if (old != NULL)
+        fd_close(old);
     return new_f;
 }
-
+dword_t sys_dup3(fd_t f, fd_t new_f, int_t flags) {
+    STRACE("dup3(%d, %d, %d)", f, new_f, flags);
+    if (f == new_f || flags & ~O_CLOEXEC_)
+        return _EINVAL;
+    return do_dup3(f, new_f, flags);
+}
 dword_t sys_dup2(fd_t f, fd_t new_f) {
-    return sys_dup3(f, new_f, 0);
+    STRACE("dup2(%d, %d)", f, new_f);
+    if (f == new_f)
+        return f_get(f) != NULL ? new_f : _EBADF;
+    return do_dup3(f, new_f, 0);
 }
 
 int fd_getflags(struct fd *fd) {
@@ -385,26 +406,43 @@ static int flock_write_native(addr_t arg, struct flock_ *flock) {
     return user_write(arg, &native, sizeof(native)) ? _EFAULT : 0;
 }
 
+static fd_t f_dup_from(fd_t f, addr_t start, bool cloexec) {
+    if (start >= rlimit(RLIMIT_NOFILE_))
+        return _EINVAL;
+    struct fdtable *table = current->files;
+    lock(&table->lock);
+    struct fd *fd = fdtable_get(table, f);
+    fd_t new_f = fd == NULL ? _EBADF : f_install_start(fd_retain(fd), (fd_t) start);
+    if (new_f >= 0 && cloexec)
+        bit_set(new_f, table->cloexec);
+    unlock(&table->lock);
+    return new_f;
+}
+
 dword_t sys_fcntl(fd_t f, dword_t cmd, addr_t arg) {
     struct fdtable *table = current->files;
     struct fd *fd = f_get(f);
     if (fd == NULL)
         return _EBADF;
     struct flock_ flock;
-    fd_t new_f;
     int err;
     switch (cmd) {
         case F_DUPFD_:
             STRACE("fcntl(%d, F_DUPFD, %d)", f, arg);
-            fd->refcount++;
-            return f_install_start(fd, arg);
+            return f_dup_from(f, arg, false);
 
         case F_DUPFD_CLOEXEC_:
             STRACE("fcntl(%d, F_DUPFD_CLOEXEC, %d)", f, arg);
-            fd->refcount++;
-            new_f = f_install_start(fd, arg);
-            bit_set(new_f, table->cloexec);
-            return new_f;
+            return f_dup_from(f, arg, true);
+
+        // Every pipe is a host pipe, which takes this much however it is asked.
+        case F_SETPIPE_SZ_:
+            if (arg > PIPE_CAPACITY)
+                return _EPERM;
+            // fallthrough
+        case F_GETPIPE_SZ_:
+            STRACE("fcntl(%d, F_%sETPIPE_SZ, %d)", f, cmd == F_GETPIPE_SZ_ ? "G" : "S", arg);
+            return S_ISFIFO(fd->type) || S_ISFIFO(fd->stat.mode) ? PIPE_CAPACITY : _EBADF;
 
         case F_GETFD_:
             STRACE("fcntl(%d, F_GETFD)", f);

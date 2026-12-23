@@ -27,8 +27,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -1578,6 +1580,189 @@ static void test_connect_refused_again(void) {
 // getauxval() runs these to find out.
 static sigjmp_buf sve_jmp;
 static void sve_ill(int sig) { siglongjmp(sve_jmp, sig); }
+struct drain { int fd; size_t n; unsigned long sum; };
+static void *drain_thread(void *arg) {
+    struct drain *d = arg;
+    unsigned char b[3000];
+    for (ssize_t n; (n = read(d->fd, b, sizeof(b))) > 0;)
+        for (ssize_t i = 0; i < n; i++)
+            d->sum += (unsigned long) b[i] * (++d->n % 251 + 1);
+    return NULL;
+}
+static void test_transfers(void) {
+    printf("\n== sendfile, splice, copy_file_range ==\n");
+    char name[] = "/tmp/xferXXXXXX", name2[] = "/tmp/xferXXXXXX";
+    int f = mkstemp(name), g = mkstemp(name2);
+    enum { SIZE = 2 << 20 };
+    unsigned char *data = malloc(SIZE);
+    unsigned long sum = 0;
+    for (int i = 0; i < SIZE; i++) {
+        data[i] = i * 7 + (i >> 9);
+        sum += (unsigned long) data[i] * ((i + 1) % 251 + 1);
+    }
+    write(f, data, SIZE);
+    lseek(f, 0, SEEK_SET);
+
+    int s[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s);
+    fcntl(s[0], F_SETFL, O_NONBLOCK);
+    struct drain d = {.fd = s[1]};
+    pthread_t t;
+    pthread_create(&t, NULL, drain_thread, &d);
+    size_t sent = 0;
+    while (sent < SIZE) {
+        ssize_t n = syscall(SYS_sendfile, s[0], f, NULL, SIZE - sent);
+        if (n < 0 && errno == EAGAIN) {
+            struct pollfd p = {.fd = s[0], .events = POLLOUT};
+            poll(&p, 1, 5000);
+            continue;
+        }
+        if (n <= 0)
+            break;
+        sent += n;
+    }
+    close(s[0]);
+    pthread_join(t, NULL);
+    close(s[1]);
+    check(sent == SIZE && d.n == SIZE && d.sum == sum, "sendfile to a full non-blocking socket loses nothing");
+
+    lseek(f, 0, SEEK_SET);
+    ssize_t n = syscall(SYS_copy_file_range, f, NULL, g, NULL, (size_t) 1 << 32, 0);
+    check(n > 0, "copy_file_range of 4 GB is not of 0");
+    int p[2];
+    pipe(p);
+    check(syscall(SYS_copy_file_range, p[0], NULL, g, NULL, (size_t) 1, 0) < 0 && errno == EINVAL,
+            "copy_file_range from a pipe is EINVAL");
+    check(fcntl(p[0], F_GETPIPE_SZ) == 65536, "F_GETPIPE_SZ");
+    check(fcntl(f, F_GETPIPE_SZ) < 0 && errno == EBADF, "F_GETPIPE_SZ of a file is EBADF");
+    loff_t off = 100000, out = 5;
+    n = syscall(SYS_splice, f, &off, p[1], NULL, (size_t) 1 << 20, 0);
+    ssize_t m = syscall(SYS_splice, p[0], NULL, g, &out, (size_t) 1 << 20, 0);
+    unsigned char *back = malloc(65536);
+    check(n > 0 && m == n && off == 100000 + n && out == 5 + n && pread(g, back, n, 5) == n &&
+            memcmp(back, data + 100000, n) == 0, "splice file to pipe to file");
+    check(syscall(SYS_splice, p[0], NULL, g, NULL, (size_t) 10, 2 /* NONBLOCK */) < 0 && errno == EAGAIN,
+            "splice from an empty pipe, not waiting");
+    check(syscall(SYS_splice, f, NULL, p[1], &out, (size_t) 10, 0) < 0 && errno == ESPIPE, "a pipe has no offset");
+    close(p[0]);
+    close(p[1]);
+
+    off_t high = ((off_t) 4 << 30) + 4096;
+    pwrite(g, "LOW!", 4, 4096);
+    if (pwrite(g, "HIGH", 4, high) == 4) {
+        char *a = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, g, high);
+        char *b = mmap(NULL, 4096, PROT_READ, MAP_SHARED, g, high);
+        check(a != MAP_FAILED && b != MAP_FAILED && memcmp(a, "HIGH", 4) == 0 && memcmp(b, "HIGH", 4) == 0,
+                "mmap past 4 GB maps what is there");
+    }
+    check(mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, g, 100) == MAP_FAILED && errno == EINVAL, "mmap offset off a page");
+    char *a = mmap(NULL, 8192, PROT_READ, MAP_SHARED, g, 0);
+    check(msync(a + 1, 10, MS_SYNC) < 0 && errno == EINVAL && msync(a, 10, MS_SYNC) == 0, "msync wants a page");
+
+    chdir("/tmp");
+    check(truncate(name + 5, 3) == 0 && lseek(f, 0, SEEK_END) == 3, "truncate of a relative path");
+    check(chown("/tmp/not-there", -1, -1) < 0 && errno == ENOENT, "chown to nobody still needs the file");
+    check(open("/tmp/not-there/", O_CREAT | O_WRONLY, 0600) < 0 && errno == EISDIR && access("/tmp/not-there", F_OK) < 0,
+            "open(\"name/\", O_CREAT) makes no file");
+    close(f);
+    close(g);
+    unlink(name);
+    unlink(name2);
+    free(data);
+    free(back);
+}
+
+static void *dup_thread(void *arg) {
+    int me = (int) (intptr_t) arg;
+    for (int i = 0; i < 3000; i++) {
+        int p[2];
+        if (pipe(p) < 0)
+            return (void *) 1;
+        int a = fcntl(p[1], F_DUPFD_CLOEXEC, 0);
+        int b = dup3(p[0], 200 + me, O_CLOEXEC);
+        int c = dup(a);
+        char in = me * 31 + i, back = 0;
+        if (write(c, &in, 1) != 1 || read(b, &back, 1) != 1 || back != in)
+            return (void *) 1;
+        close(p[0]); close(p[1]); close(a); close(c);
+    }
+    return NULL;
+}
+static void test_dup(void) {
+    printf("\n== dup ==\n");
+    int f = open("/dev/null", O_RDONLY);
+    check(dup3(f, f, 0) < 0 && errno == EINVAL, "dup3 onto itself");
+    check(dup3(f, -1, 0) < 0 && errno == EBADF, "dup3 to -1");
+    check(dup3(f, 1 << 30, 0) < 0 && errno == EBADF, "dup3 past the limit");
+    check(fcntl(f, F_DUPFD, -1) < 0 && errno == EINVAL, "F_DUPFD from -1");
+    int g = dup3(f, 150, O_CLOEXEC);
+    check(g == 150 && fcntl(g, F_GETFD) == FD_CLOEXEC && dup3(f, 150, 0) == 150 && fcntl(150, F_GETFD) == 0,
+            "dup3 sets and clears close-on-exec");
+    close(150);
+    close(f);
+    pthread_t t[6];
+    int bad = 0;
+    for (intptr_t i = 0; i < 6; i++)
+        pthread_create(&t[i], NULL, dup_thread, (void *) i);
+    for (int i = 0; i < 6; i++) {
+        void *r;
+        pthread_join(t[i], &r);
+        bad += r != NULL;
+    }
+    check(bad == 0, "threads that dup at once get numbers of their own");
+}
+
+static void test_sched(void) {
+    printf("\n== affinity, nice, priorities, execveat ==\n");
+    unsigned long mask[16] = {1};
+    pid_t pid = fork();
+    if (pid == 0) {
+        int ok = syscall(SYS_sched_setaffinity, 0, sizeof(mask), mask) == 0;
+        mask[0] = 0;
+        ok = ok && syscall(SYS_sched_getaffinity, 0, sizeof(mask), mask) > 0 && mask[0] == 1;
+        ok = ok && setpriority(PRIO_PROCESS, 0, 7) == 0;
+        pid_t child = fork();
+        if (child == 0)
+            _exit(getpriority(PRIO_PROCESS, 0) == 7 ? 0 : 1);
+        int st = -1;
+        waitpid(child, &st, 0);
+        _exit(ok && st == 0 ? 0 : 1);
+    }
+    int st = -1;
+    waitpid(pid, &st, 0);
+    check(st == 0, "affinity and nice are kept, and inherited");
+    mask[0] = 0;
+    check(syscall(SYS_sched_setaffinity, 0, sizeof(mask), mask) < 0 && errno == EINVAL, "an empty affinity");
+    check(syscall(SYS_sched_get_priority_min, 1) == 1 && syscall(SYS_sched_get_priority_max, 1) == 99, "SCHED_FIFO has priorities");
+    check(syscall(SYS_pidfd_open, -1, 0) < 0 && errno == EINVAL, "pidfd_open(-1)");
+    int f = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    pid = fork();
+    if (pid == 0) {
+        char *argv[] = {"rs", "execveat-child", NULL}, *envp[] = {NULL};
+        syscall(SYS_execveat, f, "", argv, envp, AT_EMPTY_PATH);
+        _exit(1);
+    }
+    waitpid(pid, &st, 0);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 42, "execveat of a descriptor");
+    close(f);
+}
+
+static void test_epoll_edge(void) {
+    printf("\n== an edge reports all that is ready ==\n");
+    int s[2], ep = epoll_create1(0);
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s);
+    struct epoll_event e = {.events = EPOLLIN | EPOLLOUT | EPOLLET}, out[4];
+    epoll_ctl(ep, EPOLL_CTL_ADD, s[0], &e);
+    check(epoll_wait(ep, out, 4, 1000) == 1 && out[0].events == EPOLLOUT, "writable");
+    check(epoll_wait(ep, out, 4, 50) == 0, "once");
+    write(s[1], "x", 1);
+    check(epoll_wait(ep, out, 4, 1000) == 1 && out[0].events == (EPOLLIN | EPOLLOUT), "then readable, and still writable");
+    check(epoll_wait(ep, out, 4, 50) == 0, "once again");
+    close(ep);
+    close(s[0]);
+    close(s[1]);
+}
+
 static void test_sve_refused(void) {
     printf("\n== SVE instructions are illegal ==\n");
     if (getauxval(AT_HWCAP) & (1ul << 22)) {
@@ -1606,6 +1791,8 @@ static void test_sve_refused(void) {
 #endif
 
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "execveat-child") == 0)
+        return 42;
     // Optional extra path to check stat/fstat on, e.g. a fakefs mount point.
     const char *extra_path = argc > 1 ? argv[1] : NULL;
 
@@ -1666,6 +1853,10 @@ int main(int argc, char **argv) {
     test_proc_limits();
     test_proc_lists_processes();
     test_connect_refused_again();
+    test_transfers();
+    test_dup();
+    test_sched();
+    test_epoll_edge();
 #if defined(__aarch64__)
     test_sve_refused();
 #endif

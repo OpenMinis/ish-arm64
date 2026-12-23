@@ -428,8 +428,9 @@ static int poll_fd_ready(struct poll_fd *poll_fd) {
     // what has no poll of its own (/proc) never makes anyone wait, as on Linux
     int types = fd->ops->poll ? fd->ops->poll(fd) : POLL_READ | POLL_WRITE;
     types &= poll_fd->types | POLL_HUP | POLL_ERR;
-    if (poll_fd->types & POLL_EDGETRIGGERED)
-        types &= ~poll_fd->triggered_types;
+    // An edge reports everything that is ready, not only what is new
+    if (poll_fd->types & POLL_EDGETRIGGERED && !(types & ~poll_fd->triggered_types))
+        return 0;
     return types;
 }
 

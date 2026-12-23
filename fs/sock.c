@@ -784,7 +784,8 @@ static int sockaddr_write(addr_t sockaddr_addr, void *sockaddr, uint_t buffer_le
             // default peer name, which is the null address.
             static struct sockaddr_ unix_domain_null = {.family = PF_LOCAL_};
             sockaddr = &unix_domain_null;
-            *sockaddr_len = sizeof(unix_domain_null);
+            // the family alone: more is an abstract name made of NULs
+            *sockaddr_len = sizeof(unix_domain_null.family);
             break;
         }
         case PF_INET_:
