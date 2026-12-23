@@ -64,6 +64,7 @@ struct fdtable *fdtable_new(int size) {
     if (fdt == NULL)
         return ERR_PTR(_ENOMEM);
     fdt->refcount = 1;
+    fdt->orphans = 0;
     fdt->size = 0;
     fdt->files = NULL;
     fdt->cloexec = NULL;
@@ -79,18 +80,35 @@ struct fdtable *fdtable_new(int size) {
 static int fdtable_close(struct fdtable *table, fd_t f);
 
 // FIXME this looks like it has the classic refcount UAF
-void fdtable_release(struct fdtable *table) {
-    lock(&table->lock);
-    if (--table->refcount == 0) {
+static void fdtable_release_locked(struct fdtable *table) {
+    unsigned refs = --table->refcount;
+    if (refs == table->orphans) // nobody, or nobody alive
         for (fd_t f = 0; (unsigned) f < table->size; f++)
             fdtable_close(table, f);
-        free(table->files);
-        free(table->cloexec);
+    if (refs != 0) {
         unlock(&table->lock);
-        free(table);
-    } else {
-        unlock(&table->lock);
+        return;
     }
+    free(table->files);
+    free(table->cloexec);
+    unlock(&table->lock);
+    free(table);
+}
+void fdtable_release(struct fdtable *table) {
+    lock(&table->lock);
+    fdtable_release_locked(table);
+}
+void fdtable_release_orphan(struct fdtable *table) {
+    lock(&table->lock);
+    table->orphans--;
+    fdtable_release_locked(table);
+}
+void fdtable_orphan(struct fdtable *table) {
+    lock(&table->lock);
+    if (++table->orphans == table->refcount)
+        for (fd_t f = 0; (unsigned) f < table->size; f++)
+            fdtable_close(table, f);
+    unlock(&table->lock);
 }
 
 static int fdtable_resize(struct fdtable *table, unsigned size) {

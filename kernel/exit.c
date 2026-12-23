@@ -79,6 +79,27 @@ static struct task *find_new_parent(struct task *task) {
 
 static void waitid_decode_status(struct siginfo_ *info);
 
+// As mm in do_exit: detached under general_lock, released outside it.
+// /proc/<pid>/fd readers take general_lock to read task->files and their
+// own reference; released with no lock they read a freed or NULL table
+// (a host SIGSEGV in proc_pid_fds_readdir, 1 run in 6 of `claude -p`,
+// which scans /proc/self/fd while its children exit). Not pids_lock:
+// do_exit_group holds that while it waits for us to get through here.
+void task_release_files(struct task *task) {
+    lock(&task->general_lock);
+    struct fdtable *files = task->files;
+    struct fs_info *fs = task->fs;
+    bool orphaned = task->files_orphaned;
+    task->files = NULL;
+    task->fs = NULL;
+    task->files_orphaned = false;
+    unlock(&task->general_lock);
+    if (files != NULL)
+        (orphaned ? fdtable_release_orphan : fdtable_release)(files);
+    if (fs != NULL)
+        fs_info_release(fs);
+}
+
 noreturn void do_exit(int status) {
     if (current && sctimes_enabled())
         sctimes_task_exit(current);
@@ -167,22 +188,7 @@ noreturn void do_exit(int status) {
         // cleanup handler must NOT release again.
         current->mm_release_deferred = false;
     }
-    // As mm above: detached under general_lock, released outside it.
-    // /proc/<pid>/fd readers take general_lock to read task->files and their
-    // own reference; released with no lock they read a freed or NULL table
-    // (a host SIGSEGV in proc_pid_fds_readdir, 1 run in 6 of `claude -p`,
-    // which scans /proc/self/fd while its children exit). Not pids_lock:
-    // do_exit_group holds that while it waits for us to get through here.
-    lock(&current->general_lock);
-    struct fdtable *exit_files = current->files;
-    current->files = NULL;
-    unlock(&current->general_lock);
-    if (exit_files != NULL)
-        fdtable_release(exit_files);
-    if (current->fs != NULL) {
-        fs_info_release(current->fs);
-        current->fs = NULL;
-    }
+    task_release_files(current);
     // Close per-thread futex wakeup pipe
     if (current->futex_pipe[0] != -1) {
         close(current->futex_pipe[0]);
@@ -580,6 +586,7 @@ noreturn void do_exit_group(int status) {
             lock(&pids_lock);
             lock(&group->lock);
             int leaked = 0;
+            struct task *orphans = NULL;
             struct task *task_tmp;
             list_for_each_entry_safe(&group->threads, task, task_tmp, group_links) {
                 // [T-ish-exit-valve-progress] Never orphan a thread that is
@@ -615,18 +622,24 @@ noreturn void do_exit_group(int status) {
                     printk("[iSH][SAFETY-VALVE] tid=%d (group pid=%d) marked mm_release_deferred, mm=%p refcount=%u\n",
                            task->pid, current->pid, (void *) task->mm,
                            task->mm ? (unsigned) task->mm->refcount : 0u);
-                    if (task->files != NULL) {
-                        fdtable_release(task->files);
-                        task->files = NULL;
-                    }
-                    if (task->fs != NULL) {
-                        fs_info_release(task->fs);
-                        task->fs = NULL;
-                    }
                     leaked++;
+                    task->files_next_orphan = orphans;
+                    orphans = task;
                 }
             }
             unlock(&group->lock);
+            // Their files and fs likewise: one woke up in path_normalize() and
+            // locked the fs that had been taken from it, which was the end of
+            // all of iSH. (Not with group->lock: /proc readers take it inside
+            // general_lock. pids_lock keeps the tasks.)
+            for (task = orphans; task != NULL; task = task->files_next_orphan) {
+                lock(&task->general_lock);
+                if (task->files != NULL) {
+                    fdtable_orphan(task->files);
+                    task->files_orphaned = true;
+                }
+                unlock(&task->general_lock);
+            }
             unlock(&pids_lock);
             // [T-ish-mm-diag] Unconditional: do_exit_group runs once per
             // process, so this is at most one line per exiting process.

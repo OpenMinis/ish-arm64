@@ -769,9 +769,14 @@ static int proc_pid_cwd_readlink(struct proc_entry *entry, char *buf) {
     struct task *task = proc_get_task(entry);
     if (task == NULL)
         return _ESRCH;
-    lock(&task->fs->lock);
-    int err = generic_getpath(task->fs->pwd, buf);
-    unlock(&task->fs->lock);
+    int err = _ENOENT;   // a zombie has none
+    lock(&task->general_lock);
+    if (task->fs != NULL) {
+        lock(&task->fs->lock);
+        err = generic_getpath(task->fs->pwd, buf);
+        unlock(&task->fs->lock);
+    }
+    unlock(&task->general_lock);
     proc_put_task(task);
     return err;
 }

@@ -255,6 +255,8 @@ static void task_run_tlb_cleanup(void *arg) {
         ish_diag_event(DIAG_EV_DEFERRED_RELEASE, (int64_t) mm->refcount, 0);
         mm_release_from(mm, "cleanup_handler");
     }
+    if (self != NULL && self->files_orphaned)
+        task_release_files(self);
 #ifdef _WIN32
     reap_self();
 #endif

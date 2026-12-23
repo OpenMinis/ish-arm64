@@ -131,6 +131,10 @@ struct task {
     // (whole guest address space) from leaking forever when the thread never
     // re-enters do_exit(). Cleared once released so it never double-frees.
     bool mm_release_deferred;
+    // Set with it, under general_lock: files is an orphan's (fdtable_orphan),
+    // and this thread releases it and fs itself, as it may still use both.
+    bool files_orphaned;
+    struct task *files_next_orphan;   // do_exit_group's list of them
     // [T-ish-exit-valve-progress] Set by the thread itself on entering
     // do_exit, before it queues for pids_lock. do_exit_group's safety valve
     // reads it to tell a thread that is already exiting (merely waiting its
@@ -358,6 +362,8 @@ void ish_fork_rate_stats(uint64_t *throttled, uint64_t *bypassed, uint64_t *slee
 __attribute__((warn_unused_result))
 int task_start(struct task *task);
 int task_start_first(struct task *task, void (*first)(void *), void *arg);
+// lets go of files and fs (the task itself, when it exits)
+void task_release_files(struct task *task);
 void task_run_current(void);
 
 extern void (*exit_hook)(struct task *task, int code);

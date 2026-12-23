@@ -230,6 +230,7 @@ struct fd_ops {
 
 struct fdtable {
     atomic_uint refcount;
+    unsigned orphans;   // how many of the references are orphans' (fdtable_orphan)
     unsigned size;
     struct fd **files;
     bits_t *cloexec;
@@ -238,6 +239,11 @@ struct fdtable {
 
 struct fdtable *fdtable_new(int size);
 void fdtable_release(struct fdtable *table);
+// The holder of a reference is stuck in the host while its process is gone. It
+// keeps the table, which it may look at when it wakes up, but once only such
+// holders are left the files are closed: the other ends of pipes wait for that.
+void fdtable_orphan(struct fdtable *table);
+void fdtable_release_orphan(struct fdtable *table);
 struct fdtable *fdtable_copy(struct fdtable *table);
 void fdtable_free(struct fdtable *table);
 void fdtable_do_cloexec(struct fdtable *table);
