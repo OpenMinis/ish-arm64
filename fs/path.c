@@ -374,7 +374,9 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
                 // if there's a slash after this component, ensure that if it
                 // exists, it's a directory and that we have execute perms on it
                 struct statbuf stat;
-                int err = mount->fs->stat(mount, possible_symlink, &stat);
+                int (*look)(struct mount *, const char *, struct statbuf *) =
+                    mount->fs->stat_walk != NULL ? mount->fs->stat_walk : mount->fs->stat;
+                int err = look(mount, possible_symlink, &stat);
                 mount_release(mount);
                 if (err >= 0) {
                     if (res == _EINVAL && gen != 0)

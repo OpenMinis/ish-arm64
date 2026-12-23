@@ -171,6 +171,11 @@ struct fs_ops {
     int (*close)(struct fd *fd);
 
     int (*stat)(struct mount *mount, const char *path, struct statbuf *stat); // required
+    // Optional: stat of a directory a path only leads through, for the walk's
+    // "is it a directory, may we search it". May answer from what is
+    // remembered longer than stat would, since whatever the path ends at is
+    // looked up properly afterwards. NULL: stat is used.
+    int (*stat_walk)(struct mount *mount, const char *path, struct statbuf *stat);
     int (*fstat)(struct fd *fd, struct statbuf *stat); // required
     int (*setattr)(struct mount *mount, const char *path, struct attr attr);
     int (*fsetattr)(struct fd *fd, struct attr attr);

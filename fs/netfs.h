@@ -154,6 +154,15 @@ struct netfs_host_ops {
     // Both optional (NULL: chmod is accepted and ignored, as before).
     int (*get_mode)(uint64_t handle, const char *path, uint64_t budget_key);
     int (*set_mode)(uint64_t handle, const char *path, uint64_t budget_key, uint32_t mode);
+
+    // ---- appended: path walks (FIX-261224-02) ----
+    // stat of a directory a path leads through; same contract as stat. The
+    // host may say "a directory" from a listing it would not use for stat
+    // any more: with every level listed again, looking up one file took a
+    // round trip per level once the listings had expired. Only is_dir of
+    // the answer is relied on. Optional (NULL: stat is called).
+    int (*stat_walk)(uint64_t handle, const char *path, uint64_t call, uint64_t budget_key,
+                     struct netfs_host_attr *out);
 };
 
 // Register the callbacks (copied). Returns 0, or _EINVAL on an ABI mismatch.

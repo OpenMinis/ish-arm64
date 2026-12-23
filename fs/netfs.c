@@ -461,7 +461,7 @@ static void fill_stat(struct mount *mount, const char *path, const struct netfs_
     stat->mtime_nsec = stat->ctime_nsec = stat->atime_nsec = (dword_t) attr->mtime_nsec;
 }
 
-static int host_stat(struct mount *mount, const char *path, struct netfs_host_attr *attr) {
+static int host_stat_as(struct mount *mount, const char *path, struct netfs_host_attr *attr, bool walk) {
     if (path[0] == '\0') {
         // The mount root is answered locally: `ls -l /var/minis/mounts`
         // must never wait on a server.
@@ -476,9 +476,14 @@ static int host_stat(struct mount *mount, const char *path, struct netfs_host_at
     int err = call_begin(&c, "stat", path);
     if (err < 0)
         return err;
-    err = from_host(ops.stat(mount_data(mount)->handle, path, c.id, budget_key(), attr));
+    err = from_host((walk && ops.stat_walk != NULL ? ops.stat_walk : ops.stat)
+                    (mount_data(mount)->handle, path, c.id, budget_key(), attr));
     call_end(&c, err);
     return err;
+}
+
+static int host_stat(struct mount *mount, const char *path, struct netfs_host_attr *attr) {
+    return host_stat_as(mount, path, attr, false);
 }
 
 // MARK: - fs_ops
@@ -848,10 +853,10 @@ static bool staged_attr(struct mount *mount, const char *path, struct netfs_host
     return found;
 }
 
-static int netfs_fs_stat(struct mount *mount, const char *path, struct statbuf *stat) {
+static int stat_as(struct mount *mount, const char *path, struct statbuf *stat, bool walk) {
     settle_path(mount, path);
     struct netfs_host_attr attr;
-    int err = host_stat(mount, path, &attr);
+    int err = host_stat_as(mount, path, &attr, walk);
     // [FIX-261212-18] stat (chmod's first step, ls) of a new file another
     // descriptor is still writing: it exists for this guest already.
     if (err == _ENOENT && staged_attr(mount, path, &attr))
@@ -860,6 +865,14 @@ static int netfs_fs_stat(struct mount *mount, const char *path, struct statbuf *
         return err;
     fill_stat(mount, path, &attr, mount_writable(mount), stat);
     return 0;
+}
+
+static int netfs_fs_stat(struct mount *mount, const char *path, struct statbuf *stat) {
+    return stat_as(mount, path, stat, false);
+}
+
+static int netfs_fs_stat_walk(struct mount *mount, const char *path, struct statbuf *stat) {
+    return stat_as(mount, path, stat, true);
 }
 
 static int netfs_fs_fstat(struct fd *fd, struct statbuf *stat) {
@@ -1141,6 +1154,7 @@ const struct fs_ops netfs = {
     .mknod = netfs_fs_mknod,
     .mkdir = netfs_fs_mkdir,
     .stat = netfs_fs_stat,
+    .stat_walk = netfs_fs_stat_walk,
     .fstat = netfs_fs_fstat,
     .setattr = netfs_fs_setattr,
     .fsetattr = netfs_fs_fsetattr,
