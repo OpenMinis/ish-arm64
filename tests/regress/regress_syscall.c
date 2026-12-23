@@ -1302,6 +1302,23 @@ static int proc_line(const char *path, char *buf, size_t size) {
     buf[n < 0 ? 0 : n] = '\0';
     return n < 0 ? -1 : 0;
 }
+static void test_opendir_fifo(void) {
+    printf("\n=== O_DIRECTORY on a fifo ===\n");
+    const char *fifo = "/tmp/regress_fifo";
+    unlink(fifo);
+    int status = -1;
+    if (mkfifo(fifo, 0600) == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            alarm(5);   // it waited for a writer
+            _exit(open(fifo, O_RDONLY | O_DIRECTORY) == -1 && errno == ENOTDIR ? 0 : 1);
+        }
+        waitpid(pid, &status, 0);
+    }
+    check(status == 0, "is ENOTDIR at once");
+    unlink(fifo);
+}
+
 static void test_listen_again(void) {
     printf("\n=== listen() on a listening socket ===\n");
     int ok = 1;
@@ -1640,6 +1657,7 @@ int main(int argc, char **argv) {
     test_mremap_move_anon();
     test_empty_path(file);
     test_smaps();
+    test_opendir_fifo();
     test_listen_again();
     test_drop_root();
     test_sys_cpu();

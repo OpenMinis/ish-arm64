@@ -735,6 +735,7 @@ static struct fd *fakefs_open_(struct mount *mount, const char *path, int flags,
         if (flags & O_APPEND_) real_flags |= O_APPEND;
         if (flags & O_NONBLOCK_) real_flags |= O_NONBLOCK;
         if (flags & O_NOFOLLOW_) real_flags |= O_NOFOLLOW;
+        if (flags & O_DIRECTORY_) real_flags |= O_DIRECTORY;   // as realfs_open
         /* [T-ish-hook-mode] A hook-routed file has no meta.db row to hold
          * the guest's mode, so the host file's own bits are the mode: create
          * it with what the guest asked for (already umasked). Static bind

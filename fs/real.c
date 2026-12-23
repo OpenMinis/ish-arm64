@@ -60,11 +60,11 @@ static int open_flags_real_from_fake(int flags) {
     if (flags & O_APPEND_) real_flags |= O_APPEND;
     if (flags & O_NONBLOCK_) real_flags |= O_NONBLOCK;
     if (flags & O_NOFOLLOW_) real_flags |= O_NOFOLLOW;
-    /* O_DIRECTORY is deliberately not forwarded: generic_openat() already
-     * enforces ENOTDIR against the guest's view of the type, and Darwin's
-     * open() has no O_DIRECTORY. O_PATH/O_DIRECT have no Darwin equivalent
-     * either (F_NOCACHE is the closest to O_DIRECT and is advisory), so they
-     * stay guest-side only. */
+    // generic_openat checks the type as well, but only after the open, and
+    // that waits for the other end of a fifo: opendir() of one never returned
+    if (flags & O_DIRECTORY_) real_flags |= O_DIRECTORY;
+    /* O_PATH/O_DIRECT have no Darwin equivalent (F_NOCACHE is the closest to
+     * O_DIRECT and is advisory), so they stay guest-side only. */
     // O_PATH only names the file: opening a fifo must not wait for its other
     // end, and with O_NOFOLLOW a symlink is opened itself.
     if (flags & O_PATH_) {
