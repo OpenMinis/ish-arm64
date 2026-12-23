@@ -1162,6 +1162,7 @@ int main(int argc, char *const argv[]) {
         return err;
     }
     do_mount(&procfs, "proc", "/proc", "", 0);
+    do_mount(&sysfs, "sysfs", "/sys", "", 0);
     do_mount(&devptsfs, "devpts", "/dev/pts", "", 0);
     // Static bind mounts and the delete guard, for tests: both need the
     // fakefs root that xX_main_Xx just mounted.

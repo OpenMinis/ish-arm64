@@ -1298,6 +1298,39 @@ static int proc_line(const char *path, char *buf, size_t size) {
     buf[n < 0 ? 0 : n] = '\0';
     return n < 0 ? -1 : 0;
 }
+static void test_sys_cpu(void) {
+    printf("\n=== /sys/devices/system/cpu ===\n");
+    int first = -1, last = -1;
+    FILE *f = fopen("/sys/devices/system/cpu/possible", "r");
+    check(f && fscanf(f, "%d-%d", &first, &last) >= 1 && first == 0, "possible starts at 0");
+    if (f)
+        fclose(f);
+    if (last < 0)
+        last = first;
+    check(last + 1 == sysconf(_SC_NPROCESSORS_ONLN), "... and has as many CPUs as sysconf");
+    char path[100];
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/core_id", last);
+    int id = -1;
+    f = fopen(path, "r");
+    check(f && fscanf(f, "%d", &id) == 1 && id == last, "the last CPU's core_id");
+    if (f)
+        fclose(f);
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d", last + 1);
+    check(access(path, F_OK) == -1 && errno == ENOENT, "none after it");
+    int dirs = 0;
+    struct dirent *e;
+    DIR *d = opendir("/sys/devices/system/cpu");
+    while (d && (e = readdir(d)) != NULL)
+        dirs += strncmp(e->d_name, "cpu", 3) == 0 && e->d_name[3] >= '0' && e->d_name[3] <= '9';
+    if (d)
+        closedir(d);
+    check(dirs == last + 1, "one directory for each");
+    char cwd[200] = "";
+    check(chdir("/sys/devices/system/cpu/cpu0/topology") == 0 && getcwd(cwd, sizeof(cwd)) &&
+          strcmp(cwd, "/sys/devices/system/cpu/cpu0/topology") == 0, "getcwd in there");
+    chdir("/");
+}
+
 static void test_poll_proc(void) {
     printf("\n=== poll on a /proc file ===\n");
     // busybox's read builtin polls first, without a timeout: read x </proc/version hung
@@ -1549,6 +1582,7 @@ int main(int argc, char **argv) {
     test_mremap_move_anon();
     test_empty_path(file);
     test_smaps();
+    test_sys_cpu();
     test_poll_proc();
     test_utimens();
     test_proc_limits();

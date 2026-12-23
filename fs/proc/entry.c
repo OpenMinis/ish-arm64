@@ -76,6 +76,7 @@ bool proc_dir_read(struct proc_entry *entry, unsigned long *index, struct proc_e
             return false;
         next_entry->meta = &entry->meta->children->entries[*index];
         next_entry->pid = entry->pid;
+        next_entry->fd = entry->fd;
         (*index)++;
         return true;
     }

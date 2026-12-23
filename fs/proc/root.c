@@ -384,7 +384,7 @@ static struct proc_children proc_sys_children = PROC_CHILDREN({
 
 // what mount(2) takes and Linux knows
 static int proc_show_filesystems(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    proc_printf(buf, "nodev\tproc\nnodev\ttmpfs\nnodev\tdevpts\n");
+    proc_printf(buf, "nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevpts\n");
     return 0;
 }
 
@@ -457,3 +457,74 @@ static bool proc_root_lookup(const char *name, struct proc_entry *next_entry) {
 }
 
 struct proc_dir_entry proc_root = {NULL, S_IFDIR, .readdir = proc_root_readdir, .lookup = proc_root_lookup};
+
+// === /sys ===
+// Only what programs ask for before they size their thread pools: which CPUs
+// there are, and that each is a core of one package. PyTorch's cpuinfo, for
+// one, gives up without the lists. What is not known here (caches, clock
+// rates) is not there, as on many machines.
+static int sys_show_cpu_list(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    unsigned cpus = proc_cpu_count();
+    proc_printf(buf, cpus > 1 ? "0-%u\n" : "%u\n", cpus - 1);
+    return 0;
+}
+static int sys_show_kernel_max(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "%u\n", proc_cpu_count() - 1);
+    return 0;
+}
+static int sys_show_offline(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "\n");
+    return 0;
+}
+// (the number of the CPU is in entry->fd)
+static int sys_show_core_id(struct proc_entry *entry, struct proc_data *buf) {
+    proc_printf(buf, "%d\n", entry->fd);
+    return 0;
+}
+static int sys_show_package_id(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "0\n");
+    return 0;
+}
+
+static struct proc_children sys_cpu_topology_children = PROC_CHILDREN({
+    {"core_id", .show = sys_show_core_id},
+    {"core_siblings_list", .show = sys_show_cpu_list},
+    {"physical_package_id", .show = sys_show_package_id},
+    {"thread_siblings_list", .show = sys_show_core_id},
+});
+static struct proc_children sys_cpu_n_children = PROC_CHILDREN({
+    {"topology", S_IFDIR, .children = &sys_cpu_topology_children},
+});
+static void sys_cpu_n_getname(struct proc_entry *entry, char *buf) {
+    sprintf(buf, "cpu%d", entry->fd);
+}
+static struct proc_dir_entry sys_cpu_n = {NULL, S_IFDIR, .getname = sys_cpu_n_getname, .children = &sys_cpu_n_children};
+static struct proc_dir_entry sys_cpu_files[] = {
+    {"kernel_max", .show = sys_show_kernel_max},
+    {"offline", .show = sys_show_offline},
+    {"online", .show = sys_show_cpu_list},
+    {"possible", .show = sys_show_cpu_list},
+    {"present", .show = sys_show_cpu_list},
+};
+#define SYS_CPU_FILES (sizeof(sys_cpu_files) / sizeof(sys_cpu_files[0]))
+static bool sys_cpu_readdir(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
+    if (*index < SYS_CPU_FILES)
+        *next_entry = (struct proc_entry) {&sys_cpu_files[*index]};
+    else if (*index < SYS_CPU_FILES + proc_cpu_count())
+        *next_entry = (struct proc_entry) {&sys_cpu_n, .fd = *index - SYS_CPU_FILES};
+    else
+        return false;
+    (*index)++;
+    return true;
+}
+
+static struct proc_children sys_devices_system_children = PROC_CHILDREN({
+    {"cpu", S_IFDIR, .readdir = sys_cpu_readdir},
+});
+static struct proc_children sys_devices_children = PROC_CHILDREN({
+    {"system", S_IFDIR, .children = &sys_devices_system_children},
+});
+static struct proc_children sys_children = PROC_CHILDREN({
+    {"devices", S_IFDIR, .children = &sys_devices_children},
+});
+struct proc_dir_entry sys_root = {NULL, S_IFDIR, .children = &sys_children};

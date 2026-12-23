@@ -6,8 +6,9 @@
 #include "fs/proc.h"
 #include "fs/path.h"
 
-static int proc_lookup(const char *path, struct proc_entry *entry) {
-    entry->meta = &proc_root;
+// The same for both filesystems made of entries: /proc and /sys.
+static int proc_lookup(struct mount *mount, const char *path, struct proc_entry *entry) {
+    entry->meta = mount->fs == &sysfs ? &sys_root : &proc_root;
     char component[MAX_NAME + 1];
     int err = 0;
     while (path_next_component(&path, component, &err)) {
@@ -46,9 +47,9 @@ found:
 
 extern const struct fd_ops procfs_fdops;
 
-static struct fd *proc_open(struct mount *UNUSED(mount), const char *path, int UNUSED(flags), int UNUSED(mode)) {
+static struct fd *proc_open(struct mount *mount, const char *path, int UNUSED(flags), int UNUSED(mode)) {
     struct proc_entry entry = {0};
-    int err = proc_lookup(path, &entry);
+    int err = proc_lookup(mount, path, &entry);
     if (err < 0)
         return ERR_PTR(err);
     struct fd *fd = fd_create(&procfs_fdops);
@@ -62,7 +63,7 @@ static int proc_getpath(struct fd *fd, char *buf) {
     size_t n = 0;
     p[0] = '\0';
     struct proc_entry entry = fd->proc.entry;
-    while (entry.meta != &proc_root) {
+    while (entry.meta->parent != NULL) {   // up to the root
         char component[MAX_NAME];
         proc_entry_getname(&entry, component);
         size_t component_len = strlen(component) + 1; // plus one for the slash
@@ -76,9 +77,9 @@ static int proc_getpath(struct fd *fd, char *buf) {
     return 0;
 }
 
-static int proc_stat(struct mount *UNUSED(mount), const char *path, struct statbuf *stat) {
+static int proc_stat(struct mount *mount, const char *path, struct statbuf *stat) {
     struct proc_entry entry = {0};
-    int err = proc_lookup(path, &entry);
+    int err = proc_lookup(mount, path, &entry);
     if (err < 0)
         return err;
     int ret = proc_entry_stat(&entry, stat);
@@ -244,9 +245,9 @@ const struct fd_ops procfs_fdops = {
     .close = proc_close,
 };
 
-static ssize_t proc_readlink(struct mount *UNUSED(mount), const char *path, char *buf, size_t bufsize) {
+static ssize_t proc_readlink(struct mount *mount, const char *path, char *buf, size_t bufsize) {
     struct proc_entry entry = {0};
-    int err = proc_lookup(path, &entry);
+    int err = proc_lookup(mount, path, &entry);
     if (err < 0)
         return err;
     if (!S_ISLNK(proc_entry_mode(&entry))) {
@@ -265,9 +266,9 @@ static ssize_t proc_readlink(struct mount *UNUSED(mount), const char *path, char
     return bufsize;
 }
 
-static int proc_unlink(struct mount *UNUSED(mount), const char *path) {
+static int proc_unlink(struct mount *mount, const char *path) {
     struct proc_entry entry = {0};
-    int err = proc_lookup(path, &entry);
+    int err = proc_lookup(mount, path, &entry);
     if (err < 0)
         return err;
     err = _EPERM;
@@ -308,6 +309,16 @@ void proc_printf(struct proc_data *buf, const char *format, ...) {
 
 const struct fs_ops procfs = {
     .name = "proc", .magic = 0x9fa0,
+    .open = proc_open,
+    .getpath = proc_getpath,
+    .stat = proc_stat,
+    .fstat = proc_fstat,
+    .readlink = proc_readlink,
+    .unlink = proc_unlink,
+};
+
+const struct fs_ops sysfs = {
+    .name = "sysfs", .magic = 0x62656572,
     .open = proc_open,
     .getpath = proc_getpath,
     .stat = proc_stat,
