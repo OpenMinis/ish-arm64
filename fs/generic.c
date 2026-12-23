@@ -41,6 +41,12 @@ static bool notify_stat(struct mount *mount, const char *path, struct statbuf *s
 }
 
 struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mode) {
+    // O_PATH: a name for the file, not an open file. Linux looks at no other
+    // flag with it, asks for no permission on the file, and opens anything:
+    // a symlink itself with O_NOFOLLOW, a socket, a device nobody drives.
+    bool path_only = flags & O_PATH_;
+    if (path_only)
+        flags &= O_PATH_ | O_NOFOLLOW_ | O_DIRECTORY_ | O_CLOEXEC_;
     if (flags & O_RDWR_ && flags & O_WRONLY_)
         return ERR_PTR(_EINVAL);
 
@@ -124,17 +130,17 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     if (flags & O_RDWR_) accmode = AC_R | AC_W;
     else if (flags & O_WRONLY_) accmode = AC_W;
     else accmode = AC_R;
-    err = access_check(&stat, accmode);
+    err = path_only ? 0 : access_check(&stat, accmode);
     if (err < 0)
         goto error;
 
-    if (S_ISLNK(fd->type)) {
+    if (S_ISLNK(fd->type) && !(path_only && flags & O_NOFOLLOW_)) {
         // path_normalize should have resolved symlinks, but if it didn't,
         // return an error instead of crashing the whole app.
         err = _ELOOP;
         goto error;
     }
-    if (S_ISBLK(fd->type) || S_ISCHR(fd->type)) {
+    if ((S_ISBLK(fd->type) || S_ISCHR(fd->type)) && !path_only) {
         int type;
         if (S_ISBLK(fd->type))
             type = DEV_BLOCK;
@@ -145,7 +151,7 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
             goto error;
     }
     err = _ENXIO;
-    if (S_ISSOCK(fd->type))
+    if (S_ISSOCK(fd->type) && !path_only)
         goto error;
     err = _EISDIR;
     if (S_ISDIR(fd->type) && flags & (O_RDWR_ | O_WRONLY_))

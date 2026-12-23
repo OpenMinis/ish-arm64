@@ -121,6 +121,14 @@ dword_t sys_readlinkat(fd_t at_f, addr_t path_addr, addr_t buf_addr, dword_t buf
     struct fd *at = at_fd(at_f);
     if (at == NULL)
         return _EBADF;
+    // An empty path reads the symlink an O_PATH | O_NOFOLLOW fd is
+    if (path[0] == '\0' && at != AT_PWD) {
+        if (!S_ISLNK(at->type))
+            return _ENOENT;
+        int err = generic_getpath(at, path);
+        if (err < 0)
+            return err;
+    }
     char buf[bufsize];
     ssize_t size = generic_readlinkat(at, path, buf, bufsize);
     if (size >= 0) {

@@ -65,6 +65,20 @@ static int open_flags_real_from_fake(int flags) {
      * open() has no O_DIRECTORY. O_PATH/O_DIRECT have no Darwin equivalent
      * either (F_NOCACHE is the closest to O_DIRECT and is advisory), so they
      * stay guest-side only. */
+    // O_PATH only names the file: opening a fifo must not wait for its other
+    // end, and with O_NOFOLLOW a symlink is opened itself.
+    if (flags & O_PATH_) {
+        real_flags = O_RDONLY | O_NONBLOCK;
+        if (flags & O_NOFOLLOW_) {
+#if defined(__APPLE__)
+            real_flags |= O_SYMLINK;
+#elif defined(__linux__)
+            real_flags = O_PATH | O_NOFOLLOW;
+#else
+            real_flags |= O_NOFOLLOW;
+#endif
+        }
+    }
     return real_flags;
 }
 

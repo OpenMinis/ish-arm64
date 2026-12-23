@@ -1263,7 +1263,20 @@ static void test_empty_path(const char *file) {
           "linkat with AT_SYMLINK_FOLLOW links the target");
     check(linkat(AT_FDCWD, "/tmp/regress_sl", AT_FDCWD, "/tmp/regress_l2", 0) == 0 &&
           lstat("/tmp/regress_l2", &st) == 0 && S_ISLNK(st.st_mode), "without it, the symlink");
+    // O_PATH | O_NOFOLLOW opens the symlink itself (systemd, bubblewrap)
+    fd = open("/tmp/regress_sl", O_PATH | O_NOFOLLOW);
+    check(fd >= 0 && fstat(fd, &st) == 0 && S_ISLNK(st.st_mode), "O_PATH | O_NOFOLLOW opens a symlink");
+    char target[128] = "";
+    check(fd >= 0 && readlinkat(fd, "", target, sizeof(target)) == (ssize_t) strlen(file) && strcmp(target, file) == 0,
+          "readlinkat on it gives its target");
+    close(fd);
+    check(open("/tmp/regress_sl", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP, "without O_PATH it is ELOOP");
     unlink("/tmp/regress_sl"); unlink("/tmp/regress_l1"); unlink("/tmp/regress_l2");
+    mkfifo("/tmp/regress_ff", 0600);
+    fd = open("/tmp/regress_ff", O_PATH);
+    check(fd >= 0 && fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode), "O_PATH on a fifo does not wait");
+    close(fd);
+    unlink("/tmp/regress_ff");
 }
 
 int main(int argc, char **argv) {
