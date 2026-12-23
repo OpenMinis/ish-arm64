@@ -1,6 +1,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#ifndef _WIN32
+#include <locale.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
+#endif
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,7 +105,36 @@ static int read_data_into_fd(struct archive *archive, int fd) {
 #define read_data_into_fd archive_read_data_into_fd
 #endif
 
-bool fakefs_import(const char *archive_path, const char *fs, struct fakefsify_error *err_out, struct progress p) {
+// libarchive converts the UTF-8 names in an archive to the current locale's
+// character set. In the "C" locale a program starts in, that fails for every
+// name that is not ASCII, and the import with it (docker export writes such
+// archives). Names are bytes to us: have it convert UTF-8 to UTF-8.
+#ifndef _WIN32
+struct utf8_scope {
+    locale_t utf8, before;
+};
+static struct utf8_scope utf8_begin(void) {
+    static const char *const names[] = {"C.UTF-8", "UTF-8", "en_US.UTF-8"};
+    struct utf8_scope scope = {0};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) && scope.utf8 == (locale_t) 0; i++)
+        scope.utf8 = newlocale(LC_CTYPE_MASK, names[i], (locale_t) 0);
+    if (scope.utf8 != (locale_t) 0)
+        scope.before = uselocale(scope.utf8);   // this thread only
+    return scope;
+}
+static void utf8_end(struct utf8_scope scope) {
+    if (scope.utf8 == (locale_t) 0)
+        return;
+    uselocale(scope.before);
+    freelocale(scope.utf8);
+}
+#else
+struct utf8_scope { int unused; };
+static struct utf8_scope utf8_begin(void) { return (struct utf8_scope) {0}; }
+static void utf8_end(struct utf8_scope scope) { (void) scope; }
+#endif
+
+static bool import_archive(const char *archive_path, const char *fs, struct fakefsify_error *err_out, struct progress p) {
     int err = mkdir(fs, 0777);
     if (err < 0)
         POSIX_ERR();
@@ -291,7 +326,7 @@ bool fakefs_import(const char *archive_path, const char *fs, struct fakefsify_er
     return true;
 }
 
-bool fakefs_export(const char *fs, const char *archive_path, struct fakefsify_error *err_out, struct progress p) {
+static bool export_archive(const char *fs, const char *archive_path, struct fakefsify_error *err_out, struct progress p) {
     // open the archive
     struct archive *archive = archive_write_new();
     if (archive == NULL)
@@ -414,4 +449,18 @@ bool fakefs_export(const char *fs, const char *archive_path, struct fakefsify_er
         ARCHIVE_ERR(archive);
     archive_write_free(archive);
     return true;
+}
+
+bool fakefs_import(const char *archive_path, const char *fs, struct fakefsify_error *err_out, struct progress p) {
+    struct utf8_scope scope = utf8_begin();
+    bool ok = import_archive(archive_path, fs, err_out, p);
+    utf8_end(scope);
+    return ok;
+}
+
+bool fakefs_export(const char *fs, const char *archive_path, struct fakefsify_error *err_out, struct progress p) {
+    struct utf8_scope scope = utf8_begin();
+    bool ok = export_archive(fs, archive_path, err_out, p);
+    utf8_end(scope);
+    return ok;
 }
