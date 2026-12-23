@@ -1684,7 +1684,22 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
         fake_stat->ctime_nsec = real_stat.st_ctimespec.tv_nsec;
         err = 0;
     } else {
+        // Without fs->lock, which would keep every other lookup waiting for
+        // a slow disk. The row and the file go together if the path still is
+        // that inode afterwards; if it was replaced meanwhile, once more with
+        // the lock.
+        db_commit(fs);
         err = realfs.stat(mount, path, fake_stat);
+        db_begin_read(fs);
+        inode_t now;
+        if (path_get_inode(fs, path) != inode) {
+            if (!path_read_stat(fs, path, &ishstat, &now)) {
+                db_commit(fs);
+                return _ENOENT;
+            }
+            inode = now;
+            err = realfs.stat(mount, path, fake_stat);
+        }
         db_commit(fs);
         host_mode = fake_stat->mode;
     }
