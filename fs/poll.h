@@ -14,6 +14,7 @@ struct poll {
     struct real_poll real;
     int notify_pipe[2];
     int waiters; // if nonzero, notify_pipe exists
+    struct fd *owner; // the epoll fd this is the set of, NULL for a poll() or select()
 
     // This is used to solve the race/UaF described here: https://lwn.net/Articles/520012/
     // thread 1: calls poll_wait, real_poll_wait returns an event with a pointer to a poll_fd
@@ -55,6 +56,7 @@ struct poll_fd {
     // returned its bits are set here, and those bits are ignored on the next
     // call to poll_wait. The bits are cleared by poll_wakeup.
     int triggered_types;
+    int reported;   // the edges in the report being made, see poll_drop_reported()
     // A fired POLL_ONESHOT registration is DISABLED in place (Linux keeps
     // the registration and re-arms it on EPOLL_CTL_MOD), never unlinked from
     // inside poll_wait: unlinking there holds only poll->lock while
@@ -107,6 +109,15 @@ void poll_wakeup_later(struct fd *fd, int events);
 // Returns the number of times the callback returned 1, or negative for error.
 typedef int (*poll_callback_t)(void *context, int types, union poll_fd_info info);
 int poll_wait(struct poll *poll, poll_callback_t callback, void *context, struct timespec *timeout);
+// Epoll sets in epoll sets (or in a poll()): is anything in there ready?
+// Nothing is taken from the set: the next wait on it still gets it all.
+bool poll_any_ready(struct poll *poll);
+// fd was added to the set or its events changed: whoever waits looks again.
+void poll_member_changed(struct poll *poll, struct fd *fd);
+// How many levels of sets there are below this one, -1 if target is one of them.
+int poll_depth(struct poll *poll, struct poll *target);
+extern struct fd_ops epoll_ops;
+
 // does not lock the poll because lock ordering, you must ensure no other
 // thread will add or remove fds from this poll
 void poll_destroy(struct poll *poll);

@@ -117,6 +117,7 @@ struct poll *poll_create() {
     int err = real_poll_init(&poll->real);
     if (err < 0)
         return ERR_PTR(errno_map());
+    poll->owner = NULL;
     poll->waiters = 0;
     poll->notify_pipe[0] = -1;
     poll->notify_pipe[1] = -1;
@@ -126,8 +127,22 @@ struct poll *poll_create() {
     return poll;
 }
 
+// The host descriptor the host poll can watch for fd, -1 if there is none.
+// For an epoll fd it is its own host poll: readable when one of the host fds
+// in there is ready. (The Windows one is no descriptor: a wait on a set in a
+// set sees the host fds of the inner one when it looks again, once a second.)
+static inline int poll_host_fd(struct fd *fd) {
+    if (fd->ops->poll == realfs_poll)
+        return fd->real_fd;
+#if !HAVE_PX_POLL
+    if (fd->ops == &epoll_ops)
+        return fd->epollfd.poll->real.fd;
+#endif
+    return -1;
+}
+
 static inline bool poll_fd_is_real(struct poll_fd *pollfd) {
-    return pollfd->fd->ops->poll == realfs_poll;
+    return pollfd->fd->ops->poll == realfs_poll || poll_host_fd(pollfd->fd) != -1;
 }
 
 // does not do its own locking
@@ -197,9 +212,11 @@ static int poll_real_refresh(struct poll *poll, struct fd *fd) {
                 types |= pf->types;
         }
     }
-    if (types != 0 && !poll_fd_wants_host(fd))
+    if (fd->ops == &epoll_ops)
+        types = types & POLL_READ ? types & (POLL_READ | POLL_EDGETRIGGERED) : 0;   // all an epoll fd ever is
+    else if (types != 0 && !poll_fd_wants_host(fd))
         types = 0;
-    return real_poll_update(&poll->real, fd->real_fd, types, first);
+    return real_poll_update(&poll->real, poll_host_fd(fd), types, first);
 }
 
 // See comment on pollfd_freelist for context
@@ -244,6 +261,7 @@ int poll_add_fd(struct poll *poll, struct fd *fd, int fd_no, int types, union po
     poll_fd->types = types;
     poll_fd->info = info;
     poll_fd->triggered_types = 0;
+    poll_fd->reported = 0;
     poll_fd->oneshot_fired = false;
 
     // Link first, then refresh the (shared) host registration to the union of
@@ -337,7 +355,7 @@ void poll_cleanup_fd(struct fd *fd) {
     list_for_each_entry_safe(&fd->poll_fds, poll_fd, tmp, polls) {
         lock(&poll_fd->poll->lock);
         if (poll_fd_is_real(poll_fd))
-            real_poll_update(&poll_fd->poll->real, fd->real_fd, 0, poll_fd);
+            real_poll_update(&poll_fd->poll->real, poll_host_fd(fd), 0, poll_fd);
         list_remove(&poll_fd->polls);
         list_remove(&poll_fd->fds);
         // [T-ish-poll-member-race] poll_fd_free() links it onto the poll's
@@ -394,8 +412,113 @@ void poll_wakeup(struct fd *fd, int events) {
             write(poll->notify_pipe[1], "", 1);
         unlock(&poll->lock);
         // oneshot?
+        // An epoll set can be in other sets. fd->poll_lock keeps it alive:
+        // it cannot be destroyed with poll_fd still in it.
+        if (poll->owner != NULL)
+            poll_wakeup(poll->owner, POLL_READ);
     }
     unlock(&fd->poll_lock);
+}
+
+// What a member of the set has to report now. poll->lock must be held.
+static int poll_fd_ready(struct poll_fd *poll_fd) {
+    if (poll_fd->oneshot_fired)
+        return 0;
+    struct fd *fd = poll_fd->fd;
+    int types = fd->ops->poll ? fd->ops->poll(fd) : 0;
+    types &= poll_fd->types | POLL_HUP | POLL_ERR;
+    if (poll_fd->types & POLL_EDGETRIGGERED)
+        types &= ~poll_fd->triggered_types;
+    return types;
+}
+
+// Events from the host: new edges for the edge-triggered members.
+static void poll_host_events(struct real_poll_event *e, int n) {
+    for (int i = 0; i < n; i++) {
+        struct poll_fd *poll_fd = rpe_data(&e[i]);
+        if (poll_fd != NULL && poll_fd->poll != NULL && poll_fd->types & POLL_EDGETRIGGERED)
+            poll_fd->triggered_types &= ~rpe_events(&e[i]);
+    }
+}
+
+// Take the queued host events after a scan that reported edges. One of an fd
+// in this report (poll_fd->reported) is part of it: the caller has not
+// returned to read anything yet. Any other is a new edge.
+static void poll_drop_reported(struct poll *poll) {
+    struct real_poll_event e[16];
+    struct timespec zero = {0};
+    int n = real_poll_wait(&poll->real, e, sizeof(e) / sizeof(e[0]), &zero);
+    for (int i = 0; i < n; i++) {
+        struct poll_fd *poll_fd = rpe_data(&e[i]);
+        if (poll_fd != NULL && poll_fd->poll != NULL && poll_fd->types & POLL_EDGETRIGGERED)
+            poll_fd->triggered_types &= ~(rpe_events(&e[i]) & ~poll_fd->reported);
+    }
+    if (n > 0 && poll->waiters > 1)   // perhaps one of them was for another waiter
+        write(poll->notify_pipe[1], "", 1);
+    struct poll_fd *poll_fd;
+    list_for_each_entry(&poll->poll_fds, poll_fd, fds)
+        poll_fd->reported = 0;
+}
+
+// Lock order for a set in a set: the outer one's lock, then the inner one's.
+bool poll_any_ready(struct poll *poll) {
+    bool ready = false;
+    lock(&poll->lock);
+    for (int pass = 0; !ready; pass++) {
+        struct poll_fd *poll_fd;
+        list_for_each_entry(&poll->poll_fds, poll_fd, fds) {
+            if (poll_fd_ready(poll_fd)) {
+                ready = true;
+                break;
+            }
+        }
+        if (ready || pass == 1)
+            break;
+        // Take the host's events, which nobody else may do: edges are in
+        // there, and events that are over keep the host poll readable, so
+        // that the outer wait would not sleep.
+        struct real_poll_event e[4];
+        struct timespec zero = {0};
+        int n = real_poll_wait(&poll->real, e, sizeof(e) / sizeof(e[0]), &zero);
+        if (n <= 0)
+            break;
+        poll_host_events(e, n);
+        if (poll->notify_pipe[1] != -1)   // one of them may have been for a waiter
+            write(poll->notify_pipe[1], "", 1);
+    }
+    unlock(&poll->lock);
+    return ready;
+}
+
+void poll_member_changed(struct poll *poll, struct fd *fd) {
+    if (poll_host_fd(fd) == -1) {
+        lock(&poll->lock);
+        if (poll->notify_pipe[1] != -1)
+            write(poll->notify_pipe[1], "", 1);
+        unlock(&poll->lock);
+    }
+    if (poll->owner != NULL)
+        poll_wakeup(poll->owner, POLL_READ);
+}
+
+int poll_depth(struct poll *poll, struct poll *target) {
+    int depth = 0;
+    lock(&poll->lock);
+    struct poll_fd *poll_fd;
+    list_for_each_entry(&poll->poll_fds, poll_fd, fds) {
+        if (poll_fd->fd->ops != &epoll_ops)
+            continue;
+        struct poll *inner = poll_fd->fd->epollfd.poll;
+        int d = inner == target ? -1 : poll_depth(inner, target);
+        if (d < 0) {
+            depth = -1;
+            break;
+        }
+        if (d + 1 > depth)
+            depth = d + 1;
+    }
+    unlock(&poll->lock);
+    return depth;
 }
 
 // The queue of poll_wakeup_later(), with a reference to every fd in it. The lock
@@ -557,20 +680,21 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
     while (true) {
         // check if any fds are ready
         struct poll_fd *poll_fd, *tmp;
+        bool edges = false;
         list_for_each_entry_safe(&poll_->poll_fds, poll_fd, tmp, fds) {
-            if (poll_fd->oneshot_fired)
-                continue;
             struct fd *fd = poll_fd->fd;
-            int poll_types = 0;
-            if (fd->ops->poll)
-                poll_types = fd->ops->poll(fd);
-            poll_types &= poll_fd->types | POLL_HUP | POLL_ERR;
-            if (poll_fd->types & POLL_EDGETRIGGERED) {
-                poll_types &= ~poll_fd->triggered_types;
-            }
+            int poll_types = poll_fd_ready(poll_fd);
             if (poll_types) {
-                if (callback(context, poll_types, poll_fd->info) == 1)
-                    res++;
+                // No room for it: it stays pending for the next wait. Marked as
+                // fired all the same, an edge or a oneshot was lost when more
+                // fds were ready than maxevents.
+                if (callback(context, poll_types, poll_fd->info) != 1)
+                    continue;
+                res++;
+                if (!woke && poll_fd->types & POLL_EDGETRIGGERED && poll_fd_is_real(poll_fd)) {
+                    poll_fd->reported = poll_types;
+                    edges = true;
+                }
 
                 // The real poll does not actually get the FDs set as oneshot.
                 // But this loop is done while holding the lock, so only one
@@ -598,6 +722,10 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
                 }
             }
         }
+        // The host has the same edges queued, unless it just gave them: they
+        // are reported now, and would be once more by the next wait.
+        if (edges)
+            poll_drop_reported(poll_);
         if (res > 0)
             break;
 
@@ -790,13 +918,7 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
         }
 
         // dead with any edge-triggered notifications
-        for (int i = 0; i < err; i++) {
-            struct poll_fd *triggered_poll_fd = rpe_data(&e[i]);
-            if (triggered_poll_fd != NULL && triggered_poll_fd->poll != NULL &&
-                    triggered_poll_fd->types & POLL_EDGETRIGGERED) {
-                triggered_poll_fd->triggered_types &= ~rpe_events(&e[i]);
-            }
-        }
+        poll_host_events(e, err);
 
         woke = true;
         last_n = err < 4 ? err : 4;

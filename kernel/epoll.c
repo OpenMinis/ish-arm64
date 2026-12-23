@@ -2,7 +2,7 @@
 #include "kernel/calls.h"
 #include "fs/poll.h"
 
-static struct fd_ops epoll_ops;
+struct fd_ops epoll_ops;
 
 fd_t sys_epoll_create(int_t flags) {
     STRACE("epoll_create(%#x)", flags);
@@ -16,6 +16,7 @@ fd_t sys_epoll_create(int_t flags) {
     if (IS_ERR(poll))
         return PTR_ERR(poll);
     fd->epollfd.poll = poll;
+    poll->owner = fd;
     return f_install(fd, flags);
 }
 fd_t sys_epoll_create0() {
@@ -39,6 +40,7 @@ __attribute__((packed))
 #define EPOLL_CTL_MOD_ 3
 #define EPOLLET_ (1 << 31)
 #define EPOLLONESHOT_ (1 << 30)
+#define EPOLL_MAX_NESTS 4
 
 static int epoll_ctl_held(struct fd *epoll, int_t op, struct fd *fd, fd_t f, addr_t event_addr);
 
@@ -74,6 +76,9 @@ static int epoll_ctl_held(struct fd *epoll, int_t op, struct fd *fd, fd_t f, add
     if (op == EPOLL_CTL_ADD_ && (S_ISREG(fd->type) || S_ISDIR(fd->type)))
         return _EPERM;
 
+    if (fd == epoll)
+        return _EINVAL;
+
     if (op == EPOLL_CTL_DEL_)
         return poll_del_fd(epoll->epollfd.poll, fd, f);
 
@@ -82,13 +87,32 @@ static int epoll_ctl_held(struct fd *epoll, int_t op, struct fd *fd, fd_t f, add
         return _EFAULT;
     STRACE(" {events: %#x, data: %#x}", event.events, event.data);
 
-    if (op == EPOLL_CTL_ADD_) {
-        if (poll_has_fd(epoll->epollfd.poll, fd, f))
+    struct poll *poll = epoll->epollfd.poll;
+    union poll_fd_info info = (union poll_fd_info) event.data;
+    int err;
+    if (op == EPOLL_CTL_ADD_ && fd->ops == &epoll_ops) {
+        // A set in a set. No loops, and not too deep, as on Linux. One such
+        // add at a time, or two of them could close a loop together.
+        static pthread_mutex_t nest_lock = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&nest_lock);
+        int depth = poll_depth(fd->epollfd.poll, poll);
+        if (depth < 0 || depth >= EPOLL_MAX_NESTS)
+            err = _ELOOP;
+        else if (poll_has_fd(poll, fd, f))
+            err = _EEXIST;
+        else
+            err = poll_add_fd(poll, fd, f, event.events, info);
+        pthread_mutex_unlock(&nest_lock);
+    } else if (op == EPOLL_CTL_ADD_) {
+        if (poll_has_fd(poll, fd, f))
             return _EEXIST;
-        return poll_add_fd(epoll->epollfd.poll, fd, f, event.events, (union poll_fd_info) event.data);
+        err = poll_add_fd(poll, fd, f, event.events, info);
     } else {
-        return poll_mod_fd(epoll->epollfd.poll, fd, f, event.events, (union poll_fd_info) event.data);
+        err = poll_mod_fd(poll, fd, f, event.events, info);
     }
+    if (err >= 0)
+        poll_member_changed(poll, fd);
+    return err;
 }
 
 struct epoll_context {
@@ -182,6 +206,11 @@ static int epoll_close(struct fd *fd) {
     return 0;
 }
 
-static struct fd_ops epoll_ops = {
+static int epoll_poll(struct fd *fd) {
+    return poll_any_ready(fd->epollfd.poll) ? POLL_READ : 0;
+}
+
+struct fd_ops epoll_ops = {
+    .poll = epoll_poll,
     .close = epoll_close,
 };

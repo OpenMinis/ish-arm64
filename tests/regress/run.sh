@@ -735,6 +735,18 @@ else
     echo "failed to build regress_simd_gb7" >&2
     status=1
 fi
+# Epoll sets in epoll sets, and edges that are neither lost nor doubled.
+echo
+echo "########## nested epoll ##########"
+if "$CC_GUEST" -static -O1 -w -pthread -o "$GUEST_ROOT/tmp/regress_epoll_nested" tests/regress/regress_epoll_nested.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_epoll_nested 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || status=1
+    rm -f "$GUEST_ROOT/tmp/regress_epoll_nested"
+else
+    echo "failed to build regress_epoll_nested" >&2
+    status=1
+fi
 # A fault past a branch of its block: the pc and registers of the signal.
 echo
 echo "########## pc of a fault ##########"
