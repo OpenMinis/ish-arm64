@@ -954,6 +954,12 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
     } while (sockrestart_should_restart_listen_wait() && errno == EINTR);
     if (client < 0)
         return errno_map();
+    // Darwin hands the listener's O_NONBLOCK to the accepted socket; Linux
+    // does not. It also made the token read below give up before the token
+    // had come, and the guest then got those 8 bytes ahead of its data.
+    int client_flags = fcntl(client, F_GETFL);
+    if (client_flags >= 0 && (client_flags & O_NONBLOCK))
+        fcntl(client, F_SETFL, client_flags & ~O_NONBLOCK);
 
     if (sockaddr_addr != 0) {
         // [T-ish-host-fd-double-close] Neither failure may leak the accepted
@@ -984,7 +990,10 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
         // token and joins unix_pending_connects under one hold of the lock,
         // so once the token is here the lock finds it listed.
         uint64_t token;
-        ssize_t res = read(client, &token, sizeof(token));
+        ssize_t res;
+        do {
+            res = read(client, &token, sizeof(token));
+        } while (res < 0 && errno == EINTR);
         lock(&peer_lock);
         struct fd *client_fd = f_get(client_f);
         fill_cred(&client_fd->socket.unix_cred);

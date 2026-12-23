@@ -1115,8 +1115,9 @@ static void test_unix_nonblock_connect(void) {
     char msg[148];
     for (unsigned i = 0; i < sizeof(msg); i++)
         msg[i] = (char) ('A' + i % 26);
-    int all_ok = 1, connected = 1;
-    for (int round = 0; round < 8; round++) {
+    int all_ok = 1, connected = 1, inherited = 0;
+    // On macOS about 1 in 200 got the pairing token ahead of the data.
+    for (int round = 0; round < 400; round++) {
         pid_t c = fork();
         if (c == 0) {
             int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -1133,7 +1134,9 @@ static void test_unix_nonblock_connect(void) {
         FD_SET(s, &r);
         struct timeval tv = {5, 0};
         select(s + 1, &r, NULL, NULL, &tv);
-        int fd = accept4(s, NULL, NULL, SOCK_NONBLOCK);
+        int fd = round % 2 ? accept(s, NULL, NULL) : accept4(s, NULL, NULL, SOCK_NONBLOCK);
+        if (round % 2 && fd >= 0 && (fcntl(fd, F_GETFL) & O_NONBLOCK))
+            inherited = 1;
         char buf[512];
         size_t got = 0;
         for (int k = 0; fd >= 0 && k < 50 && got < sizeof(msg); k++) {
@@ -1157,7 +1160,8 @@ static void test_unix_nonblock_connect(void) {
             close(fd);
     }
     check(connected, "connect() on a nonblocking unix socket succeeds at once");
-    check(all_ok, "the server gets every byte, 8 rounds");
+    check(all_ok, "the server gets every byte and nothing else, 400 rounds");
+    check(!inherited, "accept() does not hand on the listener's O_NONBLOCK");
     close(s);
     unlink(path);
 }
