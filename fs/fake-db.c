@@ -583,13 +583,12 @@ int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
         "pragma cache_size=-65536",     // 64 MB in-process page cache
         "pragma synchronous=NORMAL",
         "pragma temp_store=MEMORY",
-#ifdef _WIN32
         // a checkpoint (and its syncs) every 10000 pages of WAL rather than
-        // 1000: creating many files (an untar, a clone) synced every second
-        // or so on Windows. Commits are as durable as before; the WAL is
-        // checkpointed when the last connection closes anyway.
+        // 1000: creating or removing many files (an untar, npm install, rm -r
+        // of node_modules) synced all the time, and spent most of its time
+        // there. Commits are as durable as before; the WAL is checkpointed
+        // when the last connection closes anyway.
         "pragma wal_autocheckpoint=10000",
-#endif
     };
     for (size_t ti = 0; ti < sizeof(tuning)/sizeof(tuning[0]); ti++) {
         // Tuning pragmas are best-effort: a failure here only loses a perf knob,
