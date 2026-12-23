@@ -637,12 +637,63 @@ static int mremap_map_file(struct data *data, page_t start, pages_t pages, uint6
     return 0;
 }
 
-static addr_t do_mremap(addr_t addr, pages_t old_pages, pages_t new_pages, dword_t flags) {
+// Whether the pages of a private anonymous mapping can be moved by copying:
+// all there, with one protection, and readable here (a PROT_NONE one may hold
+// data the host does not let us read either).
+static bool mremap_can_copy(struct mem *mem, page_t start, pages_t pages) {
+    unsigned first = mem_pt(mem, start)->flags;
+    if (!(first & P_ANONYMOUS) || (first & (P_SHARED | P_GROWSDOWN)) || !(first & (P_READ | P_WRITE)))
+        return false;
+    for (page_t page = start; page < start + pages; page++) {
+        unsigned flags = mem_pt(mem, page)->flags;
+        if ((flags ^ first) & (P_RWX | P_ANONYMOUS | P_SHARED | P_GROWSDOWN) || flags & P_LAZY)
+            return false;
+    }
+    return true;
+}
+
+// Move a private anonymous mapping to the hole at `to`. The contents are
+// copied, except for pages of zeros: the new ones are that already, and
+// writing them would give them memory they may not have had.
+static int mremap_move_anon(struct mem *mem, page_t start, pages_t old_pages, page_t to, pages_t new_pages) {
+    unsigned prot = mem_pt(mem, start)->flags & P_RWX;
+#if ANON_MMAP_LIMIT_PAGES > 0
+    if (!anon_pages_reserve((long) new_pages))
+        return _ENOMEM;
+#endif
+    int err = pt_map_nothing(mem, to, new_pages, prot | P_READ | P_WRITE);
+    if (err < 0) {
+#if ANON_MMAP_LIMIT_PAGES > 0
+        anon_pages_unreserve((long) new_pages);
+#endif
+        return err;
+    }
+    pages_t copied = old_pages < new_pages ? old_pages : new_pages;
+    for (pages_t i = 0; i < copied; i++) {
+        struct pt_entry *from = mem_pt(mem, start + i), *dest = mem_pt(mem, to + i);
+        const char *src = (char *) from->data->data + from->offset;
+        if (src[0] == 0 && memcmp(src, src + 1, PAGE_SIZE - 1) == 0)
+            continue;
+        memcpy((char *) dest->data->data + dest->offset, src, PAGE_SIZE);
+    }
+    if (prot != (prot | P_READ | P_WRITE)) {
+        err = pt_set_flags(mem, to, new_pages, prot);
+        if (err < 0) {
+            pt_unmap_always(mem, to, new_pages);
+            return err;
+        }
+    }
+    pt_unmap_always(mem, start, old_pages);
+    return 0;
+}
+
+static addr_t do_mremap(addr_t addr, pages_t old_pages, pages_t new_pages, dword_t flags, addr_t new_addr) {
     struct mem *mem = current->mem;
     page_t start = PAGE(addr);
+    bool fixed = flags & MREMAP_FIXED_;
 
     // shrinking always works
-    if (new_pages <= old_pages) {
+    if (new_pages <= old_pages && !fixed) {
         if (new_pages < old_pages && pt_unmap(mem, start + new_pages, old_pages - new_pages) < 0)
             return _EFAULT;
         return addr;
@@ -658,14 +709,22 @@ static addr_t do_mremap(addr_t addr, pages_t old_pages, pages_t new_pages, dword
     dword_t pt_flags = entry->flags & ~P_COW;
     page_t extra_start = start + old_pages;
     pages_t extra_pages = new_pages - old_pages;
-    bool room = pt_is_hole(mem, extra_start, extra_pages);
+    bool room = !fixed && pt_is_hole(mem, extra_start, extra_pages);
 
     if (pt_flags & P_ANONYMOUS) {
-        // Not moved: malloc() and the like then copy it themselves
-        if (!room)
+        if (room) {
+            int err = pt_map_nothing(mem, extra_start, extra_pages, pt_flags);
+            return err < 0 ? (addr_t) err : addr;
+        }
+        if (!(flags & MREMAP_MAYMOVE_) || !mremap_can_copy(mem, start, old_pages))
             return _ENOMEM;
-        int err = pt_map_nothing(mem, extra_start, extra_pages, pt_flags);
-        return err < 0 ? (addr_t) err : addr;
+        page_t to = PAGE(new_addr);
+        if (fixed)
+            pt_unmap_always(mem, to, new_pages);
+        else if ((to = pt_find_hole(mem, new_pages)) == BAD_PAGE)
+            return _ENOMEM;
+        int err = mremap_move_anon(mem, start, old_pages, to, new_pages);
+        return err < 0 ? (addr_t) err : to << PAGE_BITS;
     }
 
     // A private file mapping may hold changes of its own; not handled
@@ -683,8 +742,10 @@ static addr_t do_mremap(addr_t addr, pages_t old_pages, pages_t new_pages, dword
     if (!(flags & MREMAP_MAYMOVE_))
         return _ENOMEM;
     // Shared: both places show the same file, so moving is mapping it anew
-    page_t to = pt_find_hole(mem, new_pages);
-    if (to == BAD_PAGE)
+    page_t to = PAGE(new_addr);
+    if (fixed)
+        pt_unmap_always(mem, to, new_pages);
+    else if ((to = pt_find_hole(mem, new_pages)) == BAD_PAGE)
         return _ENOMEM;
     int err = mremap_map_file(data, to, new_pages, offset, prot);
     if (err < 0)
@@ -693,21 +754,25 @@ static addr_t do_mremap(addr_t addr, pages_t old_pages, pages_t new_pages, dword
     return to << PAGE_BITS;
 }
 
-addr_t sys_mremap(addr_t addr, addr_t old_len, addr_t new_len, dword_t flags) {
-    STRACE("mremap(%#llx, %#llx, %#llx, %d)", (unsigned long long) addr,
-           (unsigned long long) old_len, (unsigned long long) new_len, flags);
+addr_t sys_mremap(addr_t addr, addr_t old_len, addr_t new_len, dword_t flags, addr_t new_addr) {
+    STRACE("mremap(%#llx, %#llx, %#llx, %d, %#llx)", (unsigned long long) addr,
+           (unsigned long long) old_len, (unsigned long long) new_len, flags, (unsigned long long) new_addr);
     if (PGOFFSET(addr) != 0 || new_len == 0)
         return _EINVAL;
     if (flags & ~(MREMAP_MAYMOVE_ | MREMAP_FIXED_))
         return _EINVAL;
-    if (flags & MREMAP_FIXED_) {
-        FIXME("missing MREMAP_FIXED");
-        return _EINVAL;
-    }
     pages_t old_pages = PAGE(old_len) + (PGOFFSET(old_len) != 0);
     pages_t new_pages = PAGE(new_len) + (PGOFFSET(new_len) != 0);
+    if (flags & MREMAP_FIXED_) {
+        // the two places may not overlap
+        page_t from = PAGE(addr), to = PAGE(new_addr);
+        if (!(flags & MREMAP_MAYMOVE_) || PGOFFSET(new_addr) != 0 || to == 0 ||
+                to >= MEM_PAGES || new_pages > MEM_PAGES - to ||
+                (from < to + new_pages && to < from + old_pages))
+            return _EINVAL;
+    }
     write_wrlock(&current->mem->lock);
-    addr_t res = do_mremap(addr, old_pages, new_pages, flags);
+    addr_t res = do_mremap(addr, old_pages, new_pages, flags, new_addr);
     write_wrunlock(&current->mem->lock);
     return res;
 }

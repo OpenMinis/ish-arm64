@@ -63,13 +63,13 @@ addr_t sys_mmap64(addr_t addr, addr_t len, dword_t prot, dword_t flags, fd_t fd_
 #endif
 int_t sys_munmap(addr_t addr, addr_t len);
 int_t sys_mprotect(addr_t addr, addr_t len, int_t prot);
-addr_t sys_mremap(addr_t addr, addr_t old_len, addr_t new_len, dword_t flags);
+addr_t sys_mremap(addr_t addr, addr_t old_len, addr_t new_len, dword_t flags, addr_t new_addr);
 dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice);
 dword_t sys_mbind(addr_t addr, dword_t len, int_t mode, addr_t nodemask, dword_t maxnode, uint_t flags);
 int_t sys_mlock(addr_t addr, dword_t len);
 int_t sys_msync(addr_t addr, dword_t len, int_t flags);
 int_t sys_membarrier(int_t cmd, uint_t flags, int_t cpu_id);
-dword_t sys_mincore(addr_t addr, dword_t length, addr_t vec_addr);
+dword_t sys_mincore(addr_t addr, addr_t length, addr_t vec_addr);
 
 #ifdef GUEST_64BIT
 // ARM64-specific memory management syscalls
@@ -156,7 +156,7 @@ fd_t sys_open(addr_t path_addr, dword_t flags, mode_t_ mode);
 fd_t sys_openat(fd_t at, addr_t path_addr, dword_t flags, mode_t_ mode);
 dword_t sys_close(fd_t fd);
 dword_t sys_link(addr_t src_addr, addr_t dst_addr);
-dword_t sys_linkat(fd_t src_at_f, addr_t src_addr, fd_t dst_at_f, addr_t dst_addr);
+dword_t sys_linkat(fd_t src_at_f, addr_t src_addr, fd_t dst_at_f, addr_t dst_addr, dword_t flags);
 dword_t sys_unlink(addr_t path_addr);
 dword_t sys_unlinkat(fd_t at_f, addr_t path_addr, int_t flags);
 dword_t sys_rmdir(addr_t path_addr);
@@ -169,6 +169,7 @@ dword_t sys_mknod(addr_t path_addr, mode_t_ mode, dev_t_ dev);
 dword_t sys_mknodat(fd_t at_f, addr_t path_addr, mode_t_ mode, dev_t_ dev);
 dword_t sys_access(addr_t path_addr, dword_t mode);
 dword_t sys_faccessat(fd_t at_f, addr_t path, mode_t_ mode, dword_t flags);
+dword_t sys_faccessat_noflags(fd_t at_f, addr_t path, mode_t_ mode);
 dword_t sys_readlink(addr_t path, addr_t buf, dword_t bufsize);
 dword_t sys_readlinkat(fd_t at_f, addr_t path, addr_t buf, dword_t bufsize);
 int_t sys_getdents(fd_t f, addr_t dirents, dword_t count);

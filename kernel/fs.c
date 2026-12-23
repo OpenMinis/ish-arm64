@@ -52,10 +52,20 @@ int access_check(struct statbuf *stat, int check) {
 dword_t sys_access(addr_t path_addr, dword_t mode) {
     return sys_faccessat(AT_FDCWD_, path_addr, mode, 0);
 }
+
+// [T-ish-empty-path] AT_EMPTY_PATH: an empty path means the fd itself (the
+// current directory for AT_FDCWD). "." says the same to the path functions,
+// which resolve it to the fd's own path, be it a file or a directory.
+static void empty_path_is_fd(char *path, dword_t flags) {
+    if (flags & AT_EMPTY_PATH_ && path[0] == '\0')
+        strcpy(path, ".");
+}
+
 dword_t sys_faccessat(fd_t at_f, addr_t path_addr, mode_t_ mode, dword_t flags) {
     char path[MAX_PATH];
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
+    empty_path_is_fd(path, flags);
     struct fd *at = at_fd(at_f);
     if (at == NULL)
         return _EBADF;
@@ -72,6 +82,11 @@ dword_t sys_faccessat(fd_t at_f, addr_t path_addr, mode_t_ mode, dword_t flags) 
     current->euid = uid_tmp;
     current->egid = gid_tmp;
     return err;
+}
+
+// The older call has no flags: what is in the fourth register means nothing.
+dword_t sys_faccessat_noflags(fd_t at_f, addr_t path_addr, mode_t_ mode) {
+    return sys_faccessat(at_f, path_addr, mode, 0);
 }
 
 fd_t sys_openat(fd_t at_f, addr_t path_addr, dword_t flags, mode_t_ mode) {
@@ -120,25 +135,28 @@ dword_t sys_readlink(addr_t path_addr, addr_t buf_addr, dword_t bufsize) {
     return sys_readlinkat(AT_FDCWD_, path_addr, buf_addr, bufsize);
 }
 
-dword_t sys_linkat(fd_t src_at_f, addr_t src_addr, fd_t dst_at_f, addr_t dst_addr) {
+dword_t sys_linkat(fd_t src_at_f, addr_t src_addr, fd_t dst_at_f, addr_t dst_addr, dword_t flags) {
+    if (flags & ~(AT_SYMLINK_FOLLOW_ | AT_EMPTY_PATH_))
+        return _EINVAL;
     char src[MAX_PATH];
     if (user_read_string(src_addr, src, sizeof(src)))
         return _EFAULT;
+    empty_path_is_fd(src, flags);
     char dst[MAX_PATH];
     if (user_read_string(dst_addr, dst, sizeof(dst)))
         return _EFAULT;
-    STRACE("linkat(%d, \"%s\", %d, \"%s\")", src_at_f, src, dst_at_f, dst);
+    STRACE("linkat(%d, \"%s\", %d, \"%s\", %#x)", src_at_f, src, dst_at_f, dst, flags);
     struct fd *src_at = at_fd(src_at_f);
     if (src_at == NULL)
         return _EBADF;
     struct fd *dst_at = at_fd(dst_at_f);
     if (dst_at == NULL)
         return _EBADF;
-    return generic_linkat(src_at, src, dst_at, dst);
+    return generic_linkat(src_at, src, dst_at, dst, flags & AT_SYMLINK_FOLLOW_);
 }
 
 dword_t sys_link(addr_t src_addr, addr_t dst_addr) {
-    return sys_linkat(AT_FDCWD_, src_addr, AT_FDCWD_, dst_addr);
+    return sys_linkat(AT_FDCWD_, src_addr, AT_FDCWD_, dst_addr, 0);
 }
 
 #define AT_REMOVEDIR_ 0x200
@@ -1137,6 +1155,8 @@ static dword_t sys_utime_common(fd_t at_f, addr_t path_addr, struct timespec ati
     if (path_addr != 0)
         if (user_read_string(path_addr, path, sizeof(path)))
             return _EFAULT;
+    if (path_addr != 0)
+        empty_path_is_fd(path, flags);
     STRACE("utimensat(%d, %s, {{%lld, %lld}, {%lld, %lld}}, %d)", at_f, path,
             (long long)atime.tv_sec, (long long)atime.tv_nsec,
             (long long)mtime.tv_sec, (long long)mtime.tv_nsec, flags);
@@ -1240,10 +1260,11 @@ dword_t sys_fchmodat2(fd_t at_f, addr_t path_addr, dword_t mode, dword_t flags) 
     char path[MAX_PATH];
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
-    if (flags & AT_EMPTY_PATH_ && path[0] == '\0')
+    if (flags & AT_EMPTY_PATH_ && path[0] == '\0' && at_f != AT_FDCWD_)
         return sys_fchmod(at_f, mode);
-    if (!(flags & AT_SYMLINK_NOFOLLOW_))
+    if (!(flags & AT_SYMLINK_NOFOLLOW_) && path[0] != '\0')
         return sys_fchmodat(at_f, path_addr, mode);
+    empty_path_is_fd(path, flags);
     STRACE("fchmodat2(%d, \"%s\", %o, %#x)", at_f, path, mode, flags);
     struct fd *at = at_fd(at_f);
     if (at == NULL)
@@ -1289,6 +1310,12 @@ dword_t sys_fchownat(fd_t at_f, addr_t path_addr, dword_t owner, dword_t group, 
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
     STRACE("fchownat(%d, \"%s\", %d, %d, %d)", at_f, path, owner, group, flags);
+    if (flags & ~(AT_SYMLINK_NOFOLLOW_ | AT_EMPTY_PATH_))
+        return _EINVAL;
+    // the fd rather than its path: the file may have none any more
+    if (flags & AT_EMPTY_PATH_ && path[0] == '\0' && at_f != AT_FDCWD_)
+        return sys_fchown32(at_f, owner, group);
+    empty_path_is_fd(path, flags);
     struct fd *at = at_fd(at_f);
     if (at == NULL)
         return _EBADF;
@@ -1990,21 +2017,35 @@ dword_t sys_fadvise64(fd_t f, dword_t offset_low, dword_t offset_high,
 #endif
 
 // mincore (arm64 232, i386 218)
-// Determines which pages of a memory mapping are currently in RAM.
-// For our emulator, we just pretend all pages are in memory.
-dword_t sys_mincore(addr_t addr, dword_t length, addr_t vec_addr) {
-    STRACE("mincore(%#x, %u, %#x)", addr, length, vec_addr);
+// Which pages of a mapping are in RAM: all of them, as far as the guest can
+// tell. What is not mapped is ENOMEM: libunwind and others ask to find out
+// whether an address can be read.
+dword_t sys_mincore(addr_t addr, addr_t length, addr_t vec_addr) {
+    STRACE("mincore(%#llx, %llu, %#llx)", (unsigned long long) addr,
+           (unsigned long long) length, (unsigned long long) vec_addr);
+    if (PGOFFSET(addr) != 0)
+        return _EINVAL;
+    page_t start = PAGE(addr);
+    pages_t pages = PAGE(length) + (PGOFFSET(length) != 0);
+    if (start >= MEM_PAGES || pages > MEM_PAGES - start)
+        return _ENOMEM;
 
-    // Page size is 4096
-    size_t page_size = 4096;
-    size_t pages = (length + page_size - 1) / page_size;
-
-    // Write 1 (page in memory) for each page
-    for (size_t i = 0; i < pages; i++) {
-        unsigned char in_mem = 1;
-        if (user_put(vec_addr + i, in_mem))
+    static const unsigned char ones[256] = { [0 ... 255] = 1 };
+    for (pages_t done = 0; done < pages; ) {
+        pages_t n = pages - done < sizeof(ones) ? pages - done : sizeof(ones);
+        struct mem *mem = current->mem;
+        read_wrlock(&mem->lock);
+        for (pages_t i = 0; i < n; i++) {
+            page_t page = start + done + i;
+            if (mem_pt(mem, page) == NULL && mem_find_reservation(mem, page) == NULL) {
+                read_wrunlock(&mem->lock);
+                return _ENOMEM;
+            }
+        }
+        read_wrunlock(&mem->lock);
+        if (user_write(vec_addr + done, ones, n))
             return _EFAULT;
+        done += n;
     }
-
-    return 0;  // Success
+    return 0;
 }

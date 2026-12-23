@@ -106,11 +106,8 @@ static struct fd *at_fd(fd_t f) {
     return f_get(f);
 }
 
-static dword_t sys_stat_path(fd_t at_f, addr_t path_addr, addr_t statbuf_addr, bool follow_links) {
+static dword_t sys_stat_at(fd_t at_f, const char *path, addr_t statbuf_addr, bool follow_links) {
     int err;
-    char path[MAX_PATH];
-    if (user_read_string(path_addr, path, sizeof(path)))
-        return _EFAULT;
     STRACE("stat(at=%d, path=\"%s\", statbuf=0x%x, follow_links=%d)", at_f, path, statbuf_addr, follow_links);
     struct fd *at = at_fd(at_f);
     if (at == NULL)
@@ -134,6 +131,13 @@ static dword_t sys_stat_path(fd_t at_f, addr_t path_addr, addr_t statbuf_addr, b
     return 0;
 }
 
+static dword_t sys_stat_path(fd_t at_f, addr_t path_addr, addr_t statbuf_addr, bool follow_links) {
+    char path[MAX_PATH];
+    if (user_read_string(path_addr, path, sizeof(path)))
+        return _EFAULT;
+    return sys_stat_at(at_f, path, statbuf_addr, follow_links);
+}
+
 dword_t sys_stat64(addr_t path_addr, addr_t statbuf_addr) {
     return sys_stat_path(AT_FDCWD_, path_addr, statbuf_addr, true);
 }
@@ -154,6 +158,8 @@ dword_t sys_fstatat64(fd_t at, addr_t path_addr, addr_t statbuf_addr, dword_t fl
             return _EFAULT;
         if (first == '\0' && at != AT_FDCWD_)
             return sys_fstat64(at, statbuf_addr);
+        if (first == '\0')
+            return sys_stat_at(at, ".", statbuf_addr, true);
     }
     return sys_stat_path(at, path_addr, statbuf_addr, !(flags & AT_SYMLINK_NOFOLLOW_));
 }
@@ -195,6 +201,9 @@ dword_t sys_statx(fd_t at_f, addr_t path_addr, int_t flags, uint_t mask, addr_t 
 
     struct statbuf stat = {};
 
+    // (AT_FDCWD is no fd to look into: the path "." says the same)
+    if ((flags & AT_EMPTY_PATH_) && strcmp(path, "") == 0 && at == AT_PWD)
+        strcpy(path, ".");
     if ((flags & AT_EMPTY_PATH_) && strcmp(path, "") == 0) {
         struct fd *fd = at;
         int err = fd->mount->fs->fstat(fd, &stat);

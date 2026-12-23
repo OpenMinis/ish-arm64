@@ -35,14 +35,30 @@ static int select_event_callback(void *context, int types, union poll_fd_info in
 }
 
 static dword_t select_common(fd_t nfds, addr_t readfds_addr, addr_t writefds_addr, addr_t exceptfds_addr, struct timespec *timeout_addr, const char *name) {
-    size_t fdset_size = BITS_SIZE(nfds);
-    char readfds[fdset_size];
+    if (nfds < 0)
+        return _EINVAL;
+    // Like Linux, look no further than the fd table goes, and copy whole
+    // guest longs: the bits above nfds in the last one are written back as 0.
+    lock(&current->files->lock);
+    unsigned max_fds = current->files->size > 64 ? current->files->size : 64;
+    if ((unsigned) nfds > max_fds)
+        nfds = max_fds;
+    unlock(&current->files->lock);
+#ifdef GUEST_64BIT
+    const size_t guest_long = 8;
+#else
+    const size_t guest_long = 4;
+#endif
+    // (a zero-length array is undefined, so nfds == 0 still gets one word)
+    size_t fdset_size = nfds == 0 ? 0 : ((nfds - 1) / (guest_long * 8) + 1) * guest_long;
+    size_t fdset_alloc = fdset_size == 0 ? guest_long : fdset_size;
+    char readfds[fdset_alloc];
     if (user_read_or_zero(readfds_addr, readfds, fdset_size))
         return _EFAULT;
-    char writefds[fdset_size];
+    char writefds[fdset_alloc];
     if (user_read_or_zero(writefds_addr, writefds, fdset_size))
         return _EFAULT;
-    char exceptfds[fdset_size];
+    char exceptfds[fdset_alloc];
     if (user_read_or_zero(exceptfds_addr, exceptfds, fdset_size))
         return _EFAULT;
 
@@ -234,22 +250,24 @@ dword_t sys_pselect(fd_t nfds, addr_t readfds_addr, addr_t writefds_addr, addr_t
         timeout_ts = convert_timespec(timeout_timespec);
         timeout_ts_addr = &timeout_ts;
     }
-    // a system call can only take 6 parameters, so the last two need to be passed as a pointer to a struct
+    // A system call can only take 6 parameters, so the last two are passed as
+    // a pointer to a struct. The pointer itself may be NULL: glibc's select()
+    // passes that.
     struct {
         addr_t mask_addr;
         dword_t mask_size;
-    } sigmask;
+    } sigmask = {0};
 #ifdef GUEST_64BIT
     struct {
         uint64_t mask_addr;
         uint64_t mask_size;
-    } sigmask64;
-    if (user_get(sigmask_addr, sigmask64))
+    } sigmask64 = {0};
+    if (sigmask_addr != 0 && user_get(sigmask_addr, sigmask64))
         return _EFAULT;
     sigmask.mask_addr = (addr_t) sigmask64.mask_addr;
     sigmask.mask_size = (dword_t) sigmask64.mask_size;
 #else
-    if (user_get(sigmask_addr, sigmask))
+    if (sigmask_addr != 0 && user_get(sigmask_addr, sigmask))
         return _EFAULT;
 #endif
     sigset_t_ mask;

@@ -1166,6 +1166,106 @@ static void test_unix_nonblock_connect(void) {
     unlink(path);
 }
 
+// select() as glibc 2.36 calls it: the sixth pselect6 argument is NULL, not a
+// pointer to a struct holding a NULL mask. ish read it and failed with EFAULT
+// (apt: "Method ... did not start correctly").
+static void test_pselect_null_sigmask(void) {
+    printf("\n=== pselect6: NULL sigmask argument, whole-long fd sets ===\n");
+    int p[2];
+    if (pipe(p) != 0) { check(0, "pipe"); return; }
+    write(p[1], "x", 1);
+    unsigned long set[2] = {1UL << p[0], ~0UL};
+    struct timespec ts = {1, 0};
+    long n = syscall(SYS_pselect6, p[0] + 1, set, NULL, NULL, &ts, NULL);
+    check(n == 1 && (set[0] & (1UL << p[0])), "a NULL sixth argument waits as if there were no mask");
+    // bits above nfds in the last long come back clear; the next long is not touched
+    set[0] = (1UL << p[0]) | (1UL << 60);
+    n = syscall(SYS_pselect6, p[0] + 1, set, NULL, NULL, &ts, NULL);
+    check(n == 1 && set[0] == (1UL << p[0]) && set[1] == ~0UL, "the set is written back in whole longs");
+    errno = 0;
+    n = syscall(SYS_pselect6, -1, NULL, NULL, NULL, &ts, NULL);
+    check(n == -1 && errno == EINVAL, "a negative nfds is EINVAL");
+    close(p[0]); close(p[1]);
+}
+
+// mremap of private anonymous memory with something mapped right behind it:
+// it has to move. ish returned ENOMEM (apt: "Dynamic MMap ran out of room").
+static void test_mremap_move_anon(void) {
+    printf("\n=== mremap: anonymous mappings move ===\n");
+    size_t pg = 4096, n = 64;
+    char *a = mmap(NULL, 4 * n * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(a != MAP_FAILED, "mmap");
+    if (a == MAP_FAILED) return;
+    for (size_t i = 0; i < n; i += 2) memset(a + i * pg, (int) (i + 1), pg);
+    // a child shares the pages copy-on-write while they move
+    int p[2]; pipe(p);
+    pid_t pid = fork();
+    if (pid == 0) {
+        char c; close(p[1]); read(p[0], &c, 1);
+        _exit(a[2 * pg] == 3 && a[pg] == 0 ? 0 : 1);
+    }
+    check(mremap(a, n * pg, 2 * n * pg, 0) == MAP_FAILED && errno == ENOMEM, "without MAYMOVE there is no room");
+    char *b = mremap(a, n * pg, 2 * n * pg, MREMAP_MAYMOVE);
+    check(b != MAP_FAILED && b != a, "with MAYMOVE it moves");
+    if (b != MAP_FAILED) {
+        int ok = 1;
+        for (size_t i = 0; i < 2 * n; i++) {
+            char want = i < n && i % 2 == 0 ? (char) (i + 1) : 0;
+            if (b[i * pg] != want || b[i * pg + pg - 1] != want) ok = 0;
+        }
+        check(ok, "the contents came along, the rest is zero");
+        b[2 * pg] = 99; b[2 * n * pg - 1] = 7;
+        unsigned char v;
+        check(mincore(a, pg, &v) == -1 && errno == ENOMEM, "the old place is unmapped");
+        // read-only stays read-only: a write() into it fails, a read is fine
+        mprotect(b, 2 * n * pg, PROT_READ);
+        char *f = a + n * pg;   // still mapped by the first mmap: FIXED replaces it
+        char *c = mremap(b, 2 * n * pg, n * pg, MREMAP_MAYMOVE | MREMAP_FIXED, f);
+        check(c == f && c[2 * pg] == 99 && c[4 * pg] == 5, "MREMAP_FIXED puts it where asked");
+        int z = open("/dev/zero", O_RDONLY);
+        check(c == f && read(z, c, 1) == -1 && errno == EFAULT, "a read-only mapping is still read-only");
+        close(z);
+        check(mremap(f, n * pg, n * pg, MREMAP_MAYMOVE | MREMAP_FIXED, f + pg) == MAP_FAILED && errno == EINVAL,
+              "overlapping places are EINVAL");
+        munmap(f, 3 * n * pg);
+    }
+    int st = -1;
+    close(p[0]); write(p[1], "x", 1); close(p[1]); waitpid(pid, &st, 0);
+    check(st == 0, "a forked child keeps its own view");
+}
+
+// AT_EMPTY_PATH: the call is about the fd itself. fchownat() did not know it
+// (systemd-sysusers: "Failed to copy permissions"), and statx() on AT_FDCWD
+// took down the whole emulator.
+static void test_empty_path(const char *file) {
+    printf("\n=== AT_EMPTY_PATH ===\n");
+    int fd = open(file, O_RDONLY);
+    struct stat st, st2;
+    check(fd >= 0 && fchownat(fd, "", 0, 42, AT_EMPTY_PATH) == 0, "fchownat on the fd");
+    check(fstat(fd, &st) == 0 && st.st_gid == 42, "... changes its group");
+    fchownat(fd, "", 0, 0, AT_EMPTY_PATH);
+    errno = 0;
+    check(fchownat(fd, "", 0, 0, 0) == -1 && errno == ENOENT, "an empty path without the flag is ENOENT");
+    struct timespec ts[2] = {{1000, 0}, {2000, 0}};
+    check(syscall(SYS_utimensat, fd, "", ts, AT_EMPTY_PATH) == 0 && fstat(fd, &st) == 0 && st.st_mtime == 2000,
+          "utimensat on the fd");
+    check(syscall(439, fd, "", R_OK, AT_EMPTY_PATH) == 0, "faccessat2 on the fd");
+    char stx[256];
+    check(syscall(SYS_statx, AT_FDCWD, "", AT_EMPTY_PATH, 0x7ff, stx) == 0, "statx on the current directory");
+    check(syscall(SYS_newfstatat, AT_FDCWD, "", &st, AT_EMPTY_PATH) == 0 && S_ISDIR(st.st_mode),
+          "newfstatat on the current directory");
+    close(fd);
+    // a link to where a symlink points, or to the symlink itself
+    unlink("/tmp/regress_sl"); unlink("/tmp/regress_l1"); unlink("/tmp/regress_l2");
+    symlink(file, "/tmp/regress_sl");
+    check(linkat(AT_FDCWD, "/tmp/regress_sl", AT_FDCWD, "/tmp/regress_l1", AT_SYMLINK_FOLLOW) == 0 &&
+          lstat("/tmp/regress_l1", &st) == 0 && stat(file, &st2) == 0 && st.st_ino == st2.st_ino,
+          "linkat with AT_SYMLINK_FOLLOW links the target");
+    check(linkat(AT_FDCWD, "/tmp/regress_sl", AT_FDCWD, "/tmp/regress_l2", 0) == 0 &&
+          lstat("/tmp/regress_l2", &st) == 0 && S_ISLNK(st.st_mode), "without it, the symlink");
+    unlink("/tmp/regress_sl"); unlink("/tmp/regress_l1"); unlink("/tmp/regress_l2");
+}
+
 int main(int argc, char **argv) {
     // Optional extra path to check stat/fstat on, e.g. a fakefs mount point.
     const char *extra_path = argc > 1 ? argv[1] : NULL;
@@ -1214,6 +1314,9 @@ int main(int argc, char **argv) {
     test_statfs_block_size(file);
     test_madvise_dontneed();
     test_maps_hole();
+    test_pselect_null_sigmask();
+    test_mremap_move_anon();
+    test_empty_path(file);
 
     printf("\n================ RESULT ================\n");
     printf("  PASS: %d    FAIL: %d\n", pass, fail);
