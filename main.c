@@ -1131,9 +1131,6 @@ int main(int argc, char *const argv[]) {
         p = envp_put(envp, sizeof(envp), p, "TERM", getenv("TERM"));
     p = envp_put(envp, sizeof(envp), p, "HOME", "/root");
     p = envp_put(envp, sizeof(envp), p, "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-#ifdef GUEST_ARM64
-    p = envp_put(envp, sizeof(envp), p, "PYTHONMALLOC", "malloc");
-#endif
     // [T-ish-cli-memory-governor] Put the CLI on the same memory governor the
     // iOS app uses, instead of leaving it on the legacy compile-time ledger.
     //

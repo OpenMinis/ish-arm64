@@ -335,13 +335,10 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
             "GODEBUG=asyncpreemptoff=1",  // Disable Go async preemption
             "GOMAXPROCS=2",               // Limit Go thread count
             "NO_COLOR=1",                 // Disable color output
-            "PYTHONMALLOC=malloc",        // Bypass pymalloc arenas
-            "PYTHONDONTWRITEBYTECODE=1",  // Skip .pyc generation
         };
         for (size_t vi = 0; vi < sizeof(inject_vars)/sizeof(inject_vars[0]); vi++) {
 #if ISH_HVF
-            if (!EMULATED && (strncmp(inject_vars[vi], "GOMAXPROCS=", 11) == 0 ||
-                              strncmp(inject_vars[vi], "PYTHONMALLOC=", 13) == 0))
+            if (!EMULATED && strncmp(inject_vars[vi], "GOMAXPROCS=", 11) == 0)
                 continue;
 #endif
             // Check if already present (search by prefix up to '=')

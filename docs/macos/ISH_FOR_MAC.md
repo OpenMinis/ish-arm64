@@ -237,10 +237,10 @@ VM 相關的一個細節：guest 對**唯讀開啟的檔案做 `MAP_SHARED` 唯�
 |---|---|---|
 | node V8 旗標 | `--no-sparkplug --no-maglev --no-opt --regexp-interpret-all ...`（或 jitless 組） | **只有 `--no-sparkplug`** |
 | node `LD_PRELOAD=/lib/zero_free.so` | 注入 | **不注入** |
-| `PYTHONMALLOC=malloc` | 注入 | **不注入**（用 pymalloc） |
+| `PYTHONMALLOC=malloc`、`PYTHONDONTWRITEBYTECODE=1` | 不再注入（App 仍自己注入前者） | 不注入 |
 | `GOMAXPROCS=2` | 注入 | **不注入** |
 | `GODEBUG=asyncpreemptoff=1` | 注入 | **保留**：Go 的非同步搶佔在 iSH 的訊號實作下會壞，JIT 模式也是（esbuild 12 次壞 2 次，§7 [G1]） |
-| `NO_COLOR=1`、`PIP_PROGRESS_BAR=off`、`PYTHONDONTWRITEBYTECODE=1` | 注入 | 保留 |
+| `NO_COLOR=1`、`PIP_PROGRESS_BAR=off` | 注入 | 保留 |
 
 這些規則在 `kernel/exec.c`（每次 execve）和 `xX_main_Xx.h`（CLI 第一個行程）裡；App 的注入要照 3b 調整。
 
