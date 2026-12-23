@@ -19,7 +19,8 @@ static int proc_lookup(const char *path, struct proc_entry *entry) {
         unsigned long index = 0;
         struct proc_entry next_entry = {0};
         char entry_name[MAX_NAME];
-        while (proc_dir_read(entry, &index, &next_entry)) {
+        bool named = entry->meta->lookup != NULL && entry->meta->lookup(component, &next_entry);
+        while (named || proc_dir_read(entry, &index, &next_entry)) {
             // tack on some dynamically generated attributes
             if (next_entry.meta->parent == NULL)
                 next_entry.meta->parent = entry->meta;
@@ -27,10 +28,10 @@ static int proc_lookup(const char *path, struct proc_entry *entry) {
                 // this asserts that an entry has a unique parent
                 assert(next_entry.meta->parent == entry->meta);
             if (next_entry.meta->inode == 0)
-                next_entry.meta->inode = index + 1;
+                next_entry.meta->inode = named ? 1 << 20 : index + 1;
 
             proc_entry_getname(&next_entry, entry_name);
-            if (strcmp(entry_name, component) == 0)
+            if (named || strcmp(entry_name, component) == 0)
                 goto found;
             proc_entry_cleanup(&next_entry);
         }

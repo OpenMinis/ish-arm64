@@ -54,6 +54,10 @@ struct proc_dir_entry {
     // directory with dynamic contents
     bool (*readdir)(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry);
 
+    // The entry called name, in a directory whose readdir does not list all
+    // there are. Tried before readdir.
+    bool (*lookup)(const char *name, struct proc_entry *next_entry);
+
     // st_nlink of a directory, if not 2; called with pids_lock held and the
     // entry's task (NULL if it is gone)
     unsigned (*nlink)(struct task *task);

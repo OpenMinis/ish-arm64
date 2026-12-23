@@ -344,10 +344,14 @@ static bool proc_root_readdir(struct proc_entry *UNUSED(entry), unsigned long *i
 
     pid_t_ pid = *index - PROC_ROOT_LEN;
     if (pid <= MAX_PID) {
+        // Processes only. The other threads are there too when asked for by
+        // number, but not listed: ps and pgrep took each for a process.
         lock(&pids_lock);
+        struct task *task;
         do {
             pid++;
-        } while (pid <= MAX_PID && pid_get_task(pid) == NULL);
+            task = pid <= MAX_PID ? pid_get_task(pid) : NULL;
+        } while (pid <= MAX_PID && (task == NULL || !task_is_leader(task)));
         unlock(&pids_lock);
         if (pid > MAX_PID)
             return false;
@@ -359,4 +363,21 @@ static bool proc_root_readdir(struct proc_entry *UNUSED(entry), unsigned long *i
     return false;
 }
 
-struct proc_dir_entry proc_root = {NULL, S_IFDIR, .readdir = proc_root_readdir};
+// Any task by its number, a thread too.
+static bool proc_root_lookup(const char *name, struct proc_entry *next_entry) {
+    pid_t_ pid = 0;
+    if (*name < '1' || *name > '9')
+        return false;
+    for (; *name >= '0' && *name <= '9' && pid <= MAX_PID; name++)
+        pid = pid * 10 + (*name - '0');
+    if (*name != '\0' || pid > MAX_PID)
+        return false;
+    lock(&pids_lock);
+    bool found = pid_get_task(pid) != NULL;
+    unlock(&pids_lock);
+    if (found)
+        *next_entry = (struct proc_entry) {&proc_pid, .pid = pid};
+    return found;
+}
+
+struct proc_dir_entry proc_root = {NULL, S_IFDIR, .readdir = proc_root_readdir, .lookup = proc_root_lookup};

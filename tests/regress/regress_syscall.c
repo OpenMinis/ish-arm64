@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <poll.h>
 #include <sys/auxv.h>
@@ -1321,6 +1322,32 @@ static void test_smaps(void) {
     munmap(p, 3 * 4096);
 }
 
+static void *sleeping_thread(void *arg) {
+    *(pid_t *) arg = syscall(SYS_gettid);
+    sleep(1);
+    return NULL;
+}
+static void test_proc_lists_processes(void) {
+    printf("\n== /proc lists processes, not threads ==\n");
+    volatile pid_t tid = 0;
+    pthread_t t;
+    pthread_create(&t, NULL, sleeping_thread, (void *) &tid);
+    while (tid == 0)
+        usleep(1000);
+    int self = 0, thread = 0;
+    DIR *dir = opendir("/proc");
+    for (struct dirent *e; dir != NULL && (e = readdir(dir)) != NULL;) {
+        self += atoi(e->d_name) == getpid();
+        thread += atoi(e->d_name) == tid;
+    }
+    closedir(dir);
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/status", (int) tid);
+    check(self == 1 && thread == 0, "the process is listed, its thread is not");
+    check(access(path, R_OK) == 0, "the thread is there by number");
+    pthread_join(t, NULL);
+}
+
 static void test_connect_refused_again(void) {
     printf("\n== connect() after a refused non-blocking connect ==\n");
     int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -1419,6 +1446,7 @@ int main(int argc, char **argv) {
     test_mremap_move_anon();
     test_empty_path(file);
     test_smaps();
+    test_proc_lists_processes();
     test_connect_refused_again();
 #if defined(__aarch64__)
     test_sve_refused();
