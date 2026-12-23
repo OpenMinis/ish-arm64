@@ -1747,6 +1747,35 @@ static void test_sched(void) {
     close(f);
 }
 
+static void test_proc_during_exec(const char *self) {
+    printf("\n== /proc of a process that is in exec ==\n");
+    pid_t pid = fork();
+    if (pid == 0) {
+        char left[16];
+        snprintf(left, sizeof(left), "%d", 1500);
+        execl(self, "rs", "exec-loop", left, NULL);
+        _exit(1);
+    }
+    char path[3][48];
+    static const char *const names[] = {"cmdline", "environ", "auxv"};
+    for (int i = 0; i < 3; i++)
+        snprintf(path[i], sizeof(path[i]), "/proc/%d/%s", pid, names[i]);
+    int bad = 0, reads = 0, st;
+    while (waitpid(pid, &st, WNOHANG) == 0)
+        for (int i = 0; i < 3; i++) {
+            char b[4096];
+            int f = open(path[i], O_RDONLY);
+            if (f < 0)
+                continue;
+            if (read(f, b, sizeof(b)) < 0 && errno != ESRCH && errno != EACCES && errno != EPERM)
+                bad++;
+            reads++;
+            close(f);
+        }
+    printf("  (%d reads, %d errors)\n", reads, bad);
+    check(bad == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0, "reads give what there is, not an error");
+}
+
 static void test_epoll_edge(void) {
     printf("\n== an edge reports all that is ready ==\n");
     int s[2], ep = epoll_create1(0);
@@ -1793,6 +1822,14 @@ static void test_sve_refused(void) {
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "execveat-child") == 0)
         return 42;
+    if (argc > 2 && strcmp(argv[1], "exec-loop") == 0) {
+        int left = atoi(argv[2]);
+        if (left == 0)
+            return 0;
+        snprintf(argv[2], strlen(argv[2]) + 1, "%d", left - 1);
+        execv("/proc/self/exe", argv);
+        return 1;
+    }
     // Optional extra path to check stat/fstat on, e.g. a fakefs mount point.
     const char *extra_path = argc > 1 ? argv[1] : NULL;
 
@@ -1857,6 +1894,7 @@ int main(int argc, char **argv) {
     test_dup();
     test_sched();
     test_epoll_edge();
+    test_proc_during_exec("/proc/self/exe");
 #if defined(__aarch64__)
     test_sve_refused();
 #endif

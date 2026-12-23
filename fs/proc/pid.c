@@ -305,7 +305,10 @@ static int proc_pid_limits_show(struct proc_entry *entry, struct proc_data *buf)
     return 0;
 }
 
-static int proc_pid_auxv_show(struct proc_entry *entry, struct proc_data *buf) {
+// [start, end) of a task's memory. A task in the middle of exec has only one
+// of the two yet: nothing to show, as on Linux. Its size used to be taken all
+// the same, and reading /proc/pid/cmdline gave ENOMEM, on which ps gives up.
+static int proc_show_user_range(struct proc_entry *entry, struct proc_data *buf, size_t start_field, size_t end_field) {
     struct task *task = proc_get_task(entry);
     if (task == NULL)
         return _ESRCH;
@@ -314,33 +317,11 @@ static int proc_pid_auxv_show(struct proc_entry *entry, struct proc_data *buf) {
     if (task->mm == NULL)
         goto out_free_task;
 
-    size_t size = task->mm->auxv_end - task->mm->auxv_start;
-    char *data = malloc(size);
-    if (data == NULL) {
-        err = _ENOMEM;
+    addr_t start = __atomic_load_n((addr_t *) ((char *) task->mm + start_field), __ATOMIC_RELAXED);
+    addr_t end = __atomic_load_n((addr_t *) ((char *) task->mm + end_field), __ATOMIC_RELAXED);
+    if (start == 0 || end <= start)
         goto out_free_task;
-    }
-    if (user_read_task(task, task->mm->auxv_start, data, size) == 0)
-        proc_buf_append(buf, data, size);
-    free(data);
-
-out_free_task:
-    unlock(&task->general_lock);
-    proc_put_task(task);
-    return err;
-}
-
-static int proc_show_user_range(struct proc_entry *entry, struct proc_data *buf, bool env) {
-    struct task *task = proc_get_task(entry);
-    if (task == NULL)
-        return _ESRCH;
-    int err = 0;
-    lock(&task->general_lock);
-    if (task->mm == NULL)
-        goto out_free_task;
-
-    addr_t start = env ? task->mm->env_start : task->mm->argv_start;
-    size_t size = (env ? task->mm->env_end : task->mm->argv_end) - start;
+    size_t size = end - start;
     char *data = malloc(size);
     if (data == NULL) {
         err = _ENOMEM;
@@ -356,12 +337,16 @@ out_free_task:
     return err;
 }
 
+static int proc_pid_auxv_show(struct proc_entry *entry, struct proc_data *buf) {
+    return proc_show_user_range(entry, buf, offsetof(struct mm, auxv_start), offsetof(struct mm, auxv_end));
+}
+
 static int proc_pid_cmdline_show(struct proc_entry *entry, struct proc_data *buf) {
-    return proc_show_user_range(entry, buf, false);
+    return proc_show_user_range(entry, buf, offsetof(struct mm, argv_start), offsetof(struct mm, argv_end));
 }
 
 static int proc_pid_environ_show(struct proc_entry *entry, struct proc_data *buf) {
-    return proc_show_user_range(entry, buf, true);
+    return proc_show_user_range(entry, buf, offsetof(struct mm, env_start), offsetof(struct mm, env_end));
 }
 
 // kB of one mapping (smaps) or of all of them (smaps_rollup), by kind.
