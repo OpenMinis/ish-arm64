@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <string.h>
 #include "fs/stat.h"
@@ -17,6 +18,19 @@ mode_t_ proc_entry_mode(struct proc_entry *entry) {
             mode |= 0777;
     }
     return mode;
+}
+
+// Every entry has a number of its own, for its file in every task's directory.
+// Never 0: glibc's readdir() leaves such names out.
+uint64_t proc_entry_inode(struct proc_entry *entry) {
+    static atomic_int last;
+    int inode = atomic_load(&entry->meta->inode);
+    if (inode == 0) {
+        int next = atomic_fetch_add(&last, 1) + 1;
+        if (atomic_compare_exchange_strong(&entry->meta->inode, &inode, next))
+            inode = next;
+    }
+    return inode | (uint64_t) entry->pid << 16 | (uint64_t) entry->fd << 48;
 }
 
 int proc_entry_stat(struct proc_entry *entry, struct statbuf *stat) {
@@ -40,7 +54,7 @@ int proc_entry_stat(struct proc_entry *entry, struct statbuf *stat) {
 
     unlock(&pids_lock);
 
-    stat->inode = entry->meta->inode | entry->pid << 16 | (uint64_t) entry->fd << 48;
+    stat->inode = proc_entry_inode(entry);
     return 0;
 }
 

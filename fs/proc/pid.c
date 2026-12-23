@@ -782,8 +782,73 @@ static int proc_pid_cwd_readlink(struct proc_entry *entry, char *buf) {
 }
 
 
+// No cgroup file system: every task is in the root of the v2 hierarchy, and
+// looks for limits in vain below /sys/fs/cgroup.
+static int proc_pid_cgroup_show(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "0::/\n");
+    return 0;
+}
+
+static int proc_pid_oom_score_show(struct proc_entry *entry, struct proc_data *buf) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    int adj = task->group->oom_score_adj;
+    proc_put_task(task);
+    // as Linux has it for a small process
+    proc_printf(buf, "%d\n", adj == -1000 ? 0 : 666 + adj * 2 / 3);
+    return 0;
+}
+// daemons, browsers and session managers set it, for themselves and children
+static ssize_t proc_pid_oom_score_adj_pread(struct proc_entry *entry, struct proc_data *buf, off_t offset) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    char text[16];
+    int size = snprintf(text, sizeof(text), "%d\n", task->group->oom_score_adj);
+    proc_put_task(task);
+    if (offset < 0 || offset >= size)
+        return 0;
+    size_t n = size - offset < (off_t) buf->size ? (size_t) (size - offset) : buf->size;
+    memcpy(buf->data, text + offset, n);
+    return n;
+}
+static ssize_t proc_pid_oom_score_adj_pwrite(struct proc_entry *entry, struct proc_data *buf, off_t UNUSED(offset)) {
+    char text[16], *end;
+    if (buf->size >= sizeof(text))
+        return _EINVAL;
+    memcpy(text, buf->data, buf->size);
+    text[buf->size] = '\0';
+    long adj = strtol(text, &end, 10);
+    if (end == text || (*end != '\0' && *end != '\n') || adj < -1000 || adj > 1000)
+        return _EINVAL;
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    task->group->oom_score_adj = adj;
+    proc_put_task(task);
+    return buf->size;
+}
+
+static int proc_pid_root_readlink(struct proc_entry *entry, char *buf) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    int err = _ENOENT;
+    lock(&task->general_lock);
+    if (task->fs != NULL) {
+        lock(&task->fs->lock);
+        err = generic_getpath(task->fs->root, buf);
+        unlock(&task->fs->lock);
+    }
+    unlock(&task->general_lock);
+    proc_put_task(task);
+    return err;
+}
+
 struct proc_children proc_pid_children = PROC_CHILDREN({
     {"auxv", .show = proc_pid_auxv_show},
+    {"cgroup", .show = proc_pid_cgroup_show},
     {"cmdline", .show = proc_pid_cmdline_show},
     {"comm", .show = proc_pid_comm_show},
     {"cwd", S_IFLNK, .readlink = proc_pid_cwd_readlink},
@@ -795,6 +860,10 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     {"maps", .show = proc_pid_maps_show},
     {"mem", .pread = proc_pid_mem_pread, .pwrite = proc_pid_mem_pwrite},
     {"mountinfo", .show = proc_show_mountinfo},
+    {"mounts", .show = proc_show_mounts},
+    {"oom_score", .show = proc_pid_oom_score_show},
+    {"oom_score_adj", S_IFREG | 0644, .pread = proc_pid_oom_score_adj_pread, .pwrite = proc_pid_oom_score_adj_pwrite},
+    {"root", S_IFLNK, .readlink = proc_pid_root_readlink},
     {"smaps", .show = proc_pid_smaps_show},
     {"smaps_rollup", .show = proc_pid_smaps_rollup_show},
     {"stat", .show = proc_pid_stat_show},

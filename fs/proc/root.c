@@ -164,7 +164,7 @@ static void proc_print_escaped(struct proc_data *buf, const char *str) {
     *(at_start) = false; \
 } while (0)
 
-static int proc_show_mounts(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+int proc_show_mounts(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
     struct mount *mount;
     list_for_each_entry(&mounts, mount, mounts) {
         const char *point = mount->point;
@@ -303,15 +303,90 @@ static struct proc_children proc_sys_kernel_random_children = PROC_CHILDREN({
     {"uuid", .show = proc_show_random_uuid},
 });
 
+// Limits and settings that programs look at: iSH's own where it has one, the
+// others as Linux starts out.
+#define SYSCTL(name, format, ...) \
+    static int proc_show_##name(struct proc_entry *UNUSED(entry), struct proc_data *buf) { \
+        proc_printf(buf, format "\n", __VA_ARGS__); \
+        return 0; \
+    }
+SYSCTL(cap_last_cap, "%d", 40)
+SYSCTL(ostype, "%s", "Linux")
+SYSCTL(pid_max, "%d", MAX_PID)
+SYSCTL(threads_max, "%d", MAX_PID)
+SYSCTL(max_map_count, "%d", 1048576)
+SYSCTL(overcommit_memory, "%d", 1)      // nothing is refused for the sum
+SYSCTL(swappiness, "%d", 60)
+SYSCTL(file_max, "%lld", 9223372036854775807ll)
+SYSCTL(nr_open, "%d", 1048576)
+SYSCTL(pipe_max_size, "%d", 1048576)
+SYSCTL(max_queued_events, "%d", 16384)
+SYSCTL(max_user_instances, "%d", 128)
+SYSCTL(max_user_watches, "%d", 65536)
+SYSCTL(somaxconn, "%d", 4096)
+SYSCTL(ip_local_port_range, "%d\t%d", 32768, 60999)
+static int proc_show_hostname(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    struct uname uts;
+    do_uname(&uts);
+    proc_printf(buf, "%s\n", uts.hostname);
+    return 0;
+}
+static int proc_show_osrelease(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    struct uname uts;
+    do_uname(&uts);
+    proc_printf(buf, "%s\n", uts.release);
+    return 0;
+}
+
 static struct proc_children proc_sys_kernel_children = PROC_CHILDREN({
+    {"cap_last_cap", .show = proc_show_cap_last_cap},
+    {"hostname", .show = proc_show_hostname},
+    {"osrelease", .show = proc_show_osrelease},
+    {"ostype", .show = proc_show_ostype},
     {"overflowgid", .show = proc_show_overflowid},
     {"overflowuid", .show = proc_show_overflowid},
+    {"pid_max", .show = proc_show_pid_max},
     {"random", S_IFDIR, .children = &proc_sys_kernel_random_children},
+    {"threads-max", .show = proc_show_threads_max},
+});
+static struct proc_children proc_sys_vm_children = PROC_CHILDREN({
+    {"max_map_count", .show = proc_show_max_map_count},
+    {"overcommit_memory", .show = proc_show_overcommit_memory},
+    {"swappiness", .show = proc_show_swappiness},
+});
+static struct proc_children proc_sys_fs_inotify_children = PROC_CHILDREN({
+    {"max_queued_events", .show = proc_show_max_queued_events},
+    {"max_user_instances", .show = proc_show_max_user_instances},
+    {"max_user_watches", .show = proc_show_max_user_watches},
+});
+static struct proc_children proc_sys_fs_children = PROC_CHILDREN({
+    {"file-max", .show = proc_show_file_max},
+    {"inotify", S_IFDIR, .children = &proc_sys_fs_inotify_children},
+    {"nr_open", .show = proc_show_nr_open},
+    {"pipe-max-size", .show = proc_show_pipe_max_size},
+});
+static struct proc_children proc_sys_net_core_children = PROC_CHILDREN({
+    {"somaxconn", .show = proc_show_somaxconn},
+});
+static struct proc_children proc_sys_net_ipv4_children = PROC_CHILDREN({
+    {"ip_local_port_range", .show = proc_show_ip_local_port_range},
+});
+static struct proc_children proc_sys_net_children = PROC_CHILDREN({
+    {"core", S_IFDIR, .children = &proc_sys_net_core_children},
+    {"ipv4", S_IFDIR, .children = &proc_sys_net_ipv4_children},
+});
+static struct proc_children proc_sys_children = PROC_CHILDREN({
+    {"fs", S_IFDIR, .children = &proc_sys_fs_children},
+    {"kernel", S_IFDIR, .children = &proc_sys_kernel_children},
+    {"net", S_IFDIR, .children = &proc_sys_net_children},
+    {"vm", S_IFDIR, .children = &proc_sys_vm_children},
 });
 
-static struct proc_children proc_sys_children = PROC_CHILDREN({
-    {"kernel", S_IFDIR, .children = &proc_sys_kernel_children},
-});
+// what mount(2) takes and Linux knows
+static int proc_show_filesystems(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "nodev\tproc\nnodev\ttmpfs\nnodev\tdevpts\n");
+    return 0;
+}
 
 // Forward declaration for /proc/net
 extern struct proc_children proc_net_children;
@@ -321,6 +396,7 @@ extern struct proc_children proc_fs_children;
 // in alphabetical order
 struct proc_dir_entry proc_root_entries[] = {
     {"cpuinfo", .show = proc_show_cpuinfo},
+    {"filesystems", .show = proc_show_filesystems},
     {"fs", S_IFDIR, .children = &proc_fs_children},
     {"ish", S_IFDIR, .children = &proc_ish_children},
     {"loadavg", .show = proc_show_loadavg},

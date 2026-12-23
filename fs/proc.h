@@ -1,6 +1,7 @@
 #ifndef FS_PROC_H
 #define FS_PROC_H
 
+#include <stdatomic.h>
 #include "fs/stat.h"
 #include "misc.h"
 
@@ -63,7 +64,7 @@ struct proc_dir_entry {
     unsigned (*nlink)(struct task *task);
 
     struct proc_dir_entry *parent;
-    int inode;
+    atomic_int inode;   // given out by proc_entry_inode
 };
 
 struct proc_children {
@@ -79,6 +80,7 @@ extern struct proc_children proc_ish_children;
 
 mode_t_ proc_entry_mode(struct proc_entry *entry);
 void proc_entry_getname(struct proc_entry *entry, char *buf);
+uint64_t proc_entry_inode(struct proc_entry *entry);
 int proc_entry_stat(struct proc_entry *entry, struct statbuf *stat);
 void proc_entry_cleanup(struct proc_entry *entry);
 
@@ -86,6 +88,7 @@ void free_string_array(char **array);
 
 // /proc/<pid>/mountinfo (fs/proc/root.c)
 int proc_show_mountinfo(struct proc_entry *entry, struct proc_data *buf);
+int proc_show_mounts(struct proc_entry *entry, struct proc_data *buf);
 
 bool proc_dir_read(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry);
 

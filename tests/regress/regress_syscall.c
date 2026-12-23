@@ -37,6 +37,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/sysmacros.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -1286,6 +1287,64 @@ static void test_empty_path(const char *file) {
 }
 
 // smaps: psutil and smem read it, and redis-server does not start without:
+// What programs read of /proc about limits: container detection, daemons that
+// protect themselves, watchers, databases.
+static int proc_line(const char *path, char *buf, size_t size) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, buf, size - 1);
+    close(fd);
+    buf[n < 0 ? 0 : n] = '\0';
+    return n < 0 ? -1 : 0;
+}
+static void test_proc_limits(void) {
+    printf("\n== /proc limits and settings ==\n");
+    static const char *numbers[] = {
+        "vm/max_map_count", "vm/overcommit_memory", "fs/file-max", "fs/nr_open", "fs/pipe-max-size",
+        "fs/inotify/max_user_watches", "fs/inotify/max_user_instances", "fs/inotify/max_queued_events",
+        "net/core/somaxconn", "net/ipv4/ip_local_port_range", "kernel/pid_max", "kernel/cap_last_cap",
+    };
+    char path[128], buf[4096], *end;
+    for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++) {
+        snprintf(path, sizeof(path), "/proc/sys/%s", numbers[i]);
+        check(proc_line(path, buf, sizeof(buf)) == 0 && (strtoll(buf, &end, 10), end != buf), path);
+    }
+    struct utsname u;
+    uname(&u);
+    check(proc_line("/proc/sys/kernel/osrelease", buf, sizeof(buf)) == 0 &&
+          strncmp(buf, u.release, strlen(u.release)) == 0 && buf[strlen(u.release)] == '\n', "osrelease is uname's");
+    check(proc_line("/proc/filesystems", buf, sizeof(buf)) == 0 && strstr(buf, "nodev\tproc\n"), "/proc/filesystems");
+    check(proc_line("/proc/self/cgroup", buf, sizeof(buf)) == 0 && strchr(buf, ':'), "/proc/self/cgroup");
+    check(proc_line("/proc/self/mounts", buf, sizeof(buf)) == 0 && strstr(buf, " / "), "/proc/self/mounts");
+    check(readlink("/proc/self/root", buf, sizeof(buf)) == 1 && buf[0] == '/', "/proc/self/root");
+    // (d_ino 0 is no name for glibc: ls saw half of /proc/self)
+    DIR *d = opendir("/proc/self");
+    int names = 0, same = 0;
+    for (struct dirent *e; d != NULL && (e = readdir(d)) != NULL; ) {
+        struct stat st;
+        snprintf(path, sizeof(path), "/proc/self/%s", e->d_name);
+        if (e->d_name[0] == '.' || lstat(path, &st) < 0)
+            continue;
+        names++;
+        same += e->d_ino != 0 && st.st_ino == e->d_ino;
+    }
+    closedir(d);
+    check(names > 10 && same == names, "names in /proc have their inode number");
+    int fd = open("/proc/self/oom_score_adj", O_RDWR);
+    check(fd >= 0 && write(fd, "300\n", 4) == 4, "oom_score_adj can be raised");
+    close(fd);
+    pid_t pid = fork();
+    if (pid == 0)
+        _exit(proc_line("/proc/self/oom_score_adj", buf, sizeof(buf)) < 0 || strcmp(buf, "300\n") != 0);
+    int status;
+    waitpid(pid, &status, 0);
+    check(status == 0, "a child inherits oom_score_adj");
+    fd = open("/proc/self/oom_score_adj", O_WRONLY);
+    check(write(fd, "2000", 4) == -1 && errno == EINVAL, "oom_score_adj out of range");
+    close(fd);
+}
+
 // its forked child wants a dirty page it wrote to show as Shared_Dirty.
 static long smaps_field(const char *path, unsigned long addr, const char *field) {
     FILE *f = fopen(path, "r");
@@ -1446,6 +1505,7 @@ int main(int argc, char **argv) {
     test_mremap_move_anon();
     test_empty_path(file);
     test_smaps();
+    test_proc_limits();
     test_proc_lists_processes();
     test_connect_refused_again();
 #if defined(__aarch64__)

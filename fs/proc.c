@@ -27,8 +27,6 @@ static int proc_lookup(const char *path, struct proc_entry *entry) {
             else
                 // this asserts that an entry has a unique parent
                 assert(next_entry.meta->parent == entry->meta);
-            if (next_entry.meta->inode == 0)
-                next_entry.meta->inode = named ? 1 << 20 : index + 1;
 
             proc_entry_getname(&next_entry, entry_name);
             if (named || strcmp(entry_name, component) == 0)
@@ -226,7 +224,7 @@ static int proc_readdir(struct fd *fd, struct dir_entry *entry) {
     if (!any_left)
         return 0;
     proc_entry_getname(&proc_entry, entry->name);
-    entry->inode = proc_entry.meta->inode;
+    entry->inode = proc_entry_inode(&proc_entry);
     proc_entry_cleanup(&proc_entry);
     return 1;
 }

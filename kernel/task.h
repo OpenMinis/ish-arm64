@@ -240,6 +240,8 @@ struct tgroup {
     struct task *leader; // immutable
     struct rusage_ rusage;
 
+    int oom_score_adj; // /proc/<pid>/oom_score_adj: kept and inherited, no more
+
     // locked by pids_lock
     pid_t_ sid, pgid;
     struct list session;
