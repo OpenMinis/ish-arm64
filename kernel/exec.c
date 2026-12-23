@@ -887,11 +887,43 @@ static bool guest_file_is_shebang_script(const char *path) {
     return n == 2 && magic[0] == '#' && magic[1] == '!';
 }
 
+static dword_t do_execve_user(const char *filename, addr_t argv_addr, addr_t envp_addr);
+
 dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
     char filename[MAX_PATH];
     if (user_read_string(filename_addr, filename, sizeof(filename)))
         return _EFAULT;
+    return do_execve_user(filename, argv_addr, envp_addr);
+}
 
+// fexecve() is this with AT_EMPTY_PATH
+dword_t sys_execveat(fd_t at_f, addr_t filename_addr, addr_t argv_addr, addr_t envp_addr, int_t flags) {
+    char name[MAX_PATH], filename[MAX_PATH];
+    if (user_read_string(filename_addr, name, sizeof(name)))
+        return _EFAULT;
+    STRACE("execveat(%d, \"%.1000s\", %#x)", at_f, name, flags);
+    if (flags & ~(AT_EMPTY_PATH_ | AT_SYMLINK_NOFOLLOW_))
+        return _EINVAL;
+    if (name[0] == '\0' && !(flags & AT_EMPTY_PATH_))
+        return _ENOENT;
+    if (name[0] == '/' || (at_f == AT_FDCWD_ && name[0] != '\0'))
+        return do_execve_user(name, argv_addr, envp_addr);
+
+    struct fd *at = at_f == AT_FDCWD_ ? current->fs->pwd : f_get(at_f);
+    if (at == NULL)
+        return _EBADF;
+    if (at->mount == NULL)
+        return _EACCES;
+    int err = generic_getpath(at, filename);
+    if (err < 0)
+        return err;
+    size_t len = strlen(filename);
+    if (name[0] != '\0' && snprintf(filename + len, sizeof(filename) - len, "/%s", name) >= (int) (sizeof(filename) - len))
+        return _ENAMETOOLONG;
+    return do_execve_user(filename, argv_addr, envp_addr);
+}
+
+static dword_t do_execve_user(const char *filename, addr_t argv_addr, addr_t envp_addr) {
     int err = _ENOMEM;
     char *argv = malloc(ARGV_MAX);
     if (argv == NULL)

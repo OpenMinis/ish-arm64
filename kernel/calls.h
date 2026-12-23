@@ -34,6 +34,7 @@ dword_t sys_clone3(addr_t args_addr, dword_t size);
 dword_t sys_fork(void);
 dword_t sys_vfork(void);
 dword_t sys_execve(addr_t file, addr_t argv, addr_t envp);
+dword_t sys_execveat(fd_t at_f, addr_t file, addr_t argv, addr_t envp, int_t flags);
 // Most bytes an exec's argv (or envp) may take: every string with its NUL,
 // plus the final NUL. More fails with E2BIG. The CLI's initial exec
 // (xX_main_Xx.h) holds itself to the same limit.
@@ -67,7 +68,7 @@ addr_t sys_mremap(addr_t addr, addr_t old_len, addr_t new_len, dword_t flags, ad
 dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice);
 dword_t sys_mbind(addr_t addr, dword_t len, int_t mode, addr_t nodemask, dword_t maxnode, uint_t flags);
 int_t sys_mlock(addr_t addr, dword_t len);
-int_t sys_msync(addr_t addr, dword_t len, int_t flags);
+int_t sys_msync(addr_t addr, addr_t len, int_t flags);
 int_t sys_membarrier(int_t cmd, uint_t flags, int_t cpu_id);
 dword_t sys_mincore(addr_t addr, addr_t length, addr_t vec_addr);
 
@@ -203,10 +204,10 @@ dword_t sys_utime(addr_t path_addr, addr_t times_addr);
 dword_t sys_times( addr_t tbuf);
 dword_t sys_umask(dword_t mask);
 
-dword_t sys_sendfile(fd_t out_fd, fd_t in_fd, addr_t offset_addr, dword_t count);
-dword_t sys_sendfile64(fd_t out_fd, fd_t in_fd, addr_t offset_addr, dword_t count);
-dword_t sys_splice(fd_t in_fd, addr_t in_off_addr, fd_t out_fd, addr_t out_off_addr, dword_t count, dword_t flags);
-dword_t sys_copy_file_range(fd_t in_fd, addr_t in_off, fd_t out_fd, addr_t out_off, dword_t len, uint_t flags);
+dword_t sys_sendfile(fd_t out_fd, fd_t in_fd, addr_t offset_addr, addr_t count);
+dword_t sys_sendfile64(fd_t out_fd, fd_t in_fd, addr_t offset_addr, addr_t count);
+dword_t sys_splice(fd_t in_fd, addr_t in_off_addr, fd_t out_fd, addr_t out_off_addr, addr_t count, dword_t flags);
+dword_t sys_copy_file_range(fd_t in_fd, addr_t in_off, fd_t out_fd, addr_t out_off, addr_t len, uint_t flags);
 
 dword_t sys_statfs(addr_t path_addr, addr_t buf_addr);
 dword_t sys_statfs64(addr_t path_addr, dword_t buf_size, addr_t buf_addr);

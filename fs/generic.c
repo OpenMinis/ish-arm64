@@ -70,6 +70,9 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
             (flags & O_CREAT_ ? N_PARENT_DIR_WRITE : 0));
     if (err < 0)
         return ERR_PTR(err);
+    // "name/" is a directory, and O_CREAT makes files
+    if (flags & O_CREAT_ && path_raw[0] != '\0' && path_raw[strlen(path_raw) - 1] == '/')
+        return ERR_PTR(_EISDIR);
     bool watched = inotify_active();
     char full_path[MAX_PATH];
     if (watched)

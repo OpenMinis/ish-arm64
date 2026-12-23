@@ -21,7 +21,7 @@ int_t sys_pidfd_open(pid_t_ pid, uint_t flags) {
     STRACE("pidfd_open(%d, %#x)", pid, flags);
     // Only PIDFD_NONBLOCK (== O_NONBLOCK) is defined; iSH pidfds never block on
     // read anyway, so accept it and ignore.
-    if (flags & ~(O_NONBLOCK_))
+    if (pid <= 0 || flags & ~(O_NONBLOCK_))
         return _EINVAL;
 
     lock(&pids_lock);

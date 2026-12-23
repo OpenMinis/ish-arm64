@@ -1360,6 +1360,11 @@ dword_t sys_fchownat(fd_t at_f, addr_t path_addr, dword_t owner, dword_t group, 
         return 0;
     int err;
     bool follow_links = flags & AT_SYMLINK_NOFOLLOW_ ? false : true;
+    // nothing to change, but it has to be there
+    if (owner == (uid_t) -1 && group == (uid_t) -1) {
+        struct statbuf stat;
+        return generic_statat(at, path, &stat, follow_links);
+    }
     if (owner != (uid_t) -1) {
         err = generic_setattrat(at, path, make_attr(uid, owner), follow_links);
         if (err < 0)
@@ -1388,7 +1393,7 @@ dword_t sys_truncate64(addr_t path_addr, off_t_ size) {
     char path[MAX_PATH];
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
-    return generic_setattrat(NULL, path, make_attr(size, size), true);
+    return generic_setattrat(AT_PWD, path, make_attr(size, size), true);
 }
 
 dword_t sys_ftruncate64(fd_t f, off_t_ size) {
@@ -1418,7 +1423,7 @@ dword_t sys_truncate64(addr_t path_addr, dword_t size_low, dword_t size_high) {
     char path[MAX_PATH];
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
-    return generic_setattrat(NULL, path, make_attr(size, size), true);
+    return generic_setattrat(AT_PWD, path, make_attr(size, size), true);
 }
 
 dword_t sys_ftruncate64(fd_t f, dword_t size_low, dword_t size_high) {
@@ -1481,164 +1486,157 @@ dword_t sys_fsync(fd_t f) {
 }
 
 // a few stubs
-dword_t sys_sendfile(fd_t out_fd, fd_t in_fd, addr_t offset_addr, dword_t count) {
+// sendfile, copy_file_range and splice: through a buffer, from *in_off (or
+// where the file stands) to *out_off (likewise). What `out` does not take,
+// like a non-blocking socket that is full, counts as not read: without that
+// it was lost, and a server sending a file left holes in it. So `in` has to
+// be a file that can go back, or `out` one that takes everything.
+#define TRANSFER_MAX 0x7ffff000   // as Linux; a count over 4 GB must not wrap to 0
+#define TRANSFER_BUF (64 * 1024)
+static int_t transfer(struct fd *in, off_t_ *in_off, struct fd *out, off_t_ *out_off, addr_t count, bool once) {
+    if (in_off != NULL ? in->ops->pread == NULL : in->ops->read == NULL && in->ops->pread == NULL)
+        return _EINVAL;
+    if (out_off != NULL ? out->ops->pwrite == NULL : out->ops->write == NULL && out->ops->pwrite == NULL)
+        return _EINVAL;
+    if (count > TRANSFER_MAX)
+        count = TRANSFER_MAX;
+    size_t size = count < TRANSFER_BUF ? count : TRANSFER_BUF;
+    if (size == 0)
+        return 0;
+    char *buf = malloc(size);
+    if (buf == NULL)
+        return _ENOMEM;
+
+    size_t total = 0;
+    ssize_t err = 0;
+    while (total < count) {
+        size_t chunk = count - total < size ? count - total : size;
+        bool by_read = in_off == NULL && in->ops->read != NULL;
+        // An _EINTR is retried only when no guest signal is behind it: retrying
+        // a pending one forever kept a SIGKILLed copy from ever returning.
+        ssize_t nread;
+        do {
+            nread = by_read ? in->ops->read(in, buf, chunk) :
+                in->ops->pread(in, buf, chunk, in_off != NULL ? *in_off : (off_t_) in->offset);
+        } while (nread == _EINTR && realfs_eintr_retry());
+        if (nread <= 0) {
+            err = nread;
+            break;
+        }
+
+        bool by_write = out_off == NULL && out->ops->write != NULL;
+        ssize_t nwritten;
+        do {
+            nwritten = by_write ? out->ops->write(out, buf, nread) :
+                out->ops->pwrite(out, buf, nread, out_off != NULL ? *out_off : (off_t_) out->offset);
+        } while (nwritten == _EINTR && realfs_eintr_retry());
+        ssize_t taken = nwritten > 0 ? nwritten : 0;
+        if (in_off != NULL)
+            *in_off += taken;
+        else if (!by_read)
+            in->offset += taken;
+        else if (taken < nread && in->ops->lseek != NULL)
+            in->ops->lseek(in, taken - nread, LSEEK_CUR);
+        if (out_off != NULL)
+            *out_off += taken;
+        else if (!by_write)
+            out->offset += taken;
+        total += taken;
+        if (nwritten < nread) {
+            err = nwritten < 0 ? nwritten : 0;
+            break;
+        }
+        if (once || !realfs_eintr_retry())
+            break;
+    }
+    free(buf);
+    inotify_note_write(out, total);
+    return total > 0 ? (int_t) total : (int_t) err;
+}
+
+dword_t sys_sendfile(fd_t out_fd, fd_t in_fd, addr_t offset_addr, addr_t count) {
     return sys_sendfile64(out_fd, in_fd, offset_addr, count);
 }
-dword_t sys_sendfile64(fd_t out_fd, fd_t in_fd, addr_t offset_addr, dword_t count) {
-    STRACE("sendfile64(%d, %d, 0x%x, %d)", out_fd, in_fd, offset_addr, count);
+dword_t sys_sendfile64(fd_t out_fd, fd_t in_fd, addr_t offset_addr, addr_t count) {
+    STRACE("sendfile64(%d, %d, 0x%x, %lld)", out_fd, in_fd, offset_addr, (long long) count);
     struct fd *in = f_get(in_fd);
     if (in == NULL)
         return _EBADF;
     struct fd *out = f_get(out_fd);
     if (out == NULL)
         return _EBADF;
-    if (!in->ops->read && !in->ops->pread)
-        return _EINVAL;
-    if (!out->ops->write)
+    if (!S_ISREG(in->type) && !S_ISBLK(in->type))
         return _EINVAL;
 
-    off_t_ offset = -1;
-    if (offset_addr != 0) {
-        if (user_get(offset_addr, offset))
-            return _EFAULT;
-    }
-
-    size_t remaining = count;
-    size_t total = 0;
-    char buf[4096];
-    while (remaining > 0) {
-        size_t chunk = remaining < sizeof(buf) ? remaining : sizeof(buf);
-        ssize_t nread;
-        if (offset_addr != 0) {
-            if (!in->ops->pread)
-                return _EINVAL;
-            nread = in->ops->pread(in, buf, chunk, offset);
-        } else {
-            if (in->ops->read) {
-                nread = in->ops->read(in, buf, chunk);
-            } else {
-                nread = in->ops->pread(in, buf, chunk, in->offset);
-                if (nread > 0)
-                    in->offset += nread;
-            }
-        }
-        if (nread < 0)
-            return total > 0 ? (dword_t) total : (dword_t) nread;
-        if (nread == 0)
-            break;
-
-        ssize_t nwritten = out->ops->write(out, buf, nread);
-        if (nwritten < 0)
-            return total > 0 ? (dword_t) total : (dword_t) nwritten;
-
-        total += nwritten;
-        remaining -= nwritten;
-        if (offset_addr != 0)
-            offset += nwritten;
-
-        if (nwritten < nread)
-            break;
-    }
-
-    inotify_note_write(out, total);
-    if (offset_addr != 0) {
-        if (user_put(offset_addr, offset))
-            return _EFAULT;
-    }
-    return total;
+    off_t_ offset;
+    if (offset_addr != 0 && user_get(offset_addr, offset))
+        return _EFAULT;
+    int_t res = transfer(in, offset_addr != 0 ? &offset : NULL, out, NULL, count, false);
+    if (res >= 0 && offset_addr != 0 && user_put(offset_addr, offset))
+        return _EFAULT;
+    return res;
 }
-dword_t sys_splice(fd_t UNUSED(in_fd), addr_t UNUSED(in_off_addr), fd_t UNUSED(out_fd), addr_t UNUSED(out_off_addr), dword_t UNUSED(count), dword_t UNUSED(flags)) {
-    return _EINVAL;
+
+// Between a pipe and a file. Sockets stay _EINVAL, for which everyone has a
+// fallback: bytes taken out of a pipe cannot go back in if the socket is full.
+#define SPLICE_F_NONBLOCK_ 2
+#define SPLICE_PIPE_MAX 16384   // what an empty pipe takes at once on Darwin
+static bool fd_is_pipe(struct fd *fd) {
+    return S_ISFIFO(fd->type) || S_ISFIFO(fd->stat.mode);
 }
+dword_t sys_splice(fd_t in_fd, addr_t in_off_addr, fd_t out_fd, addr_t out_off_addr, addr_t count, dword_t flags) {
+    STRACE("splice(%d, 0x%x, %d, 0x%x, %lld, %d)", in_fd, in_off_addr, out_fd, out_off_addr, (long long) count, flags);
+    struct fd *in = f_get(in_fd);
+    struct fd *out = f_get(out_fd);
+    if (in == NULL || out == NULL)
+        return _EBADF;
+    bool from_pipe = fd_is_pipe(in), to_pipe = fd_is_pipe(out);
+    if ((from_pipe && in_off_addr != 0) || (to_pipe && out_off_addr != 0))
+        return _ESPIPE;
+    if (from_pipe == to_pipe || !S_ISREG(from_pipe ? out->type : in->type))
+        return _EINVAL;
+    if (flags & SPLICE_F_NONBLOCK_ && count > 0) {
+        struct fd *pipe = from_pipe ? in : out;
+        if (pipe->ops->poll != NULL && !(pipe->ops->poll(pipe) & (from_pipe ? POLL_READ | POLL_HUP : POLL_WRITE | POLL_ERR)))
+            return _EAGAIN;
+    }
+
+    off_t_ in_off, out_off;
+    if ((in_off_addr != 0 && user_get(in_off_addr, in_off)) ||
+            (out_off_addr != 0 && user_get(out_off_addr, out_off)))
+        return _EFAULT;
+    if (to_pipe && count > SPLICE_PIPE_MAX)
+        count = SPLICE_PIPE_MAX;
+    int_t res = transfer(in, in_off_addr != 0 ? &in_off : NULL, out, out_off_addr != 0 ? &out_off : NULL, count, true);
+    if (res >= 0 && ((in_off_addr != 0 && user_put(in_off_addr, in_off)) ||
+            (out_off_addr != 0 && user_put(out_off_addr, out_off))))
+        return _EFAULT;
+    return res;
+}
+
 dword_t sys_copy_file_range(fd_t in_fd, addr_t in_off_addr, fd_t out_fd,
-        addr_t out_off_addr, dword_t len, uint_t flags) {
-    STRACE("copy_file_range(%d, 0x%x, %d, 0x%x, %d, %d)", in_fd, in_off_addr, out_fd, out_off_addr, len, flags);
+        addr_t out_off_addr, addr_t len, uint_t flags) {
+    STRACE("copy_file_range(%d, 0x%x, %d, 0x%x, %lld, %d)", in_fd, in_off_addr, out_fd, out_off_addr, (long long) len, flags);
     if (flags != 0)
         return _EINVAL;
     struct fd *in = f_get(in_fd);
-    if (in == NULL)
-        return _EBADF;
     struct fd *out = f_get(out_fd);
-    if (out == NULL)
+    if (in == NULL || out == NULL)
         return _EBADF;
-    if (!in->ops->read && !in->ops->pread)
+    if (S_ISDIR(in->type) || S_ISDIR(out->type))
+        return _EISDIR;
+    if (!S_ISREG(in->type) || !S_ISREG(out->type))
         return _EINVAL;
-    if (!out->ops->write && !out->ops->pwrite)
-        return _EINVAL;
 
-    off_t_ in_off = -1, out_off = -1;
-    if (in_off_addr != 0) {
-        if (user_get(in_off_addr, in_off))
-            return _EFAULT;
-    }
-    if (out_off_addr != 0) {
-        if (user_get(out_off_addr, out_off))
-            return _EFAULT;
-    }
-
-    // An _EINTR is retried only when no guest signal is behind it: retrying
-    // a pending one forever kept a SIGKILLed copy from ever returning.
-    char buf[4096];
-    dword_t remaining = len, total = 0;
-    while (remaining > 0) {
-        size_t chunk = remaining < sizeof(buf) ? remaining : sizeof(buf);
-        ssize_t nread;
-        if (in_off >= 0) {
-            if (in->ops->pread) {
-                do { nread = in->ops->pread(in, buf, chunk, in_off); } while (nread == _EINTR && realfs_eintr_retry());
-            } else {
-                do { nread = in->ops->read(in, buf, chunk); } while (nread == _EINTR && realfs_eintr_retry());
-            }
-            if (nread > 0) in_off += nread;
-        } else {
-            if (in->ops->read) {
-                do { nread = in->ops->read(in, buf, chunk); } while (nread == _EINTR && realfs_eintr_retry());
-            } else {
-                do { nread = in->ops->pread(in, buf, chunk, in->offset); } while (nread == _EINTR && realfs_eintr_retry());
-                if (nread > 0) in->offset += nread;
-            }
-        }
-        if (nread <= 0) {
-            if (nread < 0 && total == 0) return nread;
-            break;
-        }
-
-        ssize_t nwritten;
-        if (out_off >= 0) {
-            if (out->ops->pwrite) {
-                do { nwritten = out->ops->pwrite(out, buf, nread, out_off); } while (nwritten == _EINTR && realfs_eintr_retry());
-            } else {
-                do { nwritten = out->ops->write(out, buf, nread); } while (nwritten == _EINTR && realfs_eintr_retry());
-            }
-            if (nwritten > 0) out_off += nwritten;
-        } else {
-            if (out->ops->write) {
-                do { nwritten = out->ops->write(out, buf, nread); } while (nwritten == _EINTR && realfs_eintr_retry());
-            } else {
-                do { nwritten = out->ops->pwrite(out, buf, nread, out->offset); } while (nwritten == _EINTR && realfs_eintr_retry());
-                if (nwritten > 0) out->offset += nwritten;
-            }
-        }
-        if (nwritten <= 0) {
-            if (nwritten < 0 && total == 0) return nwritten;
-            break;
-        }
-        total += nwritten;
-        remaining -= nwritten;
-        if (nwritten < nread)
-            break;
-    }
-
-    inotify_note_write(out, total);
-    if (in_off_addr != 0) {
-        if (user_put(in_off_addr, in_off))
-            return _EFAULT;
-    }
-    if (out_off_addr != 0) {
-        if (user_put(out_off_addr, out_off))
-            return _EFAULT;
-    }
-    return total;
+    off_t_ in_off, out_off;
+    if ((in_off_addr != 0 && user_get(in_off_addr, in_off)) ||
+            (out_off_addr != 0 && user_get(out_off_addr, out_off)))
+        return _EFAULT;
+    int_t res = transfer(in, in_off_addr != 0 ? &in_off : NULL, out, out_off_addr != 0 ? &out_off : NULL, len, false);
+    if (res >= 0 && ((in_off_addr != 0 && user_put(in_off_addr, in_off)) ||
+            (out_off_addr != 0 && user_put(out_off_addr, out_off))))
+        return _EFAULT;
+    return res;
 }
 
 // [xattr] Extended attribute syscalls (setxattr ... fremovexattr), backed by

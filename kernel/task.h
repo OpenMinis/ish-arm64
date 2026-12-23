@@ -41,6 +41,8 @@ struct task {
     bool keepcaps; // prctl(PR_SET_KEEPCAPS): root's permissions outlive setuid; cleared by exec
     bool kept_setid; // they did: may still change its user and groups; until capset or exec
     dword_t dropped_caps; // prctl(PR_CAPBSET_DROP)
+    qword_t affinity; // sched_setaffinity, 0 for all CPUs; kept by fork and exec, like nice
+    int nice;
     unsigned long long start_ticks; // CLOCK_MONOTONIC at creation, in 1/100 s (/proc/pid/stat starttime)
     int pdeath_signal; // prctl(PR_SET_PDEATHSIG): sent when the parent thread exits; 0 in a new child
 

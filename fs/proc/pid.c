@@ -115,8 +115,8 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     proc_printf(buf, "%ld ", (long) clock_from_timeval(children->utime));
     proc_printf(buf, "%ld ", (long) clock_from_timeval(children->stime));
 
-    proc_printf(buf, "%ld ", 20l); // priority (not adjustable)
-    proc_printf(buf, "%ld ", 0l); // nice (also not adjustable)
+    proc_printf(buf, "%ld ", 20l + task->nice); // priority
+    proc_printf(buf, "%ld ", (long) task->nice);
     proc_printf(buf, "%ld ", list_size(&task->group->threads));
     proc_printf(buf, "%ld ", 0l); // itimer value (deprecated, always 0)
     // codex keeps (pid, starttime) to know its background server again, and
@@ -227,14 +227,24 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
     proc_printf(buf, "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\nCapAmb:\t%016llx\n",
             0ull, permitted, task->euid == 0 ? permitted : 0ull, (unsigned long long) (ROOT_CAPS & ~task->dropped_caps), 0ull);
     proc_printf(buf, "NoNewPrivs:\t%d\nSeccomp:\t0\n", task->no_new_privs);
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    if (cpus < 1 || cpus > 32)
-        cpus = cpus < 1 ? 1 : 32;
-    proc_printf(buf, "Cpus_allowed:\t%x\n", (unsigned) ((1ull << cpus) - 1));
-    if (cpus > 1)
-        proc_printf(buf, "Cpus_allowed_list:\t0-%ld\n", cpus - 1);
+    qword_t cpus = task_affinity(task);
+    if (cpus >> 32 != 0)
+        proc_printf(buf, "Cpus_allowed:\t%08x,%08x\n", (dword_t) (cpus >> 32), (dword_t) cpus);
     else
-        proc_printf(buf, "Cpus_allowed_list:\t0\n");
+        proc_printf(buf, "Cpus_allowed:\t%x\n", (dword_t) cpus);
+    proc_printf(buf, "Cpus_allowed_list:");
+    const char *before = "\t";
+    for (int cpu = 0; cpu < 64; cpu++) {
+        if (!(cpus >> cpu & 1))
+            continue;
+        int last = cpu;
+        while (last < 63 && cpus >> (last + 1) & 1)
+            last++;
+        proc_printf(buf, last > cpu ? "%s%d-%d" : "%s%d", before, cpu, last);
+        before = ",";
+        cpu = last;
+    }
+    proc_printf(buf, "\n");
     proc_printf(buf, "voluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n");
 
     unlock(&task->sighand->lock);

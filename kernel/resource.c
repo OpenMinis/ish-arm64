@@ -304,41 +304,88 @@ int_t sys_getcpu(addr_t cpu_addr, addr_t node_addr, addr_t tcache_addr) {
     return 0;
 }
 
+// Affinity and nice values do nothing to the host's scheduling, but programs
+// go by them: `taskset -c 0 nproc`, or a library that sizes its thread pool.
+static unsigned guest_cpus(void) {
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    const char *e = getenv("ISH_FAKE_NCPU");
+    if (e != NULL && atoi(e) > 0)
+        cpus = atoi(e);
+    return cpus < 1 ? 1 : cpus > 64 ? 64 : (unsigned) cpus;
+}
+qword_t task_affinity(struct task *task) {
+    unsigned cpus = guest_cpus();
+    qword_t all = cpus == 64 ? ~(qword_t) 0 : ((qword_t) 1 << cpus) - 1;
+    qword_t mask = task->affinity & all;
+    return mask != 0 ? mask : all;
+}
+
 int_t sys_sched_getaffinity(pid_t_ pid, dword_t cpusetsize, addr_t cpuset_addr) {
     STRACE("sched_getaffinity(%d, %d, %#x)", pid, cpusetsize, cpuset_addr);
-    if (pid != 0) {
-        lock(&pids_lock);
-        struct task *task = pid_get_task(pid);
-        unlock(&pids_lock);
-        if (task == NULL)
-            return _ESRCH;
-    }
-
-    unsigned cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    { const char *e = getenv("ISH_FAKE_NCPU"); if (e) { int n = atoi(e); if (n > 0) cpus = n; } }
-    char cpuset[cpus / 8 + 1];
-    if (cpusetsize < sizeof(cpuset))
+    lock(&pids_lock);
+    struct task *task = pid == 0 ? current : pid_get_task(pid);
+    qword_t mask = task != NULL ? task_affinity(task) : 0;
+    unlock(&pids_lock);
+    if (task == NULL)
+        return _ESRCH;
+    dword_t size = guest_cpus() / 8 + 1;
+    if (size > sizeof(mask))
+        size = sizeof(mask);
+    if (cpusetsize < size)
         return _EINVAL;
-    memset(cpuset, 0, sizeof(cpuset));
-    for (unsigned i = 0; i < cpus; i++)
-        bit_set(i, cpuset);
-    if (user_write(cpuset_addr, cpuset, sizeof(cpuset)))
+    if (user_write(cpuset_addr, &mask, size))
         return _EFAULT;
     // return the number of bytes written
-    return sizeof(cpuset);
+    return size;
 }
-int_t sys_sched_setaffinity(pid_t_ UNUSED(pid), dword_t UNUSED(cpusetsize), addr_t UNUSED(cpuset_addr)) {
-    // meh
-    return 0;
+int_t sys_sched_setaffinity(pid_t_ pid, dword_t cpusetsize, addr_t cpuset_addr) {
+    STRACE("sched_setaffinity(%d, %d, %#x)", pid, cpusetsize, cpuset_addr);
+    qword_t mask = 0;
+    if (user_read(cpuset_addr, &mask, cpusetsize < sizeof(mask) ? cpusetsize : sizeof(mask)))
+        return _EFAULT;
+    unsigned cpus = guest_cpus();
+    if (cpus < 64)
+        mask &= ((qword_t) 1 << cpus) - 1;
+    if (mask == 0)
+        return _EINVAL;
+    lock(&pids_lock);
+    struct task *task = pid == 0 ? current : pid_get_task(pid);
+    if (task != NULL)
+        task->affinity = mask;
+    unlock(&pids_lock);
+    return task != NULL ? 0 : _ESRCH;
 }
 
+#define PRIO_PROCESS_ 0
+#define PRIO_USER_ 2
 int_t sys_getpriority(int_t which, pid_t_ who) {
     STRACE("getpriority(%d, %d)", which, who);
-    return 20;
+    if (which < PRIO_PROCESS_ || which > PRIO_USER_)
+        return _EINVAL;
+    if (which != PRIO_PROCESS_)
+        return 20 - current->nice;
+    lock(&pids_lock);
+    struct task *task = who == 0 ? current : pid_get_task(who);
+    int_t res = task != NULL ? 20 - task->nice : _ESRCH;
+    unlock(&pids_lock);
+    return res;
 }
 int_t sys_setpriority(int_t which, pid_t_ who, int_t prio) {
     STRACE("setpriority(%d, %d, %d)", which, who, prio);
-    return 0;
+    if (which < PRIO_PROCESS_ || which > PRIO_USER_)
+        return _EINVAL;
+    prio = prio < -20 ? -20 : prio > 19 ? 19 : prio;
+    lock(&pids_lock);
+    struct task *task = which != PRIO_PROCESS_ || who == 0 ? current : pid_get_task(who);
+    int err = 0;
+    if (task == NULL)
+        err = _ESRCH;
+    else if (prio < task->nice && !superuser())
+        err = _EACCES;
+    else
+        task->nice = prio;
+    unlock(&pids_lock);
+    return err;
 }
 
 // realtime scheduling stubs
@@ -363,11 +410,24 @@ int_t sys_sched_setscheduler(pid_t_ UNUSED(pid), int_t policy, addr_t param_addr
     return 0;
 }
 
+// SCHED_FIFO and SCHED_RR have priorities; OTHER, BATCH and IDLE have one, 0
+static int_t sched_priority_limit(int_t policy, int_t limit) {
+    if (policy == 1 || policy == 2)
+        return limit;
+    return policy == SCHED_OTHER_ || policy == 3 || policy == 5 ? 0 : _EINVAL;
+}
 int_t sys_sched_get_priority_max(int_t policy) {
     STRACE("sched_get_priority_max(%d)", policy);
-    if (policy == 0)
-        return 0;
-    return _EINVAL;
+    return sched_priority_limit(policy, 99);
+}
+int_t sys_sched_get_priority_min(int_t policy) {
+    STRACE("sched_get_priority_min(%d)", policy);
+    return sched_priority_limit(policy, 1);
+}
+
+int_t sys_sched_rr_get_interval(pid_t_ UNUSED(pid), addr_t interval_addr) {
+    struct timespec_ interval = {.nsec = 4000000};   // one tick of a kernel at 250 Hz
+    return user_put(interval_addr, interval) ? _EFAULT : 0;
 }
 
 int_t sys_ioprio_get(int_t UNUSED(which), int_t UNUSED(who), int_t UNUSED(ioprio)) {
