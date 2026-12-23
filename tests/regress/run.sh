@@ -204,19 +204,17 @@ else
         status=1
     fi
 
-    # The 60 s idle safety valve leaves a listening server alone and ends
-    # other idle waiters without wedging (FIX-261212-19: it exited with
-    # poll->lock held). Takes over a minute.
+    # Waits of over a minute without a tty: nobody ends them. Takes that long.
     echo
-    echo "########## poll idle safety valve ##########"
-    if "$CC_GUEST" -static -O0 -Wall -o "$GUEST_ROOT/tmp/regress_poll_idle_valve" \
-            tests/regress/regress_poll_idle_valve.c; then
-        out=$(timeout 150 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_poll_idle_valve 75 2>/dev/null | tail -1)
+    echo "########## idle for over a minute ##########"
+    if "$CC_GUEST" -static -O0 -Wall -o "$GUEST_ROOT/tmp/regress_poll_idle" \
+            tests/regress/regress_poll_idle.c; then
+        out=$(timeout 150 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_poll_idle 75 2>/dev/null | tail -1)
         echo "$out"
         echo "$out" | grep -q '^PASS' || status=1
-        rm -f "$GUEST_ROOT/tmp/regress_poll_idle_valve"
+        rm -f "$GUEST_ROOT/tmp/regress_poll_idle"
     else
-        echo "failed to build regress_poll_idle_valve" >&2
+        echo "failed to build regress_poll_idle" >&2
         status=1
     fi
 

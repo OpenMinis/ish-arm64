@@ -1,22 +1,13 @@
-// FIX-261212-19: poll_wait's 60 s idle safety valve.
+// A process that waits for more than a minute is idle, not stuck.
 //
-//   regress_poll_idle_valve [seconds]     (default 75, must be > 60)
+//   regress_poll_idle [seconds]     (default 75, must be > 60)
 //
-// The valve ends a tty-less process whose group made no progress for 60 s
-// while it waits in poll/select/epoll (V8 / libuv exit hangs). It used to
-// call do_exit_group() from inside poll_wait with poll->lock held; the exit
-// closed the set's member fds, whose cleanup takes poll->lock, so the thread
-// waited on itself forever and its fds never closed. An idle adb server
-// (epoll on its listening socket) was the common victim: its port kept
-// completing TCP handshakes in the host's backlog, and every later
-// `adb devices` / `adb connect` hung on it.
-//
-// Two detached children (setsid: no controlling tty):
-//   server - epoll_wait on a listening socket, answers "OK" to a client.
-//            A server idles by design: the valve must leave it alone.
-//   idler  - epoll_wait on one end of a socketpair, nothing ever comes.
-//            The valve still ends it, and it must leave (exit status 0).
-// After the wait the parent connects to the server and reaps the idler.
+// poll_wait() used to end a tty-less process whose group made no progress for
+// 60 s, with status 0. Three detached children (setsid: no controlling tty):
+//   server - epoll_wait on a listening socket, answers "OK" to a client
+//   idler  - epoll_wait without a timeout on a socket nothing comes from:
+//            still there afterwards
+//   timed  - poll() with a timeout of over 60 s: returns 0 when it is up
 // Prints "PASS" or "FAIL: <why>" as its last line.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -70,13 +61,24 @@ static void idle(void) {
     epoll_ctl(e, EPOLL_CTL_ADD, sv[0], &ev);
     struct epoll_event got;
     epoll_wait(e, &got, 1, -1);
-    _exit(3); // nothing ever arrives: only the valve ends this
+    _exit(3);
+}
+
+static void timed(int seconds) {
+    setsid();
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
+        _exit(2);
+    struct pollfd p = {.fd = sv[0], .events = POLLIN};
+    time_t t = time(NULL);
+    int r = poll(&p, 1, seconds * 1000);
+    _exit(r == 0 && time(NULL) - t >= seconds - 1 ? 7 : 3);
 }
 
 int main(int argc, char **argv) {
     int seconds = argc > 1 ? atoi(argv[1]) : 75;
     if (seconds <= 60) {
-        printf("FAIL: the wait must be longer than the valve's 60 s\n");
+        printf("FAIL: the wait must be longer than 60 s\n");
         return 1;
     }
     int p[2];
@@ -96,6 +98,9 @@ int main(int argc, char **argv) {
     pid_t idler = fork();
     if (idler == 0)
         idle();
+    pid_t timer = fork();
+    if (timer == 0)
+        timed(seconds - 5);
 
     printf("waiting %d s (server on port %d, idler pid %d)\n", seconds, port, idler);
     fflush(stdout);
@@ -108,7 +113,7 @@ int main(int argc, char **argv) {
                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     char buf[4] = {0};
     if (connect(c, (void *) &a, sizeof(a)) < 0) {
-        fail = "connect to the idle server failed (the valve ended it)";
+        fail = "connect to the idle server failed";
     } else {
         struct pollfd pf = {.fd = c, .events = POLLIN};
         if (poll(&pf, 1, 5000) != 1 || read(c, buf, 2) != 2 || memcmp(buf, "OK", 2) != 0)
@@ -118,15 +123,16 @@ int main(int argc, char **argv) {
 
     int status = 0;
     pid_t r = waitpid(idler, &status, WNOHANG);
-    if (fail == NULL && r == 0)
-        fail = "the idler is still there: the valve did not end it, or its exit wedged";
-    else if (fail == NULL && !(WIFEXITED(status) && WEXITSTATUS(status) == 0))
-        fail = "the idler left, but not with exit status 0";
+    if (fail == NULL && r != 0)
+        fail = "the idler was ended";
+    r = waitpid(timer, &status, WNOHANG);
+    if (fail == NULL && !(r == timer && WIFEXITED(status) && WEXITSTATUS(status) == 7))
+        fail = "the timed wait did not end when its time was up";
 
     // A wedged child never goes, even on SIGKILL: do not wait on it forever.
     kill(server, SIGKILL);
-    if (r == 0)
-        kill(idler, SIGKILL);
+    kill(idler, SIGKILL);
+    kill(timer, SIGKILL);
     for (int i = 0; i < 30 && waitpid(server, NULL, WNOHANG) == 0; i++)
         usleep(100000);
     if (fail != NULL) {

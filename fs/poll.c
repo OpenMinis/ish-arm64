@@ -640,6 +640,18 @@ static void poll_spin_report(struct poll *poll_, unsigned spurious,
     }
 }
 
+// Make timeout what is left until the deadline; false if nothing is.
+static bool poll_time_left(struct timespec *timeout, uint64_t deadline_ns) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t now_ns = (uint64_t) now.tv_sec * 1000000000ULL + now.tv_nsec;
+    if (now_ns >= deadline_ns)
+        return false;
+    timeout->tv_sec = (deadline_ns - now_ns) / 1000000000ULL;
+    timeout->tv_nsec = (deadline_ns - now_ns) % 1000000000ULL;
+    return true;
+}
+
 int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struct timespec *timeout) {
     lock(&poll_->lock);
 
@@ -655,7 +667,6 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
         real_poll_update(&poll_->real, poll_->notify_pipe[0], POLL_READ, NULL);
     }
 
-    // TODO this is pretty broken with regards to timeouts
     int res = 0;
     // [T-ish-poll-spin-guard] Consecutive host wakeups that left nothing ready.
     unsigned spurious = 0;
@@ -752,13 +763,9 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
                 poll_stat_deadline++;
                 break; // res is 0: timed out
             }
-            if (timeout != NULL && poll_guard_deadline) {
-                struct timespec now;
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                if ((uint64_t) now.tv_sec * 1000000000ULL + now.tv_nsec >= deadline_ns) {
-                    poll_stat_deadline++;
-                    break; // res is 0: timed out
-                }
+            if (timeout != NULL && poll_guard_deadline && !poll_time_left(timeout, deadline_ns)) {
+                poll_stat_deadline++;
+                break; // res is 0: timed out
             }
         }
 
@@ -837,71 +844,14 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
                 res = _EINTR;
                 break;
             }
-            // Safety valve: if no thread in this process group has
-            // done real work for >60s and there are no live child
-            // processes, force exit. Catches V8/libuv exit cleanup
-            // hangs where the event loop spins idle forever.
-            //
-            // Exceptions:
-            //   - pid 1 (init): legitimately idles, killing halts the system
-            //   - processes with a controlling TTY: interactive shells idle
-            //     waiting for user input and must not be killed
-            //   - a wait on a listening socket: a server idles until a
-            //     client comes (adb's server, `python3 -m http.server`).
-            //     Ending it left a port nobody answers, and every later
-            //     client hung on it (MinisApp FIX-261212-19).
-            bool serving = false;
-            list_for_each_entry(&poll_->poll_fds, poll_fd, fds) {
-                if (sockrestart_is_listening(poll_fd->fd)) {
-                    serving = true;
-                    break;
-                }
-            }
-            if (!serving && current->pid != 1 && current->group->tty == NULL) {
-                // the clock the progress marks are taken with
-                uint64_t now_ns = coarse_now_ns();
-                uint64_t last = atomic_load_explicit(
-                    &current->group->last_progress_ns, memory_order_relaxed);
-                int64_t idle_s = (int64_t)(now_ns - last) / 1000000000LL;
-                if (idle_s >= 60) {
-                    bool has_live_children = false;
-                    int thread_count = 0;
-                    lock(&pids_lock);
-                    lock(&current->group->lock);
-                    struct task *t_iter;
-                    list_for_each_entry(&current->group->threads, t_iter, group_links) {
-                        thread_count++;
-                        struct task *child;
-                        list_for_each_entry(&t_iter->children, child, siblings) {
-                            if (child->group != current->group && !child->zombie)
-                                has_live_children = true;
-                        }
-                    }
-                    unlock(&current->group->lock);
-                    unlock(&pids_lock);
-                    if (!has_live_children) {
-                        if (ish_exec_trace())
-                            printk("SAFETY-VALVE[poll]: pid=%d idle %llds, %d threads → exit_group\n",
-                                   current->pid, (long long)idle_s, thread_count);
-                        // Not from here: poll->lock is held, and the exit
-                        // closes this set's member fds, whose cleanup takes
-                        // poll->lock - the thread waited on itself forever,
-                        // its fds (a listening port) never closed. The
-                        // syscall return does it (kernel/calls.c).
-                        current->idle_exit = true;
-                        res = _EINTR;
-                        break;
-                    }
-                }
-            }
-            if (timeout != NULL) {
-                // Timed wait: subtract elapsed time
-                timeout->tv_sec -= 1;
-                if (timeout->tv_sec < 0) {
-                    // Original timeout expired
-                    break;
-                }
-            }
+            // However long it takes: a process waiting for a timer, a server or
+            // a slow answer is idle, not stuck. (A process without a tty that
+            // had been idle for 60 s used to be ended here, with status 0, to
+            // cover for exit hangs of node: npm install on a slow network
+            // "succeeded" with nothing installed, asyncio.sleep(80) ended the
+            // script. The futex wait had the same until 4227c5c8.)
+            if (timeout != NULL && !poll_time_left(timeout, deadline_ns))
+                break;
             continue;
         }
         lock(&poll_->lock);
