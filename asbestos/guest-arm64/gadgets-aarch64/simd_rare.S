@@ -163,8 +163,9 @@ NAME(simd_rare_insns_end):
  * see guest_arm64_hwcap().
  * Code stream: [gadget addr][rd | rn<<8 | rm<<16]
  */
-.arch_extension dotprod
-.macro make_dot name, insn:vararg
+// .inst: clang 14 (Debian 12) does not know dotprod in .arch_extension.
+// Operands are always v2, v0, v1.
+.macro make_dot name, word
 .gadget \name
     ldr x8, [_pc]
     add _pc, _pc, #8
@@ -175,15 +176,17 @@ NAME(simd_rare_insns_end):
     ldr q0, [x13, x10, lsl #4]
     ldr q1, [x13, x11, lsl #4]
     ldr q2, [x13, x9, lsl #4]
-    \insn
+    .inst \word
     str q2, [x13, x9, lsl #4]
     gret
 .endm
-.irp op, sdot, udot
-make_dot \op\()_2s, \op v2.2s, v0.8b, v1.8b
-make_dot \op\()_4s, \op v2.4s, v0.16b, v1.16b
-.irp i, 0, 1, 2, 3
-make_dot \op\()_2s_\i, \op v2.2s, v0.8b, v1.4b[\i]
-make_dot \op\()_4s_\i, \op v2.4s, v0.16b, v1.4b[\i]
+.macro make_dots op, u
+make_dot \op\()_2s, 0x0e819402 | \u << 29
+make_dot \op\()_4s, 0x4e819402 | \u << 29
+.irp i, 0, 1, 2, 3   // index: H (bit 11), L (bit 21)
+make_dot \op\()_2s_\i, 0x0f81e002 | \u << 29 | (\i & 1) << 21 | (\i >> 1) << 11
+make_dot \op\()_4s_\i, 0x4f81e002 | \u << 29 | (\i & 1) << 21 | (\i >> 1) << 11
 .endr
-.endr
+.endm
+make_dots sdot, 0
+make_dots udot, 1
