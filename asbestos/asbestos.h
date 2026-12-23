@@ -110,6 +110,10 @@ struct fiber_block {
     uintptr_t *jump_ip[FIBER_LINKS];
     bool is_jetsam;
 #ifdef ISH_JIT
+    // How gen_step() generated it, to do that again (gen_again()): GEN_UNITS,
+    // and bit k: it went on with the taken side of the k-th branch it passed.
+    uint8_t gen_how;
+#define GEN_UNITS 0x80
     // times the run loop entered it while jit_pending (in is_jetsam's padding)
     uint16_t jit_heat;
     uintptr_t native_entry;     // hot entry of the native code at code[0], 0 if none

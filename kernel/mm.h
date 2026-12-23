@@ -151,6 +151,7 @@ struct mm {
     // allocation gets its own seq, so "the same seq released twice" is the
     // unambiguous race signal.
     uint64_t seq;
+    bool forked;   // from mm_copy(): not exec'd since
 
     addr_t vdso; // immutable
     addr_t start_brk; // immutable

@@ -354,11 +354,59 @@ static int proc_pid_environ_show(struct proc_entry *entry, struct proc_data *buf
     return proc_show_user_range(entry, buf, true);
 }
 
+// kB of one mapping (smaps) or of all of them (smaps_rollup), by kind.
+struct smaps {
+    unsigned long shared_clean, shared_dirty, private_clean, private_dirty, anon;
+};
+
+static void smaps_print(struct proc_data *buf, const struct smaps *m) {
+    unsigned long pss_dirty = m->private_dirty + m->shared_dirty / 2;
+    unsigned long rss = m->shared_clean + m->shared_dirty + m->private_clean + m->private_dirty;
+    const struct { const char *name; unsigned long kb; } fields[] = {
+        {"Rss:", rss},
+        {"Pss:", pss_dirty + m->private_clean + m->shared_clean / 2},
+        {"Pss_Dirty:", pss_dirty},
+        {"Shared_Clean:", m->shared_clean}, {"Shared_Dirty:", m->shared_dirty},
+        {"Private_Clean:", m->private_clean}, {"Private_Dirty:", m->private_dirty},
+        {"Referenced:", rss}, {"Anonymous:", m->anon},
+        {"KSM:", 0}, {"LazyFree:", 0}, {"AnonHugePages:", 0}, {"ShmemPmdMapped:", 0}, {"FilePmdMapped:", 0},
+        {"Shared_Hugetlb:", 0}, {"Private_Hugetlb:", 0}, {"Swap:", 0}, {"SwapPss:", 0}, {"Locked:", 0},
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+        proc_printf(buf, "%-15s %8lu kB\n", fields[i].name, fields[i].kb);
+}
+
+// Same counting as VmRSS above: what is mapped is resident. Anonymous memory
+// is dirty, a file's clean. ish copies most memory at fork, so it cannot tell
+// which pages a child still has in common with its parent; Linux copies on
+// write and counts them all as shared at first. A forked process shows its
+// memory that way until it execs. (Redis forks, looks at Shared_Dirty of a
+// page it wrote, takes 0 for a kernel that loses writes, and does not start.)
+static struct smaps smaps_of(struct mm *mm, struct pt_entry *pt, unsigned long kb) {
+    struct smaps m = {0};
+    bool anon = pt->flags & P_ANONYMOUS;
+    if (pt->flags & P_SHARED || mm->forked)
+        *(anon ? &m.shared_dirty : &m.shared_clean) = kb;
+    else
+        *(anon ? &m.private_dirty : &m.private_clean) = kb;
+    if (anon)
+        m.anon = kb;
+    return m;
+}
+
+enum maps_kind { MAPS, SMAPS, SMAPS_ROLLUP };
+static void proc_maps_print(struct task *task, struct proc_data *buf, enum maps_kind kind);
+
 void proc_maps_dump(struct task *task, struct proc_data *buf) {
+    proc_maps_print(task, buf, MAPS);
+}
+
+static void proc_maps_print(struct task *task, struct proc_data *buf, enum maps_kind kind) {
     struct mem *mem = task->mem;
     if (mem == NULL)
         return;
 
+    struct smaps sum = {0};
     read_wrlock(&mem->lock);
     page_t page = 0;
     while (page < MEM_PAGES) {
@@ -389,6 +437,17 @@ void proc_maps_dump(struct task *task, struct proc_data *buf) {
         }
         page_t end = page;
 
+        unsigned long kb = (unsigned long) (end - start) * (PAGE_SIZE / 1024);
+        struct smaps region = smaps_of(task->mm, start_pt, kb);
+        if (kind == SMAPS_ROLLUP) {
+            sum.shared_clean += region.shared_clean;
+            sum.shared_dirty += region.shared_dirty;
+            sum.private_clean += region.private_clean;
+            sum.private_dirty += region.private_dirty;
+            sum.anon += region.anon;
+            continue;
+        }
+
         // output info
         char path[MAX_PATH] = "";
         if (start_pt->flags & P_GROWSDOWN) {
@@ -413,19 +472,42 @@ void proc_maps_dump(struct task *task, struct proc_data *buf) {
                 (unsigned long) data->file_offset, // offset
                 0, // inode
                 path);
+        if (kind == SMAPS) {
+            proc_printf(buf, "Size:           %8lu kB\nKernelPageSize: %8d kB\nMMUPageSize:    %8d kB\n",
+                    kb, (int) (PAGE_SIZE / 1024), (int) (PAGE_SIZE / 1024));
+            smaps_print(buf, &region);
+            proc_printf(buf, "THPeligible:           0\nVmFlags:%s%s%s%s mr mw me\n",
+                    start_pt->flags & P_READ ? " rd" : "", start_pt->flags & P_WRITE ? " wr" : "",
+                    start_pt->flags & P_EXEC ? " ex" : "", start_pt->flags & P_SHARED ? " sh" : "");
+        }
     }
     read_wrunlock(&mem->lock);
+    if (kind == SMAPS_ROLLUP) {
+        proc_printf(buf, "%012llx-%012llx ---p 00000000 00:00 0                          [rollup]\n",
+                0ull, (unsigned long long) MEM_PAGES << PAGE_BITS);
+        smaps_print(buf, &sum);
+    }
 }
 
-static int proc_pid_maps_show(struct proc_entry *entry, struct proc_data *buf) {
+static int proc_pid_maps_kind_show(struct proc_entry *entry, struct proc_data *buf, enum maps_kind kind) {
     struct task *task = proc_get_task(entry);
     if (task == NULL)
         return _ESRCH;
     lock(&task->general_lock);   // [T-ish-exit-mm-general-lock]
-    proc_maps_dump(task, buf);
+    proc_maps_print(task, buf, kind);
     unlock(&task->general_lock);
     proc_put_task(task);
     return 0;
+}
+
+static int proc_pid_maps_show(struct proc_entry *entry, struct proc_data *buf) {
+    return proc_pid_maps_kind_show(entry, buf, MAPS);
+}
+static int proc_pid_smaps_show(struct proc_entry *entry, struct proc_data *buf) {
+    return proc_pid_maps_kind_show(entry, buf, SMAPS);
+}
+static int proc_pid_smaps_rollup_show(struct proc_entry *entry, struct proc_data *buf) {
+    return proc_pid_maps_kind_show(entry, buf, SMAPS_ROLLUP);
 }
 
 static ssize_t proc_pid_mem_pread(struct proc_entry *entry, struct proc_data *buf, off_t offset) {
@@ -708,6 +790,8 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     {"maps", .show = proc_pid_maps_show},
     {"mem", .pread = proc_pid_mem_pread, .pwrite = proc_pid_mem_pwrite},
     {"mountinfo", .show = proc_show_mountinfo},
+    {"smaps", .show = proc_pid_smaps_show},
+    {"smaps_rollup", .show = proc_pid_smaps_rollup_show},
     {"stat", .show = proc_pid_stat_show},
     {"statm", .show = proc_pid_statm_show},
     {"status", .show = proc_pid_status_show},

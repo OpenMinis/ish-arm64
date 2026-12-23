@@ -261,6 +261,7 @@ struct mm *mm_new() {
     mm->start_brk = mm->brk = 0; // should get overwritten by exec
     mm->exefile = NULL;
     mm->refcount = 1;
+    mm->forked = false;
     return mm;
 }
 
@@ -272,6 +273,7 @@ struct mm *mm_copy(struct mm *mm) {
     // Fix wrlock_init failing because it thinks it's reinitializing the same lock
     memset(&new_mm->mem.lock, 0, sizeof(new_mm->mem.lock));
     new_mm->refcount = 1;
+    new_mm->forked = true;
     // [T-ish-mm-diag] A COW clone is its own object: it must NOT inherit the
     // parent's seq, or a fork would make two live mms share one identity and
     // the "same seq twice" rule would fire on every fork+exit pair.

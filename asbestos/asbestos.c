@@ -774,6 +774,8 @@ static struct fiber_block *fiber_block_compile_locked(addr_t ip, struct tlb *tlb
 #ifdef ISH_JIT
     struct jit_units *jit_units = jit_units_begin();
     state.units = jit_units != NULL;
+    if (state.units)
+        state.block->gen_how |= GEN_UNITS;
 #endif
     while (true) {
 #ifdef ISH_JIT
@@ -853,6 +855,11 @@ static void fiber_fix_fault_pc(struct asbestos *asbestos, struct fiber_frame *fr
     struct fiber_block *block = fiber_lookup(asbestos, block_addr);
     bool inside = block != NULL && stream > block->code && stream <= block->code + block->used;
     pos = inside ? (size_t) (stream - block->code) : 0;
+    uint8_t how = 0;
+#ifdef ISH_JIT
+    if (inside)
+        how = block->gen_how;
+#endif
     unlock(&asbestos->lock);
     if (!inside)
         return;
@@ -861,7 +868,7 @@ static void fiber_fix_fault_pc(struct asbestos *asbestos, struct fiber_frame *fr
     // may have consumed some of its arguments); its unit spans the first unit
     // whose end reaches pos.
     struct gen_state state;
-    if (!gen_start(block_addr, &state))
+    if (!gen_again(block_addr, how, &state))
         return;
     addr_t fault_pc = 0;
     while (true) {

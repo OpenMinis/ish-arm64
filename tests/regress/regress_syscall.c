@@ -14,6 +14,11 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
+#include <stdint.h>
+#include <poll.h>
+#include <sys/auxv.h>
+#include <setjmp.h>
+#include <stdbool.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -1279,6 +1284,89 @@ static void test_empty_path(const char *file) {
     unlink("/tmp/regress_ff");
 }
 
+// smaps: psutil and smem read it, and redis-server does not start without:
+// its forked child wants a dirty page it wrote to show as Shared_Dirty.
+static long smaps_field(const char *path, unsigned long addr, const char *field) {
+    FILE *f = fopen(path, "r");
+    if (f == NULL)
+        return -1;
+    char line[512];
+    long val = -1;
+    bool in = addr == 0;
+    while (val < 0 && fgets(line, sizeof(line), f) != NULL) {
+        unsigned long from, to;
+        if (addr != 0 && sscanf(line, "%lx-%lx", &from, &to) == 2)
+            in = from <= addr && addr < to;
+        else if (in && strncmp(line, field, strlen(field)) == 0)
+            sscanf(line + strlen(field), "%ld", &val);
+    }
+    fclose(f);
+    return val;
+}
+
+static void test_smaps(void) {
+    printf("\n== /proc/self/smaps ==\n");
+    char *p = mmap(NULL, 3 * 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *q = p + 4096;
+    mprotect(q, 4096, PROT_READ | PROT_WRITE);
+    *(volatile char *) q = 1;
+    check(smaps_field("/proc/self/smaps", (unsigned long) q, "Private_Dirty:") == 4, "a written page is private and dirty");
+    check(smaps_field("/proc/self/smaps_rollup", 0, "Rss:") > 0, "smaps_rollup sums up");
+    pid_t pid = fork();
+    if (pid == 0)
+        _exit(smaps_field("/proc/self/smaps", (unsigned long) q, "Shared_Dirty:") > 0 ? 0 : 1);
+    int st = -1;
+    waitpid(pid, &st, 0);
+    check(st == 0, "a forked child shares it");
+    munmap(p, 3 * 4096);
+}
+
+static void test_connect_refused_again(void) {
+    printf("\n== connect() after a refused non-blocking connect ==\n");
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(1), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int r = connect(s, (void *) &a, sizeof(a));
+    if (r < 0 && errno == EINPROGRESS) {
+        struct pollfd pfd = {.fd = s, .events = POLLOUT};
+        poll(&pfd, 1, 2000);
+        r = connect(s, (void *) &a, sizeof(a));
+    }
+    check(r < 0 && errno == ECONNREFUSED, "the second connect() gives the error");
+    close(s);
+}
+
+#if defined(__aarch64__)
+// No SVE in the HWCAPs: every SVE instruction is illegal. A libcrypto without
+// getauxval() runs these to find out.
+static sigjmp_buf sve_jmp;
+static void sve_ill(int sig) { siglongjmp(sve_jmp, sig); }
+static void test_sve_refused(void) {
+    printf("\n== SVE instructions are illegal ==\n");
+    if (getauxval(AT_HWCAP) & (1ul << 22)) {
+        printf("  SKIP  this CPU has SVE\n");
+        return;
+    }
+    static const uint32_t insns[] = {0x04a03000 /* eor z */, 0x04e03400 /* xar z */, 0x0420e3e0 /* cntb */};
+    struct sigaction act = {.sa_handler = sve_ill}, old;
+    sigaction(SIGILL, &act, &old);
+    uint32_t *code = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (int i = 0; i < 3; i++) {
+        uint32_t *f = code + i * 1024;
+        f[0] = insns[i];
+        f[1] = 0xd65f03c0;
+        __builtin___clear_cache((char *) f, (char *) (f + 2));
+        int sig = sigsetjmp(sve_jmp, 1);
+        if (sig == 0)
+            ((void (*)(void)) f)();
+        char what[32];
+        snprintf(what, sizeof(what), "%08x", insns[i]);
+        check(sig == SIGILL, what);
+    }
+    munmap(code, 3 * 4096);
+    sigaction(SIGILL, &old, NULL);
+}
+#endif
+
 int main(int argc, char **argv) {
     // Optional extra path to check stat/fstat on, e.g. a fakefs mount point.
     const char *extra_path = argc > 1 ? argv[1] : NULL;
@@ -1330,6 +1418,11 @@ int main(int argc, char **argv) {
     test_pselect_null_sigmask();
     test_mremap_move_anon();
     test_empty_path(file);
+    test_smaps();
+    test_connect_refused_again();
+#if defined(__aarch64__)
+    test_sve_refused();
+#endif
 
     printf("\n================ RESULT ================\n");
     printf("  PASS: %d    FAIL: %d\n", pass, fail);

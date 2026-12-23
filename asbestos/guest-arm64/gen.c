@@ -450,8 +450,6 @@ extern void gadget_sha512h2(void);         // SHA512H2 Qd, Qn, Vm.2D
 extern void gadget_eor3(void);             // EOR3 Vd.16B, Vn.16B, Vm.16B, Va.16B
 extern void gadget_sm3partw1(void);        // SM3PARTW1 Vd.4S, Vn.4S, Vm.4S
 extern void gadget_sm4e(void);             // SM4E Vd.4S, Vn.4S
-extern void gadget_sve_eor_d(void);        // SVE EOR Zd.D, Zn.D, Zm.D (128-bit modeled)
-extern void gadget_sve_xar_d(void);        // SVE XAR Zd.D, Zd.D, Zm.D, #imm (128-bit modeled)
 extern void gadget_pmull_8h(void);
 extern void gadget_pmull2_8h(void);
 extern void gadget_pmull_1q(void);
@@ -981,7 +979,10 @@ static int gen_cond_end(struct gen_state *state, addr_t target) {
         // A forward branch the profile saw taken nearly every time: go on
         // with the taken side instead, in the same page as a followed `b`
         // (jit.c inverts the condition; the fall-through is the side exit).
-        if (target > state->ip && PAGE(target) == PAGE(b->addr) && jit_edge_taken_biased(br)) {
+        unsigned bit = 1u << (state->ncont - 1);
+        if (state->again ? b->gen_how & bit :
+                target > state->ip && PAGE(target) == PAGE(b->addr) && jit_edge_taken_biased(br)) {
+            b->gen_how |= bit;
             state->inv_from = state->ip;
             state->ninv++;
             state->ip = target;
@@ -1002,6 +1003,7 @@ bool gen_start(addr_t addr, struct gen_state *state) {
     state->b_follow_depth = 0;
     state->oom = false;
     state->units = false;
+    state->again = false;
     state->njump = 0;
     state->ncont = 0;
     state->ninv = 0;
@@ -1019,6 +1021,23 @@ bool gen_start(addr_t addr, struct gen_state *state) {
     block->addr = addr;
 #ifdef ISH_JIT
     jit_block_init(block);
+    block->gen_how = 0;
+#endif
+    return true;
+}
+
+// Like gen_start(), to decode a block again exactly as it was generated: the
+// same gadget stream, however far past its branches it went and whichever
+// side of them it took (the profile says something else by now).
+bool gen_again(addr_t addr, uint8_t how, struct gen_state *state) {
+    if (!gen_start(addr, state))
+        return false;
+#ifdef ISH_JIT
+    state->units = how & GEN_UNITS;
+    state->again = true;
+    state->block->gen_how = how;
+#else
+    (void) how;
 #endif
     return true;
 }
@@ -1175,30 +1194,11 @@ int gen_step(struct gen_state *state, struct tlb *tlb) {
     }
 #endif
 
-    // Handle a small subset of SVE/SVE2 instructions (modeled as 128-bit vectors)
-    // SVE EOR Zd.D, Zn.D, Zm.D
-    if ((insn & 0xffe0fc00) == 0x04a03000) {
-        uint32_t rd = insn & 0x1f;
-        uint32_t rn = (insn >> 5) & 0x1f;
-        uint32_t rm = (insn >> 16) & 0x1f;
-        gen(state, (uintptr_t) gadget_sve_eor_d);
-        gen(state, rd | (rn << 8) | (rm << 16));
-        return 1;
-    }
-    // SVE XAR Zd.D, Zd.D, Zm.D, #imm
-    if ((insn & 0xffe0fc00) == 0x04e03400 || (insn & 0xffe0fc00) == 0x04a03400) {
-        uint32_t rd = insn & 0x1f;
-        uint32_t zm = (insn >> 5) & 0x1f;
-        uint32_t rm = (insn >> 16) & 0x1f;
-        uint32_t imm_low = (32 - rm) & 0x1f;
-        if (imm_low == 0) {
-            imm_low = 32;
-        }
-        uint32_t imm = imm_low + (((insn >> 22) & 1) ? 0 : 32);
-        gen(state, (uintptr_t) gadget_sve_xar_d);
-        gen(state, rd | (zm << 8) | (imm << 16));
-        return 1;
-    }
+    // SVE stays illegal, all of it: a libcrypto without getauxval() finds out
+    // by running one instruction of each extension. Two of them used to work
+    // here, just those two, and it went on to the SVE code (Python's
+    // cryptography on Alpine died importing). Their gadgets are still there
+    // for the AOT images that name them.
 
     enum arm64_insn_type type = arm64_classify_insn(insn);
 

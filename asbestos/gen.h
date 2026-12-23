@@ -32,12 +32,14 @@ struct gen_state {
     // The JIT turns this block's gadgets into units of at most two
     // instructions (jit_step_end()): no peephole may fuse more than that.
     bool units;
+    bool again;       // decoding a block again: gen_how says which way its branches went
 #ifdef GUEST_X86_64
     uint8_t rex; // the current instruction's REX prefix, or 0
 #endif
 };
 
 bool gen_start(addr_t addr, struct gen_state *state);
+bool gen_again(addr_t addr, uint8_t how, struct gen_state *state);   // guest-arm64
 void gen_exit(struct gen_state *state);
 void gen_end(struct gen_state *state);
 

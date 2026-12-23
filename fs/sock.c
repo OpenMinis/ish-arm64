@@ -904,6 +904,17 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     err = connect(sock->real_fd, (void *) &sockaddr, sockaddr_len);
     if (err < 0) {
         int ce = errno;
+        // Darwin says EISCONN also when a non-blocking connect has failed.
+        // Linux gives the error then, and programs ask that way (hiredis:
+        // redis-cli took a refused connection for an open one).
+        struct sockaddr_storage peer;
+        socklen_t peer_len = sizeof(peer);
+        if (ce == EISCONN && getpeername(sock->real_fd, (void *) &peer, &peer_len) < 0) {
+            int pending = 0;
+            socklen_t pending_len = sizeof(pending);
+            getsockopt(sock->real_fd, SOL_SOCKET, SO_ERROR, (void *) &pending, &pending_len);
+            ce = pending != 0 ? pending : ECONNABORTED;
+        }
         // Log connect failures except the routine nonblock in-progress case,
         // so VPN / routing issues are visible in user-shared logs. Refused and
         // unreachable are routine too (no IPv6 route, nobody on that port):

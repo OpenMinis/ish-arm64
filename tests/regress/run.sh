@@ -735,6 +735,18 @@ else
     echo "failed to build regress_simd_gb7" >&2
     status=1
 fi
+# A fault past a branch of its block: the pc and registers of the signal.
+echo
+echo "########## pc of a fault ##########"
+if "$CC_GUEST" -static -O1 -w -o "$GUEST_ROOT/tmp/regress_fault_pc" tests/regress/regress_fault_pc.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_fault_pc 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || status=1
+    rm -f "$GUEST_ROOT/tmp/regress_fault_pc"
+else
+    echo "failed to build regress_fault_pc" >&2
+    status=1
+fi
 # The scalar FP compares by register (Geekbench 7 under the JIT).
 echo
 echo "########## scalar FP compares by register ##########"
