@@ -769,6 +769,7 @@ int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) 
     if (err < 0)
         return err;
 
+    current->keepcaps = current->kept_setid = false;
     // setuid/setgid, which no_new_privs turns off
     if ((stat.mode & S_ISUID) && !current->no_new_privs) {
         current->suid = current->euid;

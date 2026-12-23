@@ -38,6 +38,9 @@ struct task {
     bool did_exec; // for that one annoying setsid edge case
     bool undumpable; // prctl(PR_SET_DUMPABLE, 0); inherited by fork, cleared by exec
     bool no_new_privs; // prctl(PR_SET_NO_NEW_PRIVS, 1); inherited by fork and exec, never cleared
+    bool keepcaps; // prctl(PR_SET_KEEPCAPS): root's permissions outlive setuid; cleared by exec
+    bool kept_setid; // they did: may still change its user and groups; until capset or exec
+    dword_t dropped_caps; // prctl(PR_CAPBSET_DROP)
     unsigned long long start_ticks; // CLOCK_MONOTONIC at creation, in 1/100 s (/proc/pid/stat starttime)
     int pdeath_signal; // prctl(PR_SET_PDEATHSIG): sent when the parent thread exits; 0 in a new child
 
@@ -386,6 +389,8 @@ typedef int (*ish_fork_guard_t)(void);
 void ish_set_fork_guard(ish_fork_guard_t guard);
 
 #define superuser() (current != NULL && current->euid == 0)
+// CAP_SETUID and CAP_SETGID
+#define may_setid() (superuser() || (current != NULL && current->kept_setid))
 
 // Update the thread name to match the current task, in the format "comm-pid".
 // Will ensure that the -pid part always fits, then will fit as much of comm as possible.

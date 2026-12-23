@@ -5,10 +5,19 @@
 #define PRCTL_GET_PDEATHSIG_ 2
 #define PRCTL_GET_DUMPABLE_ 3
 #define PRCTL_SET_DUMPABLE_ 4
+#define PRCTL_GET_KEEPCAPS_ 7
 #define PRCTL_SET_KEEPCAPS_ 8
 #define PRCTL_SET_NAME_ 15
+#define PRCTL_CAPBSET_READ_ 23
+#define PRCTL_CAPBSET_DROP_ 24
+#define PRCTL_GET_SECUREBITS_ 27
 #define PRCTL_SET_NO_NEW_PRIVS_ 38
 #define PRCTL_GET_NO_NEW_PRIVS_ 39
+#define PRCTL_CAP_AMBIENT_ 47
+#define CAP_AMBIENT_IS_SET_ 1
+#define CAP_AMBIENT_RAISE_ 2
+#define CAP_AMBIENT_LOWER_ 3
+#define CAP_AMBIENT_CLEAR_ALL_ 4
 
 int_t sys_prctl(dword_t option, addr_t arg2, addr_t arg3, addr_t arg4, addr_t arg5) {
     switch (option) {
@@ -38,8 +47,38 @@ int_t sys_prctl(dword_t option, addr_t arg2, addr_t arg3, addr_t arg4, addr_t ar
             current->undumpable = arg2 == 0;
             return 0;
         case PRCTL_SET_KEEPCAPS_:
-            // stub
+            if (arg2 > 1)
+                return _EINVAL;
+            current->keepcaps = arg2;
             return 0;
+        case PRCTL_GET_KEEPCAPS_:
+            return current->keepcaps;
+        // libcap finds out with this how many capabilities there are. With an
+        // error for each it takes them for none, and PAM's pam_cap failed:
+        // "su: System error" on Debian.
+        case PRCTL_CAPBSET_READ_:
+            if (arg2 > CAP_LAST_)
+                return _EINVAL;
+            return arg2 < 32 && ((ROOT_CAPS & ~current->dropped_caps) >> arg2 & 1);
+        case PRCTL_CAPBSET_DROP_:
+            if (!superuser())
+                return _EPERM;
+            if (arg2 > CAP_LAST_)
+                return _EINVAL;
+            if (arg2 < 32)
+                current->dropped_caps |= 1u << arg2;
+            return 0;
+        case PRCTL_GET_SECUREBITS_:
+            return 0;
+        case PRCTL_CAP_AMBIENT_:
+            // none are ever set
+            if (arg2 == CAP_AMBIENT_CLEAR_ALL_)
+                return arg3 == 0 ? 0 : _EINVAL;
+            if (arg3 > CAP_LAST_)
+                return _EINVAL;
+            if (arg2 == CAP_AMBIENT_IS_SET_ || arg2 == CAP_AMBIENT_LOWER_)
+                return 0;
+            return arg2 == CAP_AMBIENT_RAISE_ ? _EPERM : _EINVAL;
         case PRCTL_SET_NAME_: {
             char name[16];
             if (user_read_string(arg2, name, sizeof(name) - 1))

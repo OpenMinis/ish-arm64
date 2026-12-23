@@ -67,6 +67,7 @@ const struct fd_ops socket_fdops;
 
 #define AF_NETLINK_ 16
 #define NETLINK_ROUTE_ 0
+#define NETLINK_AUDIT_ 9
 
 // nlmsghdr, as the guest (Linux/arm64) sees it. Same layout on all Linux
 // arches: 16 bytes, 4-byte aligned.
@@ -394,6 +395,10 @@ int_t sys_socket(dword_t domain, dword_t type, dword_t protocol) {
     // [STAGE-0 PROBE] AF_NETLINK has no host equivalent (Darwin uses PF_ROUTE),
     // so it never reaches sock_family_to_real -- it is served entirely by the
     // stub above. On unless ISH_NETLINK_STUB=0.
+    // As a kernel built without auditing: a program that could open this one
+    // took the refusal of its record for a failure (PAM, so su and login).
+    if (domain == AF_NETLINK_ && protocol == NETLINK_AUDIT_)
+        return _EPROTONOSUPPORT;
     if (domain == AF_NETLINK_ && ish_netlink_stub_enabled())
         return netlink_stub_socket(type, protocol);
     int real_domain = sock_family_to_real(domain);

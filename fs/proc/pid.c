@@ -223,9 +223,9 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
     }
     proc_printf(buf, "SigPnd:\t%016llx\nShdPnd:\t%016llx\nSigBlk:\t%016llx\nSigIgn:\t%016llx\nSigCgt:\t%016llx\n",
             (unsigned long long) task->pending, 0ull, (unsigned long long) task->blocked, ignored, caught);
-    unsigned long long permitted = task->euid == 0 || task->uid == 0 ? ROOT_CAPS : 0;
+    unsigned long long permitted = task->euid == 0 || task->uid == 0 || task->kept_setid ? ROOT_CAPS : 0;
     proc_printf(buf, "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\nCapAmb:\t%016llx\n",
-            0ull, permitted, task->euid == 0 ? permitted : 0ull, (unsigned long long) ROOT_CAPS, 0ull);
+            0ull, permitted, task->euid == 0 ? permitted : 0ull, (unsigned long long) (ROOT_CAPS & ~task->dropped_caps), 0ull);
     proc_printf(buf, "NoNewPrivs:\t%d\nSeccomp:\t0\n", task->no_new_privs);
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     if (cpus < 1 || cpus > 32)

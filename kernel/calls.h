@@ -268,6 +268,9 @@ int_t sys_setgroups(dword_t size, addr_t list);
 // Root has the capabilities a container's root gets by default (Docker's set):
 // what iSH lets it do, without the ones for administering the machine.
 #define ROOT_CAPS 0xa80425fbu
+#define CAP_SETGID_ 6
+#define CAP_SETUID_ 7
+#define CAP_LAST_ 40
 int_t sys_capget(addr_t header_addr, addr_t data_addr);
 int_t sys_capset(addr_t header_addr, addr_t data_addr);
 dword_t sys_getcwd(addr_t buf_addr, dword_t size);

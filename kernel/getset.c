@@ -40,21 +40,31 @@ dword_t sys_geteuid() {
     return current->euid & 0xffff;
 }
 
+// setpriv, su and services that drop root set PR_SET_KEEPCAPS, change the user
+// first and the groups after it.
+static void uid_changed(bool was_root) {
+    bool root = current->uid == 0 || current->euid == 0 || current->suid == 0;
+    if (was_root && !root && current->keepcaps)
+        current->kept_setid = true;
+}
+
 int_t sys_setuid(uid_t_ uid) {
     STRACE("setuid(%d)", uid);
-    if (superuser()) {
-        current->uid = current->suid = uid;
-    } else {
-        if (uid != current->uid && uid != current->suid)
-            return _EPERM;
+    if (may_setid()) {
+        bool was_root = current->uid == 0 || current->euid == 0 || current->suid == 0;
+        current->uid = current->suid = current->euid = uid;
+        uid_changed(was_root);
+        return 0;
     }
+    if (uid != current->uid && uid != current->suid)
+        return _EPERM;
     current->euid = uid;
     return 0;
 }
 
 dword_t sys_setresuid(uid_t_ ruid, uid_t_ euid, uid_t_ suid) {
     STRACE("setresuid(%d, %d, %d)", ruid, euid, suid);
-    if (!superuser()) {
+    if (!may_setid()) {
         if (ruid != (uid_t) -1 && ruid != current->uid && ruid != current->euid && ruid != current->suid)
             return _EPERM;
         if (euid != (uid_t) -1 && euid != current->uid && euid != current->euid && euid != current->suid)
@@ -63,12 +73,14 @@ dword_t sys_setresuid(uid_t_ ruid, uid_t_ euid, uid_t_ suid) {
             return _EPERM;
     }
 
+    bool was_root = current->uid == 0 || current->euid == 0 || current->suid == 0;
     if (ruid != (uid_t) -1)
         current->uid = ruid;
     if (euid != (uid_t) -1)
         current->euid = euid;
     if (suid != (uid_t) -1)
         current->suid = suid;
+    uid_changed(was_root);
     return 0;
 }
 
@@ -107,7 +119,7 @@ dword_t sys_getegid() {
 
 int_t sys_setgid(uid_t_ gid) {
     STRACE("setgid(%d)", gid);
-    if (superuser()) {
+    if (may_setid()) {
         current->gid = current->sgid = gid;
     } else {
         if (gid != current->gid && gid != current->sgid)
@@ -119,7 +131,7 @@ int_t sys_setgid(uid_t_ gid) {
 
 dword_t sys_setresgid(uid_t_ rgid, uid_t_ egid, uid_t_ sgid) {
     STRACE("setresgid(%d, %d, %d)", rgid, egid, sgid);
-    if (!superuser()) {
+    if (!may_setid()) {
         if (rgid != (uid_t) -1 && rgid != current->gid && rgid != current->egid && rgid != current->sgid)
             return _EPERM;
         if (egid != (uid_t) -1 && egid != current->gid && egid != current->egid && egid != current->sgid)
@@ -197,7 +209,7 @@ int_t sys_capget(addr_t header_addr, addr_t data_addr) {
     struct { dword_t effective, permitted, inheritable; } data[2] = {{0}};
     if (current->euid == 0)
         data[0].effective = ROOT_CAPS;
-    if (current->euid == 0 || current->uid == 0)
+    if (current->euid == 0 || current->uid == 0 || current->kept_setid)
         data[0].permitted = ROOT_CAPS;
     if (user_write(data_addr, data, sizeof(data[0]) * sets))
         return _EFAULT;
@@ -205,6 +217,14 @@ int_t sys_capget(addr_t header_addr, addr_t data_addr) {
 }
 int_t sys_capset(addr_t header_addr, addr_t data_addr) {
     STRACE("capset(%#x, %#x)", header_addr, data_addr);
+    // only what outlived setuid can be given up; root is who has uid 0
+    struct { dword_t effective, permitted, inheritable; } data;
+    if (current->kept_setid) {
+        if (user_get(data_addr, data))
+            return _EFAULT;
+        if (!(data.permitted & (1 << CAP_SETGID_ | 1 << CAP_SETUID_)))
+            current->kept_setid = false;
+    }
     return 0;
 }
 

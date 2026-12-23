@@ -1298,6 +1298,37 @@ static int proc_line(const char *path, char *buf, size_t size) {
     buf[n < 0 ? 0 : n] = '\0';
     return n < 0 ? -1 : 0;
 }
+static void test_drop_root(void) {
+    printf("\n=== giving up root ===\n");
+    check(prctl(PR_CAPBSET_READ, 7, 0, 0, 0) == 1, "root has CAP_SETUID in its bounding set");
+    errno = 0;
+    check(prctl(PR_CAPBSET_READ, 63, 0, 0, 0) == -1 && errno == EINVAL, "there is no capability 63");
+    errno = 0;
+    check(socket(16 /* AF_NETLINK */, SOCK_RAW, 9 /* NETLINK_AUDIT */) == -1 && errno == EPROTONOSUPPORT,
+          "no auditing, as PAM understands it");
+    int status = -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        // as setpriv and su do: the user first, then the group
+        if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0 || setresuid(65534, 65534, 65534) != 0)
+            _exit(1);
+        if (setresgid(65534, 65534, 65534) != 0)
+            _exit(2);
+        struct { unsigned version; int pid; } hdr = {0x20080522, 0};
+        unsigned none[6] = {0};
+        if (syscall(SYS_capset, &hdr, none) != 0)
+            _exit(3);
+        _exit(setresuid(0, 0, 0) == -1 && errno == EPERM ? 0 : 4);
+    }
+    waitpid(pid, &status, 0);
+    check(status == 0, "PR_SET_KEEPCAPS lets the group follow the user, until capset");
+    pid = fork();
+    if (pid == 0)
+        _exit(setresuid(65534, 65534, 65534) == 0 && setresgid(65534, 65534, 65534) == -1 && errno == EPERM ? 0 : 1);
+    waitpid(pid, &status, 0);
+    check(status == 0, "without it the group cannot be changed any more");
+}
+
 static void test_sys_cpu(void) {
     printf("\n=== /sys/devices/system/cpu ===\n");
     int first = -1, last = -1;
@@ -1582,6 +1613,7 @@ int main(int argc, char **argv) {
     test_mremap_move_anon();
     test_empty_path(file);
     test_smaps();
+    test_drop_root();
     test_sys_cpu();
     test_poll_proc();
     test_utimens();
