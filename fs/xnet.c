@@ -98,6 +98,7 @@ static struct {
     bool fail_closed;
     bool dns_intercept;
     bool fallback;
+    bool icmp;
 } routes;
 static long entry_retry_at_ms; // breaker: entry unreachable until then
 static bool entry_was_down;
@@ -372,6 +373,7 @@ int ish_xnet_set_routes2(const struct ish_xnet_routes *r) {
     routes.dns_intercept = r->dns_intercept;
     routes.fail_closed = r->fail_closed;
     routes.fallback = r->fallback;
+    routes.icmp = r->icmp;
     unlock(&xnet_lock);
     for (size_t i = 0; i < sizeof(old) / sizeof(old[0]); i++)
         free(old[i]);
@@ -1635,6 +1637,7 @@ struct xnet_udp {
     socklen_t peer_len;
     struct xdst peer_dst;
     char last_logged[64]; // destination of the last "udp dst" line
+    bool icmp; // a guest ICMP socket whose host socket is UDP now
 };
 
 // Associations that could not be made for a reason other than the entry
@@ -1718,6 +1721,65 @@ static void log_udp(const char *what, const struct xdst *d) {
 
 // Non-zero: assoc_ensure returns 0 for "the association is up".
 enum { UR_DIRECT = 1, UR_MAIN, UR_DNS, UR_REFUSE };
+
+// A guest socket ping uses. dst_from_sockaddr() takes the port the guest left
+// in the address, which means nothing there.
+static bool is_icmp(const struct fd *sock) {
+    return sock->socket.domain == AF_INET_ && sock->socket.protocol == IPPROTO_ICMP &&
+            (sock->socket.type == SOCK_DGRAM_ || sock->socket.type == SOCK_RAW_);
+}
+
+// Give a guest ICMP socket the host socket it needs next: UDP for the relay,
+// or the host's own ICMP (u->lock held). Returns 0, or -1 with errno.
+static int icmp_socket(struct fd *sock, struct xnet_udp *u, bool relay) {
+    if (u->icmp == relay)
+        return 0;
+    int s = socket(AF_INET, SOCK_DGRAM, relay ? 0 : IPPROTO_ICMP);
+    if (s < 0)
+        return -1;
+#if defined(__APPLE__) || defined(_WIN32)
+    if (!relay && sock->socket.type == SOCK_DGRAM_) {
+        int one = 1; // as sys_socket() does
+        setsockopt(s, IPPROTO_IP, IP_STRIPHDR, &one, sizeof(one));
+    }
+#endif
+    static const struct { int level, name; } carried[] = {
+        {SOL_SOCKET, SO_RCVTIMEO}, {SOL_SOCKET, SO_SNDTIMEO}, {IPPROTO_IP, IP_TTL}, {IPPROTO_IP, IP_TOS},
+#if defined(__APPLE__)
+        {SOL_SOCKET, SO_TIMESTAMP}, {IPPROTO_IP, IP_RECVTTL},
+#endif
+    };
+    for (size_t i = 0; i < sizeof(carried) / sizeof(carried[0]); i++) {
+        char value[32];
+        socklen_t len = sizeof(value);
+        if (getsockopt(sock->real_fd, carried[i].level, carried[i].name, value, &len) == 0)
+            setsockopt(s, carried[i].level, carried[i].name, value, len);
+    }
+    int flags = fcntl(sock->real_fd, F_GETFL), fd_flags = fcntl(sock->real_fd, F_GETFD);
+    if (flags >= 0)
+        fcntl(s, F_SETFL, flags);
+    int res = dup2(s, sock->real_fd);
+    int saved = errno;
+    close(s);
+    if (res < 0) {
+        errno = saved;
+        return -1;
+    }
+    if (fd_flags > 0)
+        fcntl(sock->real_fd, F_SETFD, fd_flags);
+    u->icmp = relay;
+    poll_refresh_real_fd(sock);
+    return 0;
+}
+
+bool xnet_icmp_possible(void) {
+    if (!atomic_load(&xnet_on))
+        return false;
+    lock(&xnet_lock);
+    bool can = routes.icmp && entry.port != 0;
+    unlock(&xnet_lock);
+    return can;
+}
 
 // Where a datagram to d goes. Counts the decision; *reason is set for the
 // ones worth a log line.
@@ -1833,7 +1895,13 @@ static int assoc_open(struct xnet_udp *u, int real_fd, int kind, const char **st
     int lport = udp_local_port(real_fd, u->domain);
     if (lport <= 0)
         return -1;
-    char user[256 + 16], pass[256];
+    char user[256 + 16 + 96], pass[256], tag[96] = "";
+    ish_xnet_tag_fn tag_fn = atomic_load(&tagger);
+    if (tag_fn != NULL && kind == XA_MAIN && tag_fn(tag, sizeof(tag)) < 0) {
+        *stage = "tag";
+        errno = EACCES;
+        return -1;
+    }
     lock(&xnet_lock);
     uint16_t port = entry.port;
     unsigned id = ++next_conn_id;
@@ -1843,6 +1911,10 @@ static int assoc_open(struct xnet_udp *u, int real_fd, int kind, const char **st
         snprintf(user, sizeof(user), "%s%s", entry.username, kind == XA_DNS ? "~dns" : "");
     strcpy(pass, entry.password);
     unlock(&xnet_lock);
+    if (tag[0] != '\0') {
+        size_t ul = strlen(user);
+        snprintf(user + ul, sizeof(user) - ul, "~%s", tag);
+    }
     if (port == 0) {
         wipe(pass, sizeof(pass));
         *stage = "unconfigured";
@@ -1946,6 +2018,10 @@ static int assoc_ensure(struct xnet_udp *u, int real_fd, int kind) {
         return 0;
     }
     int saved = errno;
+    if (strcmp(stage, "tag") == 0) { // this command's, not the entry's state
+        stats.fail_denied++;
+        return UR_REFUSE;
+    }
     stats.udp_assoc_failed++;
     // The entry itself not answering stops TCP forwarding too, as a failed
     // connect() does; the entry refusing UDP stops only UDP.
@@ -1997,8 +2073,28 @@ bool xnet_udp_sendmsg(struct fd *sock, const struct msghdr *msg, int flags, ssiz
 
     const char *reason = NULL;
     int route = UR_DIRECT;
+    bool icmp = is_icmp(sock);
+    if (icmp) {
+        d.port = 0;
+        if (u == NULL && !xnet_icmp_possible())
+            return false;
+    }
     if (atomic_load(&xnet_on))
         route = udp_decide(sock->real_fd, sock->socket.domain == AF_INET6_ ? AF_INET6 : AF_INET, &d, &reason);
+    if (icmp && route != UR_REFUSE && (route != UR_DIRECT || u != NULL)) {
+        bool relay = route != UR_DIRECT;
+        if (u == NULL && (u = udp_attach(sock)) == NULL)
+            return false;
+        lock(&u->lock);
+        if (!relay)
+            assoc_close(&u->assoc[XA_MAIN]);
+        int res = icmp_socket(sock, u, relay);
+        unlock(&u->lock);
+        if (res < 0) {
+            *result = -1;
+            return true;
+        }
+    }
     if (route != UR_DIRECT && route != UR_REFUSE && (u != NULL || (u = udp_attach(sock)) != NULL)) {
         size_t total = 0;
         for (size_t i = 0; i < (size_t) msg->msg_iovlen; i++)
@@ -2040,6 +2136,12 @@ bool xnet_udp_sendmsg(struct fd *sock, const struct msghdr *msg, int flags, ssiz
             if (log_dst && pass_log_allowed())
                 printk("[Net][Xparent] x%x %s dst=%s\n", id, assoc_kind[kind], text);
             buf[0] = buf[1] = buf[2] = 0;
+            if (icmp) {
+                int ttl = 0;
+                socklen_t ttl_len = sizeof(ttl);
+                if (getsockopt(sock->real_fd, IPPROTO_IP, IP_TTL, &ttl, &ttl_len) == 0 && ttl > 0 && ttl < 256)
+                    buf[0] = (uint8_t) ttl;
+            }
             buf[3] = d.family == AF_INET ? 1 : 4;
             memcpy(buf + 4, d.addr, alen);
             buf[4 + alen] = d.port >> 8;
@@ -2096,9 +2198,11 @@ bool xnet_udp_recvmsg(struct fd *sock, struct msghdr *msg, int flags, ssize_t *r
         relay[k] = u->assoc[k].relay;
         old[k] = u->assoc[k].old_relay;
     }
-    bool connected = u->connected;
+    bool connected = u->connected, icmp = u->icmp;
     struct xdst peer = u->peer_dst;
     unlock(&u->lock);
+    // A raw socket gets the IP header too.
+    bool header = icmp && sock->socket.type == SOCK_RAW_;
 
     size_t cap = 0;
     for (size_t i = 0; i < (size_t) msg->msg_iovlen; i++)
@@ -2152,7 +2256,25 @@ bool xnet_udp_recvmsg(struct fd *sock, struct msghdr *msg, int flags, ssize_t *r
                 plen = (size_t) n - (4 + alen + 2);
             }
         }
-        if (!drop && connected && (!known || !dst_equal(&src, &peer)))
+        if (icmp && !relayed)
+            drop = true; // to a port the guest does not know it has
+        if (relayed && !drop && icmp) {
+            // Only a raw socket is given a router's error as a message.
+            if (src.family != AF_INET || plen < 8 || (!header && payload[0] != 0)) {
+                drop = true;
+            } else if (header) {
+                // In place of the RFC 1928 header and what is before it.
+                uint8_t ip[20] = {0x45, 0, (uint8_t) ((plen + 20) >> 8), (uint8_t) (plen + 20), 0, 0, 0, 0, 64, IPPROTO_ICMP};
+                memcpy(ip + 12, src.addr, 4);
+                memmove(buf + 20, payload, plen);
+                memcpy(buf, ip, 20);
+                payload = buf;
+                plen += 20;
+            }
+        }
+        // An error on the way comes from another host than the one asked.
+        if (!drop && connected && (!known || !dst_equal(&src, &peer)) &&
+                !(relayed && icmp && payload[header ? 20 : 0] != 0))
             drop = true;
         if (drop) {
             stats.udp_dropped++;
@@ -2211,8 +2333,23 @@ int xnet_udp_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len
     int domain = sock->socket.domain == AF_INET6_ ? AF_INET6 : AF_INET;
     const char *reason = NULL;
     int route = UR_DIRECT;
+    bool icmp = is_icmp(sock);
+    if (icmp) {
+        d.port = 0;
+        if (u == NULL && !xnet_icmp_possible())
+            return XNET_PASS;
+    }
     if (atomic_load(&xnet_on))
         route = udp_decide(sock->real_fd, domain, &d, &reason);
+    if (icmp && route != UR_REFUSE && (route != UR_DIRECT || u != NULL)) {
+        if (u == NULL && (u = udp_attach(sock)) == NULL)
+            return XNET_PASS;
+        lock(&u->lock);
+        int res = icmp_socket(sock, u, route != UR_DIRECT);
+        unlock(&u->lock);
+        if (res < 0)
+            return errno_map();
+    }
     if (route == UR_REFUSE) {
         log_udp(reason, &d);
         return _ENETUNREACH;
@@ -2260,6 +2397,12 @@ int xnet_udp_getpeername(struct fd *sock, struct sockaddr_storage *out, socklen_
     }
     unlock(&u->lock);
     return res;
+}
+
+void xnet_icmp_created(struct fd *sock) {
+    struct xnet_udp *u = udp_attach(sock);
+    if (u != NULL)
+        u->icmp = true;
 }
 
 void xnet_udp_release(struct fd *sock) {

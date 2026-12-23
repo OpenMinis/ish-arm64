@@ -50,5 +50,10 @@ bool xnet_udp_recvmsg(struct fd *sock, struct msghdr *msg, int flags, ssize_t *r
 int xnet_udp_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len);
 int xnet_udp_getpeername(struct fd *sock, struct sockaddr_storage *out, socklen_t *len);
 void xnet_udp_release(struct fd *sock);
+// socket() of an IPv4 ICMP socket the host refused: whether ping is
+// forwarded, and the guest may have one for that. The caller then makes a
+// host UDP socket and calls xnet_icmp_created() with it.
+bool xnet_icmp_possible(void);
+void xnet_icmp_created(struct fd *sock);
 
 #endif

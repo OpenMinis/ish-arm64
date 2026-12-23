@@ -27,7 +27,18 @@
 // coming from the real source. The control connection that keeps the
 // association alive is a hidden host socket, never in the guest's fd table.
 // See ish_xnet_set_routes2 for which datagrams are wrapped, and the DNS
-// interception. Inbound traffic and ICMP are not forwarded.
+// interception. Inbound traffic is not forwarded.
+//
+// ping goes the same way when the entry is said to carry it (routes.icmp),
+// to a destination udp_hook covers without a port: a host ICMP socket cannot
+// speak to the relay, so the guest's host socket is replaced by a UDP one
+// (same host fd number), and the datagram is the ICMP message, wrapped with
+// port 0 and, in the first reserved byte, its TTL. An answer, or an error a
+// router sent, comes back as such a datagram. A socket that then sends to a
+// destination not covered gets a host ICMP socket back. Where the host lets
+// nobody have an ICMP socket, the guest still gets one for hooked
+// destinations. IPv4 only; the socket that sent gets the answers, so programs
+// that receive on another one (traceroute, mtr) see none.
 //
 // Threading: every function here may be called from any host thread, at any
 // time, including while guest connections are being made. Strings are copied
@@ -141,6 +152,7 @@ struct ish_xnet_routes {
     bool dns_intercept;
     bool fail_closed;
     bool fallback;
+    bool icmp; // the entry's relay carries ping
 };
 int ish_xnet_set_routes2(const struct ish_xnet_routes *routes);
 
@@ -159,7 +171,8 @@ void ish_xnet_set_entry_timeout(long ms);
 // fallback connection keeps only its direct attempt. The entry can then tell
 // which guest command a connection belongs to (Minis Bot's phone network
 // admits only commands the agent started that are still running). NULL, the
-// default, adds nothing. UDP associations are not tagged.
+// default, adds nothing. A UDP association is tagged when it is opened, by the
+// command that first sent on the socket, except for DNS.
 typedef int (*ish_xnet_tag_fn)(char *out, size_t size);
 void ish_xnet_set_tagger(ish_xnet_tag_fn fn);
 

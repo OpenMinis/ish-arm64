@@ -408,6 +408,22 @@ int_t sys_socket(dword_t domain, dword_t type, dword_t protocol) {
         protocol = IPPROTO_ICMP;
 
     int sock = socket(real_domain, real_type, protocol);
+    if (sock < 0 && domain == AF_INET_ && protocol == IPPROTO_ICMP && xnet_icmp_possible()) {
+        // This host lets nobody have one (Linux's ping_group_range), but ping
+        // may go through the entry, which needs only UDP (fs/xnet.h).
+        sock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sock < 0)
+            return errno_map();
+        fd_t f = sock_fd_create(sock, domain, type, protocol);
+        if (f >= 0) {
+            struct fd *fd = f_get_retained(f);
+            if (fd != NULL) {
+                xnet_icmp_created(fd);
+                fd_close(fd);
+            }
+        }
+        return f;
+    }
     if (sock < 0)
         return errno_map();
 
@@ -440,7 +456,8 @@ static struct fd *sock_getfd(fd_t sock_fd) {
 // socket while the switch is on, or one that already sent through the
 // entry's relay. Otherwise one flag load and the socket's own host calls.
 static inline bool sock_xudp_send(struct fd *sock) {
-    return sock->socket.type == SOCK_DGRAM_ &&
+    return (sock->socket.type == SOCK_DGRAM_ ||
+            (sock->socket.type == SOCK_RAW_ && sock->socket.protocol == IPPROTO_ICMP)) &&
             (sock->socket.domain == AF_INET_ || sock->socket.domain == AF_INET6_) &&
             (atomic_load_explicit(&xnet_on, memory_order_relaxed) ||
              __atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL);
