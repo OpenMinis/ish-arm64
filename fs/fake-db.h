@@ -27,6 +27,10 @@ struct fakefs_db {
         sqlite3_stmt *orphan_clear;
         sqlite3_stmt *data_version;
     } stmt;
+    // checkpoints of the WAL, done without lock (see db_checkpoint)
+    sqlite3 *checkpoint_db;
+    sqlite3_mutex *checkpoint_lock;
+    int wal_pages, checkpoint_at;    // under lock
     sqlite3_mutex *lock;
     // under lock: the transaction db_begin_read has yet to open, if any
     // statement needs it, and what the lookups below remember (fake-db.c)
@@ -70,7 +74,8 @@ void inode_read_stat_or_die(struct fakefs_db *fs, inode_t inode, struct ish_stat
 void inode_try_cleanup(struct fakefs_db *fs, inode_t inode);
 void inode_write_stat(struct fakefs_db *fs, inode_t inode, struct ish_stat *stat);
 
-void path_link(struct fakefs_db *fs, const char *src, const char *dst);
+// false: meta.db has no src
+bool path_link(struct fakefs_db *fs, const char *src, const char *dst);
 inode_t path_unlink(struct fakefs_db *fs, const char *path);
 // Inside a write transaction: remember that `inode` may just have lost its
 // last path, so a crash before its cleanup is caught at the next mount.

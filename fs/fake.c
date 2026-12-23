@@ -620,18 +620,21 @@ static inode_t bind_mount_ensure_inode_mode(struct fakefs_db *fs, struct mount *
 // this exists only to override readdir to fix the returned inode numbers
 static struct fd_ops fakefs_fdops;
 
-// [T-ish-fakefs-path-locks] On Windows creating or removing a file takes the
-// host 0.1-0.4ms. Removing one used to be done holding fs->lock (in the
-// meta.db transaction), so the threads of a program writing many files (npm's
-// libuv workers) took turns. Now the host call and the meta.db change that goes
-// with it are done under a lock of that path's, one of PATH_LOCKS by hash, and
-// fs->lock is only taken for the change: another path's host call goes on
-// meanwhile, and a create and a remove of the same path still come one after
-// the other, as host file and row. (Not elsewhere: an O_CREAT open of a FIFO
-// waits for the other end, and that holding the path's lock could deadlock.)
-#ifdef _WIN32
+// [T-ish-fakefs-path-locks] Creating or removing a file takes the host a
+// while (0.1-0.4 ms on Windows, more on a slow disk). It used to be done in
+// the meta.db transaction, holding fs->lock, and every path lookup of every
+// process waited. Now the host call and the meta.db change that goes with it
+// are done under a lock of that path's, one of PATH_LOCKS by hash, and
+// fs->lock is only taken for the change: other paths go on meanwhile, and a
+// create and a remove of the same path still come one after the other, as
+// host file and row. A rename moves the rows of everything below it, so it
+// keeps all of these out (paths_moving). Order: paths_moving, path locks,
+// fs->lock.
+//
+// Not for paths under a bind mount: their host calls can take minutes.
 #define PATH_LOCKS 64
 static lock_t path_locks[PATH_LOCKS];
+static pthread_rwlock_t paths_moving = PTHREAD_RWLOCK_INITIALIZER;
 static pthread_once_t path_locks_once = PTHREAD_ONCE_INIT;
 static void path_locks_init(void) {
     for (int i = 0; i < PATH_LOCKS; i++)
@@ -644,20 +647,36 @@ static lock_t *path_lock_of(const char *path) {
         h = (h ^ (uint8_t) *p) * 16777619u;
     return &path_locks[h % PATH_LOCKS];
 }
-#endif
+static lock_t *path_lock(const char *path) {
+    pthread_rwlock_rdlock(&paths_moving);
+    lock_t *pl = path_lock_of(path);
+    lock(pl);
+    return pl;
+}
+static void path_unlock(lock_t *pl) {
+    unlock(pl);
+    pthread_rwlock_unlock(&paths_moving);
+}
 
 static struct fd *fakefs_open_(struct mount *mount, const char *path, int flags, int mode);
 static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, int mode) {
-#ifdef _WIN32
-    if (flags & O_CREAT_) {
-        lock_t *pl = path_lock_of(path);
-        lock(pl);
-        struct fd *fd = fakefs_open_(mount, path, flags, mode);
-        unlock(pl);
-        return fd;
+    if (!(flags & O_CREAT_) || is_under_bind_mount(path))
+        return fakefs_open_(mount, path, flags, mode);
+    lock_t *pl = path_lock(path);
+    // opening a FIFO waits for the other end: not with the lock (mknod takes
+    // it too, so what is no FIFO now does not become one)
+    struct fakefs_db *fs = &mount->fakefs;
+    struct ish_stat ishstat;
+    db_begin_read(fs);
+    bool fifo = path_read_stat(fs, path, &ishstat, NULL) && S_ISFIFO(ishstat.mode);
+    db_commit(fs);
+    if (fifo) {
+        path_unlock(pl);
+        return fakefs_open_(mount, path, flags, mode);
     }
-#endif
-    return fakefs_open_(mount, path, flags, mode);
+    struct fd *fd = fakefs_open_(mount, path, flags, mode);
+    path_unlock(pl);
+    return fd;
 }
 
 static struct fd *fakefs_open_(struct mount *mount, const char *path, int flags, int mode) {
@@ -868,9 +887,9 @@ static int fakefs_link(struct mount *mount, const char *src, const char *dst) {
         return 0;
     }
     (void)src_bind; (void)dst_bind;
-#ifdef _WIN32
-    // As in unlink: Windows takes ~0.8 ms for a hard link (git makes one per
-    // object), so it goes outside fs->lock, under the locks of both paths
+    // outside fs->lock (git makes a hard link per object), under the locks of
+    // both paths
+    pthread_rwlock_rdlock(&paths_moving);
     lock_t *la = path_lock_of(src), *lb = path_lock_of(dst);
     if (la > lb) {
         lock_t *t = la; la = lb; lb = t;
@@ -881,24 +900,18 @@ static int fakefs_link(struct mount *mount, const char *src, const char *dst) {
     int err = realfs.link(mount, src, dst);
     if (err == 0) {
         db_begin_write(fs);
-        path_link(fs, src, dst);
+        bool linked = path_link(fs, src, dst);
         db_commit(fs);
+        if (!linked) {
+            realfs.unlink(mount, dst);
+            err = _ENOENT;
+        }
     }
     if (lb != la)
         unlock(lb);
     unlock(la);
+    pthread_rwlock_unlock(&paths_moving);
     return err;
-#else
-    db_begin_write(fs);
-    int err = realfs.link(mount, src, dst);
-    if (err < 0) {
-        db_rollback(fs);
-        return err;
-    }
-    path_link(fs, src, dst);
-    db_commit(fs);
-    return 0;
-#endif
 }
 
 /* ===== Delete guard (see fs/fake.h) ===== [FEAT-261116-11] */
@@ -1247,32 +1260,20 @@ static int fakefs_unlink(struct mount *mount, const char *path) {
      * (bind_mount_ensure_inode), so the brief gap between the two is benign. */
     if (via_bind && !removed && unlink(host_abs) < 0)
         return errno_map();
-#ifdef _WIN32
-    lock_t *pl = path_lock_of(path);
-    lock(pl);
+    lock_t *pl = NULL;
     if (!via_bind) {
-        int err = realfs.unlink(mount, path);
+        pl = path_lock(path);
+        int err = removed ? 0 : realfs.unlink(mount, path);
         if (err < 0) {
-            unlock(pl);
+            path_unlock(pl);
             return err;
         }
     }
     db_begin_write(fs);
     ino_t ino = path_unlink(fs, path);
     db_commit(fs);
-    unlock(pl);
-#else
-    db_begin_write(fs);
-    if (!via_bind && !removed) {
-        int err = realfs.unlink(mount, path);
-        if (err < 0) {
-            db_rollback(fs);
-            return err;
-        }
-    }
-    ino_t ino = path_unlink(fs, path);
-    db_commit(fs);
-#endif
+    if (pl != NULL)
+        path_unlock(pl);
     if (via_bind)
         fakefs_record_change(path, FAKEFS_CHANGE_OP_UNLINK);
     inode_check_orphaned(mount, ino);
@@ -1322,32 +1323,20 @@ static int fakefs_rmdir(struct mount *mount, const char *path) {
     /* [T-ish-bind-host-op-unlocked] Host call first, outside fs->lock. */
     if (via_bind && rmdir(host_abs) < 0)
         return errno_map();
-#ifdef _WIN32
-    lock_t *pl = path_lock_of(path);
-    lock(pl);
+    lock_t *pl = NULL;
     if (!via_bind) {
+        pl = path_lock(path);
         int err = realfs.rmdir(mount, path);
         if (err < 0) {
-            unlock(pl);
+            path_unlock(pl);
             return err;
         }
     }
     db_begin_write(fs);
     ino_t ino = path_unlink(fs, path);
     db_commit(fs);
-    unlock(pl);
-#else
-    db_begin_write(fs);
-    if (!via_bind) {
-        int err = realfs.rmdir(mount, path);
-        if (err < 0) {
-            db_rollback(fs);
-            return err;
-        }
-    }
-    ino_t ino = path_unlink(fs, path);
-    db_commit(fs);
-#endif
+    if (pl != NULL)
+        path_unlock(pl);
     if (via_bind)
         fakefs_record_change(path, FAKEFS_CHANGE_OP_UNLINK);
     inode_check_orphaned(mount, ino);
@@ -1429,29 +1418,40 @@ static int fakefs_rename(struct mount *mount, const char *src, const char *dst) 
     /* [T-ish-bind-host-op-unlocked] Host call first, outside fs->lock. */
     if (src_bind && rename(host_src, host_dst) < 0)
         return errno_map();
+    if (!src_bind)
+        pthread_rwlock_wrlock(&paths_moving);
     db_begin_write(fs);
     // [T-ish-inode-orphan-pending] `update or replace` overwrites dst's
     // paths row, so the inode dst pointed at loses its last path. Give it
     // the treatment unlink gives — cleanup now if closed, at last close if
     // open — instead of relying on the (now removed) unconditional cleanup
-    // at every close, which only ever caught the open case anyway. A rename
-    // onto a hard link of itself keeps the path and is left alone.
+    // at every close, which only ever caught the open case anyway.
     inode_t replaced_ino = path_get_inode(fs, dst);
     inode_t src_ino = path_get_inode(fs, src);
+    if (src_ino != 0 && replaced_ino == src_ino) {
+        // two names of one file: nothing happens, and both stay
+        db_rollback(fs);
+        if (!src_bind)
+            pthread_rwlock_unlock(&paths_moving);
+        return 0;
+    }
     path_rename(fs, src, dst);
-    if (replaced_ino != 0 && replaced_ino != src_ino)
+    if (replaced_ino != 0)
         inode_note_orphan(fs, replaced_ino);
     if (!src_bind) {
         int err = realfs.rename(mount, src, dst);
         if (err < 0) {
             db_rollback(fs);
+            pthread_rwlock_unlock(&paths_moving);
             return err;
         }
     }
     db_commit(fs);
+    if (!src_bind)
+        pthread_rwlock_unlock(&paths_moving);
     if (src_bind)
         fakefs_record_change(dst, FAKEFS_CHANGE_OP_RENAME);
-    if (replaced_ino != 0 && replaced_ino != src_ino)
+    if (replaced_ino != 0)
         inode_check_orphaned(mount, replaced_ino);
     return 0;
 }
@@ -1475,21 +1475,23 @@ static int fakefs_symlink(struct mount *mount, const char *target, const char *l
     // name, one that no later open or stat of it could reach.
     if (link_bind && bind_mount_is_path_too_long(host_chk))
         return _ENAMETOOLONG;
-    db_begin_write(fs);
+    lock_t *pl = link_bind ? NULL : path_lock(link);
     // create a file containing the target
     int fd = openat(mount->root_fd, fix_path(link), O_WRONLY | O_CREAT | O_EXCL, 0666);
     if (fd < 0) {
-        db_rollback(fs);
-        return errno_map();
+        int err = errno_map();
+        if (pl != NULL)
+            path_unlock(pl);
+        return err;
     }
     ssize_t res = write(fd, target, strlen(target));
     close(fd);
     if (res < 0) {
-        int saved_errno = errno;
+        int err = errno_map();
         unlinkat(mount->root_fd, fix_path(link), 0);
-        db_rollback(fs);
-        errno = saved_errno;
-        return errno_map();
+        if (pl != NULL)
+            path_unlock(pl);
+        return err;
     }
 
     // customize the stat info so it looks like a link
@@ -1498,8 +1500,11 @@ static int fakefs_symlink(struct mount *mount, const char *target, const char *l
     ishstat.uid = current->euid;
     ishstat.gid = current->egid;
     ishstat.rdev = 0;
+    db_begin_write(fs);
     path_create(fs, link, &ishstat);
     db_commit(fs);
+    if (pl != NULL)
+        path_unlock(pl);
     return 0;
 }
 
@@ -1516,8 +1521,11 @@ static int fakefs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev
         real_mode |= S_IFREG;
     else
         real_mode |= mode & S_IFMT;
+    lock_t *pl = is_under_bind_mount(path) ? NULL : path_lock(path);
     int err = realfs.mknod(mount, path, real_mode, 0);
     if (err < 0 && err != _EEXIST) {
+        if (pl != NULL)
+            path_unlock(pl);
         return err;
     }
     db_begin_write(fs);
@@ -1531,6 +1539,8 @@ static int fakefs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev
     if (path_get_inode(fs, path) == 0)
         path_create(fs, path, &stat);
     db_commit(fs);
+    if (pl != NULL)
+        path_unlock(pl);
     return 0;
 }
 
@@ -1863,10 +1873,13 @@ static int fakefs_setattr(struct mount *mount, const char *path, struct attr att
         }
         return _ENOENT;
     }
+    struct ish_stat before = ishstat;
     fake_stat_setattr(&ishstat, attr);
     if (is_under_bind_mount(path))
         bind_mount_mark_mode_set(&ishstat, attr);
-    inode_write_stat(fs, inode, &ishstat);
+    // (tar, npm and cp set the owner and mode a file already has)
+    if (memcmp(&ishstat, &before, sizeof(before)) != 0)
+        inode_write_stat(fs, inode, &ishstat);
     db_commit(fs);
     return 0;
 }
@@ -1900,11 +1913,22 @@ static int fakefs_fsetattr(struct fd *fd, struct attr attr) {
                 return 0;
         }
     }
-    db_begin_write(fs);
+    // nothing to write if the file has that owner or mode already; if it has
+    // not, what is there is read again with the write (another task may have
+    // changed the rest)
+    struct ish_stat before = ishstat;
     fake_stat_setattr(&ishstat, attr);
     if (fd->fake_via_bind)
         bind_mount_mark_mode_set(&ishstat, attr);
-    inode_write_stat(fs, fd->fake_inode, &ishstat);
+    if (memcmp(&ishstat, &before, sizeof(before)) == 0)
+        return 0;
+    db_begin_write(fs);
+    if (inode_read_stat_if_exist(fs, fd->fake_inode, &ishstat)) {
+        fake_stat_setattr(&ishstat, attr);
+        if (fd->fake_via_bind)
+            bind_mount_mark_mode_set(&ishstat, attr);
+        inode_write_stat(fs, fd->fake_inode, &ishstat);
+    }
     db_commit(fs);
     return 0;
 }
@@ -1934,32 +1958,20 @@ static int fakefs_mkdir(struct mount *mount, const char *path, mode_t_ mode) {
     ishstat.uid = current->euid;
     ishstat.gid = current->egid;
     ishstat.rdev = 0;
-#ifdef _WIN32
-    lock_t *pl = path_lock_of(path);
-    lock(pl);
+    lock_t *pl = NULL;
     if (!via_bind) {
+        pl = path_lock(path);
         int err = realfs.mkdir(mount, path, 0777);
         if (err < 0) {
-            unlock(pl);
+            path_unlock(pl);
             return err;
         }
     }
     db_begin_write(fs);
     path_create(fs, path, &ishstat);
     db_commit(fs);
-    unlock(pl);
-#else
-    db_begin_write(fs);
-    if (!via_bind) {
-        int err = realfs.mkdir(mount, path, 0777);
-        if (err < 0) {
-            db_rollback(fs);
-            return err;
-        }
-    }
-    path_create(fs, path, &ishstat);
-    db_commit(fs);
-#endif
+    if (pl != NULL)
+        path_unlock(pl);
     if (via_bind)
         fakefs_record_change(path, FAKEFS_CHANGE_OP_WRITE);
     return 0;

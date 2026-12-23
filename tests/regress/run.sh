@@ -733,6 +733,18 @@ else
     echo "failed to build regress_simd_gb7" >&2
     status=1
 fi
+# Processes creating, removing, linking and moving the same names at once.
+echo
+echo "########## file system races ##########"
+if "$CC_GUEST" -static -O1 -Wall -o "$GUEST_ROOT/tmp/regress_fs_races" tests/regress/regress_fs_races.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_fs_races 2>/dev/null | tail -1)
+    echo "$out"
+    echo "$out" | grep -q '^PASS' || status=1
+    rm -f "$GUEST_ROOT/tmp/regress_fs_races"
+else
+    echo "failed to build regress_fs_races" >&2
+    status=1
+fi
 # Epoll sets in epoll sets, and edges that are neither lost nor doubled.
 echo
 echo "########## nested epoll ##########"

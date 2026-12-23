@@ -222,12 +222,48 @@ void db_begin_write(struct fakefs_db *fs) {
     fs->txn = TXN_OPEN;
     fs->txn_wrote = false;
 }
+
+// Copying the WAL back into meta.db syncs both, which takes up to seconds on
+// a slow disk. sqlite's automatic checkpoint did that inside the commit, with
+// fs->lock held: every path lookup of every process waited. Instead the task
+// whose commit makes the WAL CHECKPOINT_PAGES long does it after letting go
+// of the lock, on a connection of its own; the others go on reading and
+// writing. The WAL starts over at a write that finds all of it copied. While
+// others keep adding to it, that does not happen: go again after some more,
+// and when it is CHECKPOINT_MAX_PAGES long, let them wait after all.
+#define CHECKPOINT_PAGES 10000
+#define CHECKPOINT_AGAIN_PAGES 2000
+#define CHECKPOINT_MAX_PAGES 50000
+static int db_wal_hook(void *data, sqlite3 *UNUSED(db), const char *UNUSED(name), int pages) {
+    struct fakefs_db *fs = data;
+    if (pages < fs->wal_pages)
+        fs->checkpoint_at = CHECKPOINT_PAGES;   // it started over
+    fs->wal_pages = pages;
+    return SQLITE_OK;
+}
+static void db_checkpoint(struct fakefs_db *fs) {
+    if (sqlite3_mutex_try(fs->checkpoint_lock) != SQLITE_OK)
+        return;   // somebody is at it
+    sqlite3_wal_checkpoint_v2(fs->checkpoint_db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
+    sqlite3_mutex_leave(fs->checkpoint_lock);
+}
+
 void db_commit(struct fakefs_db *fs) {
     if (fs->txn == TXN_OPEN)
         SCT_SPAN(SCT_DB_COMMIT, db_txn_stmt(fs, fs->stmt.commit));
     fs->txn = TXN_NONE;
     db_lock_depth--;
+    bool checkpoint = fs->checkpoint_db != NULL && fs->wal_pages >= fs->checkpoint_at;
+    if (checkpoint) {
+        fs->checkpoint_at = fs->wal_pages + CHECKPOINT_AGAIN_PAGES;
+        if (fs->wal_pages >= CHECKPOINT_MAX_PAGES) {
+            sqlite3_wal_checkpoint_v2(fs->db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
+            checkpoint = false;
+        }
+    }
     sqlite3_mutex_leave(fs->lock);
+    if (checkpoint)
+        db_checkpoint(fs);
 }
 void db_rollback(struct fakefs_db *fs) {
     if (fs->txn == TXN_OPEN) {
@@ -470,15 +506,16 @@ void inode_try_cleanup(struct fakefs_db *fs, inode_t inode) {
         mc_inode_put(fs, inode, NULL);
 }
 
-void path_link(struct fakefs_db *fs, const char *src, const char *dst) {
+bool path_link(struct fakefs_db *fs, const char *src, const char *dst) {
     inode_t inode = path_get_inode(fs, src);
     if (inode == 0)
-        die("fakefs link(%s, %s): nonexistent src path", src, dst);
+        return false;
     // insert or replace into paths (path, inode) values (?, ?)
     bind_path(fs->stmt.path_link, 1, dst);
     sqlite3_bind_int64(fs->stmt.path_link, 2, inode);
     db_exec_kept(fs, fs->stmt.path_link);
     mc_path_put(fs, dst, inode);
+    return true;
 }
 inode_t path_unlink(struct fakefs_db *fs, const char *path) {
     inode_t inode = path_get_inode(fs, path);
@@ -549,6 +586,7 @@ extern int fakefs_rebuild(struct fakefs_db *fs, int root_fd);
 extern int fakefs_migrate(struct fakefs_db *fs, int root_fd);
 
 int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
+    fs->checkpoint_db = NULL;
     int err = sqlite3_open_v2(db_path, &fs->db, SQLITE_OPEN_READWRITE, NULL);
     if (err != SQLITE_OK) {
         printk("error opening database: %s\n", sqlite3_errmsg(fs->db));
@@ -583,6 +621,7 @@ int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
         "pragma cache_size=-65536",     // 64 MB in-process page cache
         "pragma synchronous=NORMAL",
         "pragma temp_store=MEMORY",
+        // (used only if db_checkpoint cannot be, below)
         // a checkpoint (and its syncs) every 10000 pages of WAL rather than
         // 1000: creating or removing many files (an untar, npm install, rm -r
         // of node_modules) synced all the time, and spent most of its time
@@ -659,6 +698,23 @@ int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
             goto init_fail;
     }
 
+    // the automatic checkpoint set above stays if this cannot be had
+    fs->checkpoint_db = NULL;
+    fs->checkpoint_lock = NULL;
+    fs->wal_pages = 0;
+    fs->checkpoint_at = CHECKPOINT_PAGES;
+    sqlite3 *checkpoint_db = NULL;
+    if (sqlite3_open_v2(db_path, &checkpoint_db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
+            // (reads the header, so that it knows of the WAL)
+            sqlite3_exec(checkpoint_db, "pragma synchronous=NORMAL; pragma cache_size=-64; select count(*) from sqlite_master",
+                NULL, NULL, NULL) == SQLITE_OK &&
+            (fs->checkpoint_lock = sqlite3_mutex_alloc(SQLITE_MUTEX_FAST)) != NULL) {
+        fs->checkpoint_db = checkpoint_db;
+        sqlite3_wal_hook(fs->db, db_wal_hook, fs);
+    } else {
+        sqlite3_close(checkpoint_db);
+    }
+
     fs->lock = sqlite3_mutex_alloc(SQLITE_MUTEX_FAST);
     fs->txn = TXN_NONE;
     fs->gen = 1;
@@ -694,6 +750,11 @@ init_fail:
     // whole app. Close the half-open db and return an error so the fakefs mount
     // fails gracefully (the caller handles a negative return).
     printk("fakefs db init: FAILED for %s — mount aborted (app kept alive)\n", db_path);
+    if (fs->checkpoint_db) {
+        sqlite3_close(fs->checkpoint_db);
+        fs->checkpoint_db = NULL;
+        sqlite3_mutex_free(fs->checkpoint_lock);
+    }
     if (fs->db) {
         sqlite3_close(fs->db);
         fs->db = NULL;
@@ -723,6 +784,11 @@ int fake_db_deinit(struct fakefs_db *fs) {
         sqlite3_finalize(fs->stmt.data_version);
         free(fs->cache);
         fs->cache = NULL;
+        if (fs->checkpoint_db != NULL) {
+            sqlite3_close(fs->checkpoint_db);
+            fs->checkpoint_db = NULL;
+            sqlite3_mutex_free(fs->checkpoint_lock);
+        }
         return sqlite3_close(fs->db);
     }
     return SQLITE_OK;
