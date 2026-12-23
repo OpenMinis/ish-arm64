@@ -3,6 +3,7 @@
 #include "debug.h"
 #include "kernel/fs.h"
 #include "fs/fd.h"
+#include "fs/real.h"
 #include "kernel/errno.h"
 
 static struct mount adhoc_mount;
@@ -19,6 +20,12 @@ struct fd *adhoc_fd_create(const struct fd_ops *ops) {
 
 static int adhoc_fstat(struct fd *fd, struct statbuf *stat) {
     *stat = fd->stat;
+    // A host descriptor its embedder wrapped without filling in fd->stat
+    // (Minis's ish-cli: a command's stdin, stdout and stderr). With no file
+    // type node takes stdout for an unknown kind and drops what is written.
+    struct stat host;
+    if (stat->mode == 0 && fd->ops == &realfs_fdops && fstat(fd->real_fd, &host) == 0)
+        stat->mode = host.st_mode;
     return 0;
 }
 
