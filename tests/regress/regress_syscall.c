@@ -1298,6 +1298,37 @@ static int proc_line(const char *path, char *buf, size_t size) {
     buf[n < 0 ? 0 : n] = '\0';
     return n < 0 ? -1 : 0;
 }
+static void test_utimens(void) {
+    printf("\n=== utimensat: now, omit, by descriptor ===\n");
+    const char *a = "/tmp/regress_utime_a", *b = "/tmp/regress_utime_b";
+    struct stat st;
+    int fd = open(a, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    struct timespec set[2] = {{1000, 0}, {2000, 0}};
+    check(futimens(fd, set) == 0 && fstat(fd, &st) == 0 && st.st_atime == 1000 && st.st_mtime == 2000, "futimens");
+    struct timespec omit[2] = {{0, UTIME_OMIT}, {3000, 0}};
+    check(futimens(fd, omit) == 0 && fstat(fd, &st) == 0 && st.st_atime == 1000 && st.st_mtime == 3000,
+          "UTIME_OMIT leaves the access time");
+    struct timespec now[2] = {{0, UTIME_NOW}, {0, UTIME_OMIT}};
+    check(utimensat(AT_FDCWD, a, now, 0) == 0 && fstat(fd, &st) == 0 && labs(time(NULL) - st.st_atime) < 60 && st.st_mtime == 3000,
+          "UTIME_NOW sets the present time");
+    struct timespec bad[2] = {{0, 1000000000}, {0, 0}};
+    errno = 0;
+    check(utimensat(AT_FDCWD, a, bad, 0) == -1 && errno == EINVAL, "a second of nanoseconds is EINVAL");
+
+    // the descriptor's file, not what has its name by now
+    rename(a, b);
+    int other = open(a, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    futimens(other, set);
+    struct timespec later[2] = {{5000, 0}, {6000, 0}};
+    check(futimens(fd, later) == 0 && fstat(fd, &st) == 0 && st.st_mtime == 6000, "futimens on a renamed file");
+    check(fstat(other, &st) == 0 && st.st_mtime == 2000, "... leaves the file with its old name");
+    unlink(a);
+    check(futimens(other, later) == 0 && fstat(other, &st) == 0 && st.st_mtime == 6000, "futimens on a removed file");
+    unlink(b);
+    close(fd);
+    close(other);
+}
+
 static void test_proc_limits(void) {
     printf("\n== /proc limits and settings ==\n");
     static const char *numbers[] = {
@@ -1505,6 +1536,7 @@ int main(int argc, char **argv) {
     test_mremap_move_anon();
     test_empty_path(file);
     test_smaps();
+    test_utimens();
     test_proc_limits();
     test_proc_lists_processes();
     test_connect_refused_again();

@@ -628,8 +628,8 @@ static struct fd_ops fakefs_fdops;
 // fs->lock is only taken for the change: other paths go on meanwhile, and a
 // create and a remove of the same path still come one after the other, as
 // host file and row. The rename of a directory moves the rows of everything
-// below it, so it keeps all of these out (paths_moving). Order: paths_moving, path locks,
-// fs->lock.
+// below it, so it keeps all of these out (paths_moving). Order: paths_moving,
+// path locks, fs->lock.
 //
 // Not for paths under a bind mount: their host calls can take minutes.
 #define PATH_LOCKS 64
@@ -2544,6 +2544,7 @@ const struct fs_ops fakefs = {
     .fsetattr = fakefs_fsetattr,
     .getpath = realfs_getpath,
     .utime = fakefs_utime,
+    .futime = realfs_futime,
 
     .mkdir = fakefs_mkdir,
     .rmdir = fakefs_rmdir,

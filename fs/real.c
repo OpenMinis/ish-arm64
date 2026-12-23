@@ -824,9 +824,16 @@ int realfs_fsetattr(struct fd *fd, struct attr attr) {
 
 int realfs_utime(struct mount *mount, const char *path, struct timespec atime, struct timespec mtime) {
     struct timespec times[2] = {atime, mtime};
-    int err = utimensat(mount->root_fd, fix_path(path), times, 0);
+    // (the path is resolved: a symlink there is meant itself)
+    int err = utimensat(mount->root_fd, fix_path(path), times, AT_SYMLINK_NOFOLLOW);
     if (err < 0)
         return errno_map();
+    return 0;
+}
+int realfs_futime(struct fd *fd, struct timespec atime, struct timespec mtime) {
+    struct timespec times[2] = {atime, mtime};
+    if (futimens(fd->real_fd, times) < 0)
+        return errno == EBADF ? _EOPNOTSUPP : errno_map();
     return 0;
 }
 
@@ -1184,6 +1191,7 @@ const struct fs_ops realfs = {
     .setattr = realfs_setattr,
     .fsetattr = realfs_fsetattr,
     .utime = realfs_utime,
+    .futime = realfs_futime,
     .getpath = realfs_getpath,
     .flock = realfs_flock,
 

@@ -1163,6 +1163,7 @@ static dword_t sys_utime_common(fd_t at_f, addr_t path_addr, struct timespec ati
     if (path_addr != 0)
         if (user_read_string(path_addr, path, sizeof(path)))
             return _EFAULT;
+    bool by_fd = path_addr != 0 && flags & AT_EMPTY_PATH_ && path[0] == '\0';
     if (path_addr != 0)
         empty_path_is_fd(path, flags);
     STRACE("utimensat(%d, %s, {{%lld, %lld}, {%lld, %lld}}, %d)", at_f, path,
@@ -1172,8 +1173,30 @@ static dword_t sys_utime_common(fd_t at_f, addr_t path_addr, struct timespec ati
     if (at == NULL)
         return _EBADF;
 
+    // futimens: the file itself, whatever its path names by now (it may be
+    // removed, renamed or replaced)
+    if ((path_addr == 0 || by_fd) && at != AT_PWD) {
+        int err = generic_futime(at, atime, mtime);
+        if (err != _EOPNOTSUPP)
+            return err;
+    }
+
     bool follow_links = flags & AT_SYMLINK_NOFOLLOW_ ? false : true;
     return generic_utime(at, path_addr != 0 ? path : ".", atime, mtime, follow_links);
+}
+
+// "now" and "leave it" have other values on the host
+#define UTIME_NOW_ 0x3fffffff
+#define UTIME_OMIT_ 0x3ffffffe
+static int convert_utime(struct timespec_ t, struct timespec *ts) {
+    *ts = convert_timespec(t);
+    if (t.nsec == UTIME_NOW_)
+        *ts = (struct timespec) {.tv_nsec = UTIME_NOW};
+    else if (t.nsec == UTIME_OMIT_)
+        *ts = (struct timespec) {.tv_nsec = UTIME_OMIT};
+    else if (ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000)
+        return _EINVAL;
+    return 0;
 }
 
 dword_t sys_utimensat(fd_t at_f, addr_t path_addr, addr_t times_addr, dword_t flags) {
@@ -1185,8 +1208,13 @@ dword_t sys_utimensat(fd_t at_f, addr_t path_addr, addr_t times_addr, dword_t fl
         struct timespec_ times[2];
         if (user_get(times_addr, times))
             return _EFAULT;
-        atime = convert_timespec(times[0]);
-        mtime = convert_timespec(times[1]);
+        int err = convert_utime(times[0], &atime);
+        if (err >= 0)
+            err = convert_utime(times[1], &mtime);
+        if (err < 0)
+            return err;
+        if (times[0].nsec == UTIME_OMIT_ && times[1].nsec == UTIME_OMIT_)
+            return 0;
     }
     return sys_utime_common(at_f, path_addr, atime, mtime, flags);
 }

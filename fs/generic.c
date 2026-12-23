@@ -439,6 +439,15 @@ int generic_utime(struct fd *at, const char *path_raw, struct timespec atime, st
     return err;
 }
 
+int generic_futime(struct fd *fd, struct timespec atime, struct timespec mtime) {
+    if (fd->mount == NULL || fd->mount->fs->futime == NULL)
+        return _EOPNOTSUPP;
+    int err = fd->mount->fs->futime(fd, atime, mtime);
+    if (err >= 0 && inotify_active())
+        inotify_fd_event(fd, IN_ATTRIB_);
+    return err;
+}
+
 ssize_t generic_readlinkat(struct fd *at, const char *path_raw, char *buf, size_t bufsize) {
     char path[MAX_PATH];
     int err = path_normalize(at, path_raw, path, N_SYMLINK_NOFOLLOW);
