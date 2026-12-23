@@ -1298,6 +1298,19 @@ static int proc_line(const char *path, char *buf, size_t size) {
     buf[n < 0 ? 0 : n] = '\0';
     return n < 0 ? -1 : 0;
 }
+static void test_poll_proc(void) {
+    printf("\n=== poll on a /proc file ===\n");
+    // busybox's read builtin polls first, without a timeout: read x </proc/version hung
+    struct pollfd p = {.fd = open("/proc/version", O_RDONLY), .events = POLLIN};
+    check(poll(&p, 1, 2000) == 1 && p.revents == POLLIN, "is readable at once");
+    fd_set r;
+    FD_ZERO(&r);
+    FD_SET(p.fd, &r);
+    struct timeval tv = {2, 0};
+    check(select(p.fd + 1, &r, NULL, NULL, &tv) == 1 && FD_ISSET(p.fd, &r), "for select too");
+    close(p.fd);
+}
+
 static void test_utimens(void) {
     printf("\n=== utimensat: now, omit, by descriptor ===\n");
     const char *a = "/tmp/regress_utime_a", *b = "/tmp/regress_utime_b";
@@ -1536,6 +1549,7 @@ int main(int argc, char **argv) {
     test_mremap_move_anon();
     test_empty_path(file);
     test_smaps();
+    test_poll_proc();
     test_utimens();
     test_proc_limits();
     test_proc_lists_processes();

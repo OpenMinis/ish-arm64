@@ -425,7 +425,8 @@ static int poll_fd_ready(struct poll_fd *poll_fd) {
     if (poll_fd->oneshot_fired)
         return 0;
     struct fd *fd = poll_fd->fd;
-    int types = fd->ops->poll ? fd->ops->poll(fd) : 0;
+    // what has no poll of its own (/proc) never makes anyone wait, as on Linux
+    int types = fd->ops->poll ? fd->ops->poll(fd) : POLL_READ | POLL_WRITE;
     types &= poll_fd->types | POLL_HUP | POLL_ERR;
     if (poll_fd->types & POLL_EDGETRIGGERED)
         types &= ~poll_fd->triggered_types;
