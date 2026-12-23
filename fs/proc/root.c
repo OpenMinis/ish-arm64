@@ -486,13 +486,51 @@ static int sys_show_package_id(struct proc_entry *UNUSED(entry), struct proc_dat
     return 0;
 }
 
+// The same two as masks: hex, in groups of 32 CPUs, the highest first.
+static void sys_print_mask(struct proc_data *buf, unsigned first, unsigned last) {
+    for (int group = (proc_cpu_count() - 1) / 32; group >= 0; group--) {
+        dword_t mask = 0;
+        for (unsigned cpu = first; cpu <= last; cpu++)
+            if (cpu / 32 == (unsigned) group)
+                mask |= 1u << cpu % 32;
+        proc_printf(buf, "%08x%s", mask, group > 0 ? "," : "\n");
+    }
+}
+static int sys_show_core_mask(struct proc_entry *entry, struct proc_data *buf) {
+    sys_print_mask(buf, entry->fd, entry->fd);
+    return 0;
+}
+static int sys_show_package_mask(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    sys_print_mask(buf, 0, proc_cpu_count() - 1);
+    return 0;
+}
+
 static struct proc_children sys_cpu_topology_children = PROC_CHILDREN({
     {"core_id", .show = sys_show_core_id},
+    {"core_siblings", .show = sys_show_package_mask},
     {"core_siblings_list", .show = sys_show_cpu_list},
     {"physical_package_id", .show = sys_show_package_id},
+    {"thread_siblings", .show = sys_show_core_mask},
     {"thread_siblings_list", .show = sys_show_core_id},
 });
+#ifdef GUEST_ARM64
+// as /proc/cpuinfo has it: implementer, variant, part and revision 0. oneDNN
+// (in PyTorch) complains on every start if it is missing.
+static int sys_show_midr(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "0x%016x\n", 0xf << 16);   // architecture: see the ID registers
+    return 0;
+}
+static struct proc_children sys_cpu_identification_children = PROC_CHILDREN({
+    {"midr_el1", .show = sys_show_midr},
+});
+static struct proc_children sys_cpu_regs_children = PROC_CHILDREN({
+    {"identification", S_IFDIR, .children = &sys_cpu_identification_children},
+});
+#endif
 static struct proc_children sys_cpu_n_children = PROC_CHILDREN({
+#ifdef GUEST_ARM64
+    {"regs", S_IFDIR, .children = &sys_cpu_regs_children},
+#endif
     {"topology", S_IFDIR, .children = &sys_cpu_topology_children},
 });
 static void sys_cpu_n_getname(struct proc_entry *entry, char *buf) {
