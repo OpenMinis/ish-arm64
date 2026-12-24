@@ -5,7 +5,7 @@
 # Usage:
 #   ./run.sh             # Run both performance + compatibility suites
 #   ./run.sh shell       # Performance only (Shell + Python + Node.js + Go + C)
-#   ./run.sh compat      # Compatibility only (205 tests across 18 categories)
+#   ./run.sh compat      # Compatibility only (324 tests across 22 categories)
 #
 # Performance: assets/shellbench.sh runs guest-side inside each architecture
 # with monotonic-clock timing, so fakefs startup cost is excluded.
@@ -584,6 +584,78 @@ COMPAT_TESTS=(
     "Regress|AF_UNIX path socket|python3 /tmp/compat_unix_socket.py"
     "Regress|sqlite3 WAL file db|rm -f /tmp/_w.db*; sqlite3 /tmp/_w.db 'PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(1),(2);' >/dev/null && sqlite3 /tmp/_w.db 'SELECT count(*) FROM t' | grep -qx 2; r=\$?; rm -f /tmp/_w.db*; exit \$r"
     "Regress|git commit + clone|rm -rf /tmp/_g1 /tmp/_g2; git init -q /tmp/_g1 && git -C /tmp/_g1 -c safe.directory='*' -c user.email=t@t -c user.name=t commit -q --allow-empty -m ish-git-ok && git -c safe.directory='*' clone -q /tmp/_g1 /tmp/_g2 2>/dev/null && git -C /tmp/_g2 -c safe.directory='*' log --oneline | grep -q ish-git-ok; r=\$?; rm -rf /tmp/_g1 /tmp/_g2; exit \$r"
+    # 20. The fix history, one row per kind of failure that came back or could:
+    # see the docstrings in assets/compat_history.py for the commits. Each checks
+    # behaviour, passes on a real Linux, and takes seconds.
+    "History|epoll_nested|python3 /tmp/compat_history.py epoll_nested"
+    "History|epoll_edge_batch|python3 /tmp/compat_history.py epoll_edge_batch"
+    "History|epoll_oneshot_rearm|python3 /tmp/compat_history.py epoll_oneshot_rearm"
+    "History|epoll_add_during_wait|python3 /tmp/compat_history.py epoll_add_during_wait"
+    "History|poll_regular_file|python3 /tmp/compat_history.py poll_regular_file"
+    "History|poll_pipe_hangup|python3 /tmp/compat_history.py poll_pipe_hangup"
+    "History|poll_while_closing|python3 /tmp/compat_history.py poll_while_closing"
+    "History|short_timeouts|python3 /tmp/compat_history.py short_timeouts"
+    "History|accepted_socket_blocks|python3 /tmp/compat_history.py accepted_socket_blocks"
+    "History|signal_restarts_read|python3 /tmp/compat_history.py signal_restarts_read"
+    "History|signal_to_waiting_thread|python3 /tmp/compat_history.py signal_to_waiting_thread"
+    "History|kill_gone_group|python3 /tmp/compat_history.py kill_gone_group"
+    "History|segv_status|python3 /tmp/compat_history.py segv_status"
+    "History|sigchld_storm|python3 /tmp/compat_history.py sigchld_storm"
+    "History|exit_with_stuck_threads|python3 /tmp/compat_history.py exit_with_stuck_threads"
+    "History|exec_from_thread|python3 /tmp/compat_history.py exec_from_thread"
+    "History|cpu_time_accounting|python3 /tmp/compat_history.py cpu_time_accounting"
+    "History|multiprocessing_pool|python3 /tmp/compat_history.py multiprocessing_pool"
+    "History|condition_timeout|python3 /tmp/compat_history.py condition_timeout"
+    "History|idle_longer_than_a_minute|python3 /tmp/compat_history.py idle_longer_than_a_minute"
+    "History|unix_first_bytes|python3 /tmp/compat_history.py unix_first_bytes"
+    "History|listen_twice|python3 /tmp/compat_history.py listen_twice"
+    "History|refused_then_connected|python3 /tmp/compat_history.py refused_then_connected"
+    "History|ipv6_socket_takes_ipv4|python3 /tmp/compat_history.py ipv6_socket_takes_ipv4"
+    "History|sendfile_slow_reader|python3 /tmp/compat_history.py sendfile_slow_reader"
+    "History|tcp_echo_many|python3 /tmp/compat_history.py tcp_echo_many"
+    "History|touch_keeps_other_time|python3 /tmp/compat_history.py touch_keeps_other_time"
+    "History|rename_onto_hard_link|python3 /tmp/compat_history.py rename_onto_hard_link"
+    "History|deleted_open_file|python3 /tmp/compat_history.py deleted_open_file"
+    "History|append_from_processes|python3 /tmp/compat_history.py append_from_processes"
+    "History|locks_between_processes|python3 /tmp/compat_history.py locks_between_processes"
+    "History|fifo_opened_as_directory|python3 /tmp/compat_history.py fifo_opened_as_directory"
+    "History|path_only_descriptor|python3 /tmp/compat_history.py path_only_descriptor"
+    "History|errno_of_removals|python3 /tmp/compat_history.py errno_of_removals"
+    "History|offsets_past_4_gb|python3 /tmp/compat_history.py offsets_past_4_gb"
+    "History|relative_paths|python3 /tmp/compat_history.py relative_paths"
+    "History|names_not_ascii|python3 /tmp/compat_history.py names_not_ascii"
+    "History|delete_while_listing|python3 /tmp/compat_history.py delete_while_listing"
+    "History|replace_under_readers|python3 /tmp/compat_history.py replace_under_readers"
+    "History|tar_keeps_links_and_modes|python3 /tmp/compat_history.py tar_keeps_links_and_modes"
+    "History|shared_and_private_maps|python3 /tmp/compat_history.py shared_and_private_maps"
+    "History|file_map_grows|python3 /tmp/compat_history.py file_map_grows"
+    "History|dontneed_reads_zero|python3 /tmp/compat_history.py dontneed_reads_zero"
+    "History|huge_reservation|python3 /tmp/compat_history.py huge_reservation"
+    "History|rewritten_code|python3 /tmp/compat_history.py rewritten_code"
+    "History|pidfd_of_an_ended_child|python3 /tmp/compat_history.py pidfd_of_an_ended_child"
+    "History|ps_while_processes_start|python3 /tmp/compat_history.py ps_while_processes_start"
+    "History|proc_lists_processes|python3 /tmp/compat_history.py proc_lists_processes"
+    "History|proc_self_files|python3 /tmp/compat_history.py proc_self_files"
+    "History|uptime_runs_at_one_second|python3 /tmp/compat_history.py uptime_runs_at_one_second"
+    "History|pty_line_and_interrupt|python3 /tmp/compat_history.py pty_line_and_interrupt"
+    "History|pty_big_output|python3 /tmp/compat_history.py pty_big_output"
+    # The same through the programs people use
+    "History|node 8 thread-pool jobs|node -e 'const c = require(\"crypto\"); let n = 0; for (let i = 0; i < 8; i++) c.pbkdf2(\"p\", \"s\" + i, 2000, 32, \"sha256\", (e, k) => { if (k.length === 32 && ++n === 8) console.log(\"ok\"); })' | grep -qx ok"
+    "History|node child_process|node -e 'const c = require(\"child_process\"); const p = c.spawn(\"cat\"); let s = \"\"; p.stdout.on(\"data\", d => s += d).on(\"end\", () => { if (s.length === 300000 && c.execSync(\"echo hi\") == \"hi\\n\") console.log(\"ok\"); }); p.stdin.end(\"x\".repeat(300000))' | grep -qx ok"
+    "History|node http keep-alive|node -e 'const h = require(\"http\"); const s = h.createServer((q, r) => q.pipe(r)).listen(0, async () => { const a = new h.Agent({keepAlive: true}); for (let i = 0; i < 20; i++) await new Promise((f, x) => { const q = h.request({host: \"127.0.0.1\", port: s.address().port, agent: a, method: \"POST\"}, r => { let n = 0; r.on(\"data\", d => n += d.length).on(\"end\", () => n === 100000 ? f() : x(n)); }); q.on(\"error\", x); q.end(\"x\".repeat(100000)); }); console.log(\"ok\"); process.exit(); })' | grep -qx ok"
+    "History|node fs.watch|rm -rf /tmp/_w; mkdir /tmp/_w; timeout 30 node -e 'const f = require(\"fs\"); f.watch(\"/tmp/_w\", (e, n) => { console.log(n); process.exit(); }); setTimeout(() => f.writeFileSync(\"/tmp/_w/new\", \"x\"), 300)' | grep -qx new; r=\$?; rm -rf /tmp/_w; exit \$r"
+    "History|bash <(...) and >(...)|[ \"\$(bash -c 'cat <(echo one) <(echo two) | tr -d \"\\n\"')\" = onetwo ]"
+    "History|su to another user|[ \"\$(su -s /bin/sh nobody -c 'id -un')\" = nobody ]"
+    "History|lscpu and nproc agree|[ -e /sys/devices/system/cpu/online ] && [ \"\$(nproc)\" -ge 1 ] && [ \"\$(python3 -c 'import os; print(os.cpu_count())')\" -ge \"\$(nproc)\" ]"
+    "History|gcc builds, program runs|printf '#include <stdio.h>\nint main(void) { double s = 0; for (int i = 1; i <= 1000; i++) s += 1.0 / i; printf(\"%%.6f\", s); return 7; }\n' > /tmp/_h.c && gcc -O2 -o /tmp/_h /tmp/_h.c && { [ \"\$(/tmp/_h)\" = 7.485471 ]; r=\$?; /tmp/_h >/dev/null; [ \$? = 7 ] && [ \$r = 0 ]; }; r=\$?; rm -f /tmp/_h /tmp/_h.c; exit \$r"
+    "History|make -j4|rm -rf /tmp/_mk; mkdir /tmp/_mk && cd /tmp/_mk && printf 'all: \$(shell seq -f f%%g 1 40)\nf%%:\n\t@sleep 0.05; echo \$@ > \$@\n' > Makefile && make -s -j4 && [ \"\$(cat f* | wc -l)\" = 40 ]; r=\$?; rm -rf /tmp/_mk; exit \$r"
+    "History|python venv runs|rm -rf /tmp/_v; python3 -m venv --without-pip /tmp/_v && [ \"\$(/tmp/_v/bin/python -c 'import sys; print(sys.prefix)')\" = /tmp/_v ]; r=\$?; rm -rf /tmp/_v; exit \$r"
+    "History|curl from http.server|rm -rf /tmp/_hs; mkdir /tmp/_hs; head -c 3000000 /dev/urandom > /tmp/_hs/f; python3 -m http.server -b 127.0.0.1 -d /tmp/_hs 18473 >/dev/null 2>&1 & p=\$!; curl -s --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:18473/f | cmp - /tmp/_hs/f; r=\$?; kill \$p; rm -rf /tmp/_hs; exit \$r"
+    "History|sqlite3, two writers|rm -f /tmp/_2.db*; sqlite3 /tmp/_2.db 'PRAGMA journal_mode=WAL; CREATE TABLE t(x)' >/dev/null; for w in 1 2; do (for i in \$(seq 40); do sqlite3 -cmd '.timeout 20000' /tmp/_2.db \"INSERT INTO t VALUES(\$i)\"; done) & done; wait; [ \"\$(sqlite3 /tmp/_2.db 'SELECT count(*) FROM t; PRAGMA integrity_check' | tr '\\n' ' ')\" = '80 ok ' ]; r=\$?; rm -f /tmp/_2.db*; exit \$r"
+    "History|rsync a tree|rm -rf /tmp/_r1 /tmp/_r2; mkdir -p /tmp/_r1/a/b && echo x > /tmp/_r1/a/b/f && ln -s f /tmp/_r1/a/b/l && chmod 741 /tmp/_r1/a/b/f && rsync -a /tmp/_r1/ /tmp/_r2/ && [ \"\$(stat -c %a /tmp/_r2/a/b/f)\" = 741 ] && [ \"\$(readlink /tmp/_r2/a/b/l)\" = f ] && [ -z \"\$(rsync -ai /tmp/_r1/ /tmp/_r2/)\" ]; r=\$?; rm -rf /tmp/_r1 /tmp/_r2; exit \$r"
+    "History|timeout ends a process|s=\$(date +%s); timeout 1 sleep 20; r=\$?; [ \$r = 124 ] || [ \$r = 143 ] && [ \$((\$(date +%s) - s)) -lt 10 ]"
+    "History|flock(1) serializes|rm -f /tmp/_fl /tmp/_fl.n; echo 0 > /tmp/_fl.n; for i in \$(seq 15); do (flock 9; n=\$(cat /tmp/_fl.n); echo \$((n + 1)) > /tmp/_fl.n) 9>/tmp/_fl & done; wait; [ \"\$(cat /tmp/_fl.n)\" = 15 ]; r=\$?; rm -f /tmp/_fl /tmp/_fl.n; exit \$r"
+    "History|pipe reader leaves early|s=\$(date +%s); yes | head -c 5000000 | tail -c 1 >/dev/null; seq 1 10000000 | head -1 | grep -qx 1 && [ \$((\$(date +%s) - s)) -lt 30 ]"
 )
 
 # Binary name → Alpine package mapping for auto-install
@@ -715,7 +787,7 @@ suite_compat() {
     # Push test assets used by COMPAT_TESTS into both rootfs (e.g. the bun
     # language/stdlib conformance script). Deployed to both archs; x86 will
     # still FAIL the bun test since bun isn't installed there.
-    for asset in bun_lang_test.js compat_asyncio_subprocess.py compat_pty_fork.py compat_threads_lock.py compat_unix_socket.py; do
+    for asset in bun_lang_test.js compat_asyncio_subprocess.py compat_pty_fork.py compat_threads_lock.py compat_unix_socket.py compat_history.py; do
         [ -f "$ASSETS_DIR/$asset" ] || continue
         has_arch x86 && { cat "$ASSETS_DIR/$asset" | timeout 10 "$ISH_X86" -f "$FAKEFS_X86" /bin/sh -c "cat > /tmp/$asset" 2>/dev/null || true; }
         has_arch arm64 && { cat "$ASSETS_DIR/$asset" | timeout 10 "$ISH_ARM64" -f "$FAKEFS_ARM64" /bin/sh -c "cat > /tmp/$asset" 2>/dev/null || true; }
@@ -733,6 +805,8 @@ suite_compat() {
     for line in "${COMPAT_TESTS[@]}"; do
         n=$((n+1))
         IFS='|' read -r cat name cmd <<< "$line"
+        # COMPAT_FILTER='^History' or 'node|npm' runs the rows it matches
+        [[ -z "${COMPAT_FILTER:-}" || "$cat|$name" =~ $COMPAT_FILTER ]] || { total=$((total-1)); continue; }
 
         # Skill tests that exec `npx -y <pkg>` need a longer budget to spin
         # up Node + load the package; everything else gets the 15s default.
@@ -748,7 +822,9 @@ suite_compat() {
             "chromium headless shot"|"chromium --dump-dom"|"firefox headless shot")
                                             t=60 ;;    # browser start-up, 3-10s measured
             # "claude --version" keeps the 15s default (measured ~3-5s)
+            idle_longer_than_a_minute)      t=90 ;;
         esac
+        [ "$cat" = History ] && [ $t -lt 40 ] && t=40
         # COMPAT_TIMEOUT_SCALE=2 for slow hosts (an x86 guest under Rosetta)
         t=$((t * ${COMPAT_TIMEOUT_SCALE:-1}))
 
@@ -911,7 +987,7 @@ main() {
         all)
             write_perf_header
             echo ""; suite_shell     # includes Shell + Python + Node.js + Go + C (guest-side timing)
-            echo ""; suite_compat    # 205 tests across 18 categories
+            echo ""; suite_compat    # 324 tests across 22 categories
             ;;
         shell|perf)  write_perf_header; suite_shell ;;
         compat)      suite_compat ;;

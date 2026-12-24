@@ -1575,11 +1575,6 @@ static void test_connect_refused_again(void) {
     close(s);
 }
 
-#if defined(__aarch64__)
-// No SVE in the HWCAPs: every SVE instruction is illegal. A libcrypto without
-// getauxval() runs these to find out.
-static sigjmp_buf sve_jmp;
-static void sve_ill(int sig) { siglongjmp(sve_jmp, sig); }
 struct drain { int fd; size_t n; unsigned long sum; };
 static void *drain_thread(void *arg) {
     struct drain *d = arg;
@@ -1792,6 +1787,11 @@ static void test_epoll_edge(void) {
     close(s[1]);
 }
 
+#if defined(__aarch64__)
+// No SVE in the HWCAPs: every SVE instruction is illegal. A libcrypto without
+// getauxval() runs these to find out.
+static sigjmp_buf sve_jmp;
+static void sve_ill(int sig) { siglongjmp(sve_jmp, sig); }
 static void test_sve_refused(void) {
     printf("\n== SVE instructions are illegal ==\n");
     if (getauxval(AT_HWCAP) & (1ul << 22)) {
@@ -1898,6 +1898,10 @@ int main(int argc, char **argv) {
 #if defined(__aarch64__)
     test_sve_refused();
 #endif
+
+    printf("\n== fstatfs() of a bad descriptor ==\n");
+    struct statfs sfs;
+    check(fstatfs(-1, &sfs) < 0 && errno == EBADF, "is EBADF");
 
     printf("\n================ RESULT ================\n");
     printf("  PASS: %d    FAIL: %d\n", pass, fail);
