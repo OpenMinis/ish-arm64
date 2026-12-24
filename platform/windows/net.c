@@ -113,7 +113,8 @@ static int msg_flags_to_win(int flags, bool *dontwait) {
     if (flags & 0x1) out |= MSG_OOB;
     if (flags & 0x2) out |= MSG_PEEK;
     if (flags & 0x4) out |= MSG_DONTROUTE;
-    if (flags & 0x100) out |= MSG_WAITALL;
+    // 0x100, MSG_WAITALL: Winsock has it neither for AF_UNIX nor for sockets
+    // that do not block, which all of these are. See WAITALL().
     *dontwait = flags & 0x40;
     return out;
 }
@@ -431,6 +432,11 @@ int px_sock_wait(SOCKET s, short events, int timeout_ms) {
     _res; \
 })
 
+// Whether a receive goes on until the buffer is full (or the end, or an
+// error). Not with MSG_PEEK, which would give the same bytes again.
+#define WAITALL(d, flags, dontwait) ((flags) & 0x100 && !((flags) & 0x2) && !(dontwait) && \
+        (d)->type == SOCK_STREAM && !((d)->flags & PX_O_NONBLOCK))
+
 static int timeout_of(int64_t ms) {
     return ms > 0 ? (int) ms : -1;
 }
@@ -667,6 +673,15 @@ ssize_t px_recvfrom(int fd, void *buf, size_t n, int flags, void *addr, px_sockl
         n = INT_MAX;
     int r = BLOCKING(d, dontwait, POLLRDNORM, timeout_of(d->rcvtimeo_ms),
             recvfrom(d->s, buf, (int) n, wflags, (struct sockaddr *) &wa, &wlen));
+    if (WAITALL(d, flags, dontwait)) {
+        while (r > 0 && r < (int) n) {
+            int more = BLOCKING(d, false, POLLRDNORM, timeout_of(d->rcvtimeo_ms),
+                    recv(d->s, (char *) buf + r, (int) n - r, wflags));
+            if (more <= 0)
+                break;
+            r += more;
+        }
+    }
     ssize_t res;
     if (r == SOCKET_ERROR) {
         // Winsock reports a datagram larger than the buffer as an error;
@@ -780,6 +795,21 @@ ssize_t px_recvmsg(int fd, struct px_msghdr *msg, int flags) {
     int r = BLOCKING(d, dontwait, POLLRDNORM, timeout_of(d->rcvtimeo_ms),
             (wflags = msg_flags_to_win(flags, &dontwait),
              WSARecvFrom(d->s, bufs, nbufs, &got, &wflags, (struct sockaddr *) &wa, &wlen, NULL, NULL)));
+    if (r != SOCKET_ERROR && got > 0 && WAITALL(d, flags, dontwait)) {
+        DWORD off = got;   // into bufs[i]
+        for (DWORD i = 0; i < nbufs;) {
+            if (off >= bufs[i].len) {
+                off -= bufs[i++].len;
+                continue;
+            }
+            int more = BLOCKING(d, false, POLLRDNORM, timeout_of(d->rcvtimeo_ms),
+                    recv(d->s, bufs[i].buf + off, (int) (bufs[i].len - off), 0));
+            if (more <= 0)
+                break;
+            off += more;
+            got += more;
+        }
+    }
     msg->msg_flags = 0;
     msg->msg_controllen = 0;
     if (r == SOCKET_ERROR) {
