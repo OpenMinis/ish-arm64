@@ -21,6 +21,7 @@
 #include <netinet/in.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 
@@ -709,6 +710,45 @@ static int answer_getroute(const struct nlmsghdr_l *h, netlink_stub_emit_t emit,
     }
     free(buf);
     return err < 0 ? err : emit_done(h->nlmsg_seq, emit, ctx);
+#elif defined(__linux__)
+    // The host's netlink has them in this very format.
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0);
+    struct { struct nlmsghdr_l h; struct rtmsg_l r; } req = {
+        .h = {sizeof(req), RTM_GETROUTE_L, NLM_F_REQUEST_L | NLM_F_DUMP_L, 1, 0},
+        .r.rtm_family = h->nlmsg_len > sizeof(*h) ? *(const uint8_t *) (h + 1) : 0,
+    };
+    uint8_t *buf = malloc(65536);
+    int err = 1;   // refused, until there is an answer
+    if (s >= 0 && buf != NULL && send(s, &req, sizeof(req), 0) == sizeof(req)) {
+        for (bool more = true; more;) {
+            ssize_t n = recv(s, buf, 65536, 0);
+            if (n <= 0)
+                break;
+            struct nlmsghdr_l m;
+            for (ssize_t at = 0; more && at + (ssize_t) sizeof(m) <= n; at += ALIGN4(m.nlmsg_len)) {
+                memcpy(&m, buf + at, sizeof(m));
+                if (m.nlmsg_len < sizeof(m) || m.nlmsg_len > n - at || m.nlmsg_type != RTM_NEWROUTE_L) {
+                    if (m.nlmsg_type == NLMSG_DONE_L && err > 0)
+                        err = 0;
+                    more = false;
+                    break;
+                }
+                struct msg out;
+                msg_begin(&out, RTM_NEWROUTE_L, NLM_F_MULTI_L, h->nlmsg_seq);
+                size_t body = m.nlmsg_len - sizeof(m);
+                void *p = msg_reserve(&out, body);
+                if (p == NULL)
+                    continue;
+                memcpy(p, buf + at + sizeof(m), body);
+                err = msg_end(&out, emit, ctx);
+                more = err >= 0;
+            }
+        }
+    }
+    free(buf);
+    if (s >= 0)
+        close(s);
+    return err != 0 ? err : emit_done(h->nlmsg_seq, emit, ctx);
 #else
     (void) h; (void) emit; (void) ctx;
     return 1;

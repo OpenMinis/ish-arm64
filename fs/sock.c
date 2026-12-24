@@ -412,6 +412,16 @@ int_t sys_socket(dword_t domain, dword_t type, dword_t protocol) {
     if (type == SOCK_RAW_ && protocol == IPPROTO_RAW)
         protocol = IPPROTO_ICMP;
 
+#if defined(__linux__)
+    // Darwin's ICMP datagram sockets give what a raw one does, header and all;
+    // Linux's take the header off and put in an id of their own, so ping saw
+    // no reply. A raw one then, or the refusal that has ping ask for the other.
+    if ((type & SOCKET_TYPE_MASK) == SOCK_RAW_ && domain == AF_INET_ && protocol == IPPROTO_ICMP &&
+            !xnet_icmp_possible()) {
+        int raw = socket(AF_INET, SOCK_RAW, protocol);
+        return raw < 0 ? errno_map() : sock_fd_create(raw, domain, type, protocol);
+    }
+#endif
     int sock = socket(real_domain, real_type, protocol);
     if (sock < 0 && domain == AF_INET_ && protocol == IPPROTO_ICMP && xnet_icmp_possible()) {
         // This host lets nobody have one (Linux's ping_group_range), but ping
@@ -2815,8 +2825,10 @@ static int sock_ifreq(int cmd, struct ifreq_ *req) {
     }
     char name[sizeof(req->name) + 1] = {};
     memcpy(name, req->name, sizeof(req->name));
+#if defined(__APPLE__)
     if (strcmp(name, "lo") == 0)
         strcpy(name, "lo0");
+#endif
     if (cmd == SIOCGIFINDEX_) {
         unsigned index = if_nametoindex(name);
         if (index == 0)
