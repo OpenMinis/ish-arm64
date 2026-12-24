@@ -253,7 +253,9 @@ static void anon_limit_report(const char *where, long requested_pages) {
 static _Atomic uint64_t g_mm_seq = 1;
 
 struct mm *mm_new() {
-    struct mm *mm = malloc(sizeof(struct mm));
+    // Zeroed: /proc reads the argv and environ ranges of a program that exec
+    // has not given them yet (a garbage start made a huge size, ENOMEM).
+    struct mm *mm = calloc(1, sizeof(struct mm));
     if (mm == NULL)
         return NULL;
     mm->seq = atomic_fetch_add(&g_mm_seq, 1);
@@ -509,7 +511,7 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
         }
     } else {
         // fd must be valid
-        struct fd *fd = f_get(fd_no);
+        struct fd *fd = f_get_io(fd_no);
         if (fd == NULL)
             return _EBADF;
         if (fd->ops->mmap == NULL)

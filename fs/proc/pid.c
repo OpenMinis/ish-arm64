@@ -742,10 +742,23 @@ static int proc_pid_task_readlink(struct proc_entry *entry, char *buf) {
 
 static struct proc_dir_entry proc_pid_task;
 
+// The threads by number, the smallest that is not below *index next.
 static bool proc_pid_task_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
-    // TODO: Expose all threads
-    *next_entry = (struct proc_entry) {&proc_pid_task, .pid = entry->pid};
-    return !(*index)++;
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return false;
+    pid_t_ next = 0;
+    struct task *t;
+    list_for_each_entry(&task->group->threads, t, group_links) {
+        if (t->pid >= (pid_t_) *index && (next == 0 || t->pid < next))
+            next = t->pid;
+    }
+    proc_put_task(task);
+    if (next == 0)
+        return false;
+    *next_entry = (struct proc_entry) {&proc_pid_task, .pid = next};
+    *index = next + 1;
+    return true;
 }
 
 // 2 + the number of threads, as Linux (sandbox::ThreadHelpers::
