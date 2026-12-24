@@ -20,7 +20,7 @@
 #include "fs/path.h"
 #include "fs/fd.h"
 #include "emu/interrupt.h"
-#include "emu/cpuid.h"
+#include "emu/arch/x86/cpuid.h"
 
 #include "kernel/elf.h"
 #include "tools/transplant.h"

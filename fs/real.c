@@ -1,3 +1,6 @@
+#if defined(__linux__)
+#define _GNU_SOURCE   // O_PATH
+#endif
 #include <string.h>
 #include "util/verbosetrace.h"
 #include <unistd.h>
