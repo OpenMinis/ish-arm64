@@ -292,6 +292,10 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
         // copy up to a slash or null
         while (*p != '/' && *p != '\0' && --n > 0)
             *o++ = *p++;
+        // no file system here has longer names; asked for one, a lookup would
+        // only find that it is not there (ENOENT)
+        if (o - c >= MAX_NAME)
+            return _ENAMETOOLONG;
         // eat any slashes
         while (*p == '/')
             p++;

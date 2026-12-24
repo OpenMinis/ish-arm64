@@ -1,3 +1,6 @@
+#if defined(__linux__)
+#define _GNU_SOURCE   // memmem
+#endif
 #include "debug.h"
 #include <stdlib.h>
 #include <string.h>
@@ -286,7 +289,7 @@ static void io_buf_put(void *buf) {
 #endif
 
 static ssize_t sys_read_buf(fd_t fd_no, void *buf, size_t size) {
-    struct fd *fd = f_get(fd_no);
+    struct fd *fd = f_get_io(fd_no);
     if (fd == NULL)
         return _EBADF;
     if (S_ISDIR(fd->type))
@@ -404,7 +407,7 @@ static ssize_t sys_write_buf(fd_t fd_no, void *buf, size_t size) {
         }
     }
 
-    struct fd *fd = f_get(fd_no);
+    struct fd *fd = f_get_io(fd_no);
     if (fd == NULL)
         return _EBADF;
 
@@ -567,7 +570,7 @@ error:
 }
 
 dword_t sys__llseek(fd_t f, dword_t off_high, dword_t off_low, addr_t res_addr, dword_t whence) {
-    struct fd *fd = f_get(f);
+    struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
     if (!fd->ops->lseek)
@@ -586,7 +589,7 @@ dword_t sys__llseek(fd_t f, dword_t off_high, dword_t off_low, addr_t res_addr, 
 }
 
 dword_t sys_lseek(fd_t f, dword_t off, dword_t whence) {
-    struct fd *fd = f_get(f);
+    struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
     if (!fd->ops->lseek)
@@ -602,7 +605,7 @@ dword_t sys_lseek(fd_t f, dword_t off, dword_t whence) {
 // 64-bit lseek for ARM64
 // Returns the new file position directly (not via pointer like _llseek)
 qword_t sys_lseek64(fd_t f, sqword_t off, dword_t whence) {
-    struct fd *fd = f_get(f);
+    struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
     if (!fd->ops->lseek)
@@ -617,7 +620,7 @@ qword_t sys_lseek64(fd_t f, sqword_t off, dword_t whence) {
 
 dword_t sys_pread(fd_t f, addr_t buf_addr, dword_t size, off_t_ off) {
     STRACE("pread(%d, 0x%x, %d, %d)", f, buf_addr, size, off);
-    struct fd *fd = f_get(f);
+    struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
     char *buf = io_buf_get(size+1);
@@ -659,7 +662,7 @@ out:
 
 dword_t sys_pwrite(fd_t f, addr_t buf_addr, dword_t size, off_t_ off) {
     STRACE("pwrite(%d, 0x%x, %d, %d)", f, buf_addr, size, off);
-    struct fd *fd = f_get(f);
+    struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
     char *buf = io_buf_get(size+1);
@@ -714,7 +717,7 @@ dword_t sys_preadv(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
                    addr_t pos_l, dword_t pos_h) {
     off_t_ off = pos_from_hilo(pos_l, pos_h);
     STRACE("preadv(%d, %#x, %d, %lld)", fd_no, iovec_addr, iovec_count, (long long)off);
-    struct fd *fd = f_get(fd_no);
+    struct fd *fd = f_get_io(fd_no);
     if (fd == NULL)
         return _EBADF;
     struct iovec_ *iovec = read_iovec(iovec_addr, iovec_count);
@@ -767,7 +770,7 @@ dword_t sys_pwritev(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
                     addr_t pos_l, dword_t pos_h) {
     off_t_ off = pos_from_hilo(pos_l, pos_h);
     STRACE("pwritev(%d, %#x, %d, %lld)", fd_no, iovec_addr, iovec_count, (long long)off);
-    struct fd *fd = f_get(fd_no);
+    struct fd *fd = f_get_io(fd_no);
     if (fd == NULL)
         return _EBADF;
     struct iovec_ *iovec = read_iovec(iovec_addr, iovec_count);
@@ -833,7 +836,7 @@ dword_t sys_preadv2(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
     if (flags & RWF_NOWAIT_) {
         // Don't block: if no data is ready right now, fail with EAGAIN the
         // way Linux does for a NOWAIT read that would sleep.
-        struct fd *fd = f_get(fd_no);
+        struct fd *fd = f_get_io(fd_no);
         if (fd == NULL)
             return _EBADF;
         if (fd->ops->poll && !(fd->ops->poll(fd) & POLL_READ))
@@ -893,7 +896,7 @@ static int set_nonblock(struct fd *fd, addr_t nb_addr) {
 
 dword_t sys_ioctl(fd_t f, dword_t cmd, addr_t arg) {
     STRACE("ioctl(%d, 0x%x, 0x%llx)", f, cmd, (unsigned long long)arg);
-    struct fd *fd = f_get(f);
+    struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
 
@@ -1090,11 +1093,17 @@ dword_t sys_statfs64(addr_t path_addr, dword_t buf_size, addr_t buf_addr) {
 }
 
 dword_t sys_fstatfs(fd_t f, addr_t buf_addr) {
-    return statfs_mount(f_get(f)->mount, buf_addr);
+    struct fd *fd = f_get(f);
+    if (fd == NULL)
+        return _EBADF;
+    return statfs_mount(fd->mount, buf_addr);
 }
 
 dword_t sys_fstatfs64(fd_t f, addr_t buf_addr) {
-    return statfs64_mount(f_get(f)->mount, buf_addr);
+    struct fd *fd = f_get(f);
+    if (fd == NULL)
+        return _EBADF;
+    return statfs64_mount(fd->mount, buf_addr);
 }
 
 #if defined(GUEST_64BIT)
@@ -1398,14 +1407,14 @@ dword_t sys_truncate64(addr_t path_addr, off_t_ size) {
 
 dword_t sys_ftruncate64(fd_t f, off_t_ size) {
     STRACE("ftruncate64(%d, %lld [0x%llx])", f, (long long)size, (unsigned long long)size);
-    struct fd *fd = f_get(f);
+    struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
     return generic_fsetattr(fd, make_attr(size, size));
 }
 
 dword_t sys_fallocate(fd_t f, dword_t UNUSED(mode), off_t_ offset, off_t_ len) {
-    struct fd *fd = f_get(f);
+    struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
     struct statbuf statbuf;
@@ -1428,7 +1437,7 @@ dword_t sys_truncate64(addr_t path_addr, dword_t size_low, dword_t size_high) {
 
 dword_t sys_ftruncate64(fd_t f, dword_t size_low, dword_t size_high) {
     off_t_ size = ((qword_t) size_high << 32) | size_low;
-    struct fd *fd = f_get(f);
+    struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
     return generic_fsetattr(fd, make_attr(size, size));
@@ -1437,7 +1446,7 @@ dword_t sys_ftruncate64(fd_t f, dword_t size_low, dword_t size_high) {
 dword_t sys_fallocate(fd_t f, dword_t UNUSED(mode), dword_t offset_low, dword_t offset_high, dword_t len_low, dword_t len_high) {
     off_t_ offset = ((qword_t) offset_high << 32) | offset_low;
     off_t_ len = ((qword_t) len_high << 32) | len_low;
-    struct fd *fd = f_get(f);
+    struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
     struct statbuf statbuf;
@@ -1476,7 +1485,7 @@ dword_t sys_rmdir(addr_t path_addr) {
 }
 
 dword_t sys_fsync(fd_t f) {
-    struct fd *fd = f_get(f);
+    struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
     int err = 0;
@@ -1559,10 +1568,10 @@ dword_t sys_sendfile(fd_t out_fd, fd_t in_fd, addr_t offset_addr, addr_t count) 
 }
 dword_t sys_sendfile64(fd_t out_fd, fd_t in_fd, addr_t offset_addr, addr_t count) {
     STRACE("sendfile64(%d, %d, 0x%x, %lld)", out_fd, in_fd, offset_addr, (long long) count);
-    struct fd *in = f_get(in_fd);
+    struct fd *in = f_get_io(in_fd);
     if (in == NULL)
         return _EBADF;
-    struct fd *out = f_get(out_fd);
+    struct fd *out = f_get_io(out_fd);
     if (out == NULL)
         return _EBADF;
     if (!S_ISREG(in->type) && !S_ISBLK(in->type))
@@ -1586,8 +1595,8 @@ static bool fd_is_pipe(struct fd *fd) {
 }
 dword_t sys_splice(fd_t in_fd, addr_t in_off_addr, fd_t out_fd, addr_t out_off_addr, addr_t count, dword_t flags) {
     STRACE("splice(%d, 0x%x, %d, 0x%x, %lld, %d)", in_fd, in_off_addr, out_fd, out_off_addr, (long long) count, flags);
-    struct fd *in = f_get(in_fd);
-    struct fd *out = f_get(out_fd);
+    struct fd *in = f_get_io(in_fd);
+    struct fd *out = f_get_io(out_fd);
     if (in == NULL || out == NULL)
         return _EBADF;
     bool from_pipe = fd_is_pipe(in), to_pipe = fd_is_pipe(out);
@@ -1619,8 +1628,8 @@ dword_t sys_copy_file_range(fd_t in_fd, addr_t in_off_addr, fd_t out_fd,
     STRACE("copy_file_range(%d, 0x%x, %d, 0x%x, %lld, %d)", in_fd, in_off_addr, out_fd, out_off_addr, (long long) len, flags);
     if (flags != 0)
         return _EINVAL;
-    struct fd *in = f_get(in_fd);
-    struct fd *out = f_get(out_fd);
+    struct fd *in = f_get_io(in_fd);
+    struct fd *out = f_get_io(out_fd);
     if (in == NULL || out == NULL)
         return _EBADF;
     if (S_ISDIR(in->type) || S_ISDIR(out->type))
