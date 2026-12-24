@@ -24,28 +24,32 @@ int_t sys_pidfd_open(pid_t_ pid, uint_t flags) {
     if (pid <= 0 || flags & ~(O_NONBLOCK_))
         return _EINVAL;
 
-    lock(&pids_lock);
-    struct task *task = pid_get_task(pid);
-    if (task == NULL) {
-        unlock(&pids_lock);
-        return _ESRCH;
-    }
-    // Linux restricts pidfd_open to thread-group leaders.
-    bool is_leader = (task->group != NULL && task->group->leader == task);
-    unlock(&pids_lock);
-    if (!is_leader)
-        return _EINVAL;
-
     struct fd *fd = adhoc_fd_create(&pidfd_ops);
     if (fd == NULL)
         return _ENOMEM;
     fd->pidfd.pid = pid;
-    atomic_store_explicit(&fd->pidfd.exited, false, memory_order_relaxed);
     fd->flags = flags;
+    list_init(&fd->pidfd_links);
 
-    lock(&pidfd_lock);
-    list_add(&pidfd_list, &fd->pidfd_links);
-    unlock(&pidfd_lock);
+    // A child that has ended and is not waited for yet still has one, readable
+    // at once: asyncio opens it after the fork, and a short program may be
+    // over by then. Onto the list under pids_lock, which the exit holds from
+    // marking the zombie to pidfd_notify_exit: it is seen here or told there.
+    lock(&pids_lock);
+    struct task *task = pid_get_task_zombie(pid);
+    // Linux restricts pidfd_open to thread-group leaders.
+    int err = task == NULL ? _ESRCH : task->group == NULL || task->group->leader != task ? _EINVAL : 0;
+    if (err == 0) {
+        atomic_store_explicit(&fd->pidfd.exited, task->zombie, memory_order_relaxed);
+        lock(&pidfd_lock);
+        list_add(&pidfd_list, &fd->pidfd_links);
+        unlock(&pidfd_lock);
+    }
+    unlock(&pids_lock);
+    if (err < 0) {
+        fd_close(fd);
+        return err;
+    }
 
     // Linux always creates pidfds with O_CLOEXEC (there is no way to get a
     // non-cloexec pidfd from pidfd_open). PIDFD_NONBLOCK does not change that.
