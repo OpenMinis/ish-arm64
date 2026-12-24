@@ -449,15 +449,23 @@ static void poll_host_events(struct real_poll_event *e, int n) {
 static void poll_drop_reported(struct poll *poll) {
     struct real_poll_event e[16];
     struct timespec zero = {0};
-    int n = real_poll_wait(&poll->real, e, sizeof(e) / sizeof(e[0]), &zero);
-    for (int i = 0; i < n; i++) {
-        struct poll_fd *poll_fd = rpe_data(&e[i]);
-        if (poll_fd != NULL && poll_fd->poll != NULL && poll_fd->types & POLL_EDGETRIGGERED)
-            poll_fd->triggered_types &= ~(rpe_events(&e[i]) & ~poll_fd->reported);
-    }
-    if (n > 0 && poll->waiters > 1)   // perhaps one of them was for another waiter
-        write(poll->notify_pipe[1], "", 1);
+    int room = sizeof(e) / sizeof(e[0]), n, taken = 0, members = 1;
     struct poll_fd *poll_fd;
+    list_for_each_entry(&poll->poll_fds, poll_fd, fds)
+        members++;
+    // All of them, however many are ready: what stays queued is reported a
+    // second time. (Level-triggered ones come back for ever, hence the end.)
+    do {
+        n = real_poll_wait(&poll->real, e, room, &zero);
+        for (int i = 0; i < n; i++) {
+            poll_fd = rpe_data(&e[i]);
+            if (poll_fd != NULL && poll_fd->poll != NULL && poll_fd->types & POLL_EDGETRIGGERED)
+                poll_fd->triggered_types &= ~(rpe_events(&e[i]) & ~poll_fd->reported);
+        }
+        taken += n > 0 ? n : 0;
+    } while (n == room && taken < 2 * members);
+    if (taken > 0 && poll->waiters > 1)   // perhaps one of them was for another waiter
+        write(poll->notify_pipe[1], "", 1);
     list_for_each_entry(&poll->poll_fds, poll_fd, fds)
         poll_fd->reported = 0;
 }
