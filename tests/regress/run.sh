@@ -57,11 +57,22 @@ if [ ! -d "$ROOTFS" ]; then
     exit 2
 fi
 
+# Host-side, so it needs no guest compiler: bind-mount links after a restart.
+bind_status=0
+if [ "$MOUNT_FLAG" = "-f" ]; then
+    echo "########## bind-mount links ##########"
+    sh tests/regress/regress_bind_stale.sh "$ISH" "$ROOTFS" || bind_status=1
+    echo
+    echo "########## one folder at two bind mounts ##########"
+    sh tests/regress/regress_bind_cwd.sh "$ISH" "$ROOTFS" || bind_status=1
+    echo
+fi
+
 CC_GUEST="${CC_GUEST:-aarch64-linux-musl-gcc}"
 if ! command -v "$CC_GUEST" >/dev/null 2>&1; then
     echo "SKIP: no guest cross-compiler ($CC_GUEST) available." >&2
     echo "      Install one or set CC_GUEST to build tests/regress/regress_syscall.c." >&2
-    exit 0
+    exit $bind_status
 fi
 
 SRC=tests/regress/regress_syscall.c
@@ -96,7 +107,7 @@ if [ "$MOUNT_FLAG" = "-f" ]; then
     fi
 fi
 
-status=0
+status=$bind_status
 
 if [ "$MOUNT_FLAG" = "-f" ]; then
     echo

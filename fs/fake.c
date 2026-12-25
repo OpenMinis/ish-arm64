@@ -189,8 +189,15 @@ static bool fakefs_host_path_contains_rootfs(const char *host_path, int host_pat
  * suppression is no-op until fakefs_set_rootfs_data_path() is called by
  * the host. */
 bool fakefs_bind_mount_resolve_path(const char *resolved, char *out_path, size_t out_size) {
-    for (int i = 0; i < FAKEFS_MAX_BIND_MOUNTS; i++) {
-        if (!g_bind_mounts[i].active)
+    return fakefs_bind_mount_resolve_path_via(-1, resolved, out_path, out_size);
+}
+
+bool fakefs_bind_mount_resolve_path_via(int slot, const char *resolved,
+                                        char *out_path, size_t out_size) {
+    /* The fd's own mount first (pass -1), then every mount in order. */
+    for (int pass = -1; pass < FAKEFS_MAX_BIND_MOUNTS; pass++) {
+        int i = pass < 0 ? slot : pass;
+        if (i < 0 || i >= FAKEFS_MAX_BIND_MOUNTS || !g_bind_mounts[i].active)
             continue;
         int hlen = g_bind_mounts[i].host_path_len;
         /* Skip mounts that contain the rootfs — reverse-mapping a
@@ -253,9 +260,11 @@ bool fakefs_bind_mount_translate_path(const char *path, char *out_path, size_t o
  * meta.db need to know — hook-routed paths must NOT be stored in meta.db,
  * since the `paths` table is keyed by guest path globally, while the hook
  * can map the same guest path to different host files per fs_context. */
-static bool bind_mount_translate_path_ex(const char *path, char *out_path,
-                                         size_t out_size, bool *out_via_hook) {
+static bool bind_mount_translate_path_slot(const char *path, char *out_path,
+                                           size_t out_size, bool *out_via_hook,
+                                           int *out_slot) {
     if (out_via_hook != NULL) *out_via_hook = false;
+    if (out_slot != NULL) *out_slot = -1;
     /* Normalize: if path lacks leading /, prepend it for comparison.
      * Bind mount table always stores paths with leading /. */
     char normalized[MAX_PATH];
@@ -285,10 +294,16 @@ static bool bind_mount_translate_path_ex(const char *path, char *out_path,
             (cmp_path[len] == '/' || cmp_path[len] == '\0')) {
             snprintf(out_path, out_size, "%s%s",
                      g_bind_mounts[i].host_path, cmp_path + len);
+            if (out_slot != NULL) *out_slot = i;
             return true;
         }
     }
     return false;
+}
+
+static bool bind_mount_translate_path_ex(const char *path, char *out_path,
+                                         size_t out_size, bool *out_via_hook) {
+    return bind_mount_translate_path_slot(path, out_path, out_size, out_via_hook, NULL);
 }
 
 static bool bind_mount_translate_path(const char *path, char *out_path, size_t out_size) {
@@ -393,7 +408,8 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
     char host_abs[PATH_MAX];
     struct fd *fd;
     bool via_hook = false;
-    bool via_bind = bind_mount_translate_path_ex(path, host_abs, sizeof(host_abs), &via_hook);
+    int bind_slot = -1;
+    bool via_bind = bind_mount_translate_path_slot(path, host_abs, sizeof(host_abs), &via_hook, &bind_slot);
     if (via_bind) {
         int real_flags = 0;
         if (flags & O_RDONLY_) real_flags |= O_RDONLY;
@@ -425,6 +441,7 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
         fd = fd_create(&realfs_fdops);
         fd->real_fd = fd_no;
         fd->dir = NULL;
+        fd->bind_mount = bind_slot + 1;
     } else {
         fd = realfs.open(mount, path, flags, 0666);
         if (IS_ERR(fd))
@@ -1354,6 +1371,7 @@ int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_o
                 g_bind_mounts[i].active = false;
                 return _EINVAL;
             }
+            bind_link_record(&g_fakefs_mount->fakefs, host_link);
             return 0;
         }
     }
@@ -1389,6 +1407,7 @@ int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_o
                 g_bind_mounts[i].active = false;
                 return _EINVAL;
             }
+            bind_link_record(&g_fakefs_mount->fakefs, host_link);
 
             /* Verify the symlink was created correctly */
             char readbuf[PATH_MAX];
@@ -1446,12 +1465,57 @@ int fakefs_bind_unmount(const char *linux_path) {
             char host_link[PATH_MAX];
             snprintf(host_link, sizeof(host_link), "%s", fix_path(linux_path));
             unlinkat(g_fakefs_mount->root_fd, host_link, 0);
+            bind_link_forget(&g_fakefs_mount->fakefs, host_link);
 
             return 0;
         }
     }
 
     return _ENOENT;
+}
+
+/* A bind mount's host link outlives the process that made it: with nothing
+ * mounted there, it still shows the host folder at the old guest path. Its
+ * target is relative, so once iOS moves the app's container (an update or
+ * reinstall changes its path), the link of the old container's path reaches
+ * the new container's folder, and deleting a file by an old path, as the
+ * Flutter tool does with the outputs of earlier builds, deletes the live one.
+ * So a mount removes the recorded links, and the host binds its folders again.
+ *
+ * Several ish processes may share a rootfs, and a link another one made may be
+ * in use. Each holds a shared lock on bind.lock, next to meta.db, from its
+ * mount until it exits; only one that finds nobody else there removes links,
+ * and a process starting meanwhile waits for it. The lock is the host's, so a
+ * crash releases it. On iOS the app is alone, and must not hold a file lock in
+ * its shared container: it would be killed for it when suspended. */
+static void remove_stale_bind_links(struct mount *mount, const char *db_path) {
+    static int lock_fd = -1;
+    if (!FAKEFS_SOLE_PROCESS) {
+        if (lock_fd >= 0)
+            close(lock_fd);
+
+        char lock_path[PATH_MAX];
+        int dir_len = (int) (strrchr(db_path, '/') - db_path);
+        if (snprintf(lock_path, sizeof(lock_path), "%.*s/bind.lock", dir_len, db_path) >= (int) sizeof(lock_path))
+            return;
+        lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        if (lock_fd < 0)
+            return;
+
+        if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
+            while (flock(lock_fd, LOCK_SH) < 0 && errno == EINTR)
+                continue;
+            return;
+        }
+    }
+
+    if (bind_links_remove(&mount->fakefs, mount->root_fd) != SQLITE_OK)
+        printk("fakefs: could not remove the links of earlier bind mounts\n");
+
+    if (!FAKEFS_SOLE_PROCESS) {
+        while (flock(lock_fd, LOCK_SH) < 0 && errno == EINTR)
+            continue;
+    }
 }
 
 static int fakefs_mount(struct mount *mount) {
@@ -1469,6 +1533,8 @@ static int fakefs_mount(struct mount *mount) {
     err = fake_db_init(&mount->fakefs, db_path, mount->root_fd);
     if (err < 0)
         return err;
+
+    remove_stale_bind_links(mount, db_path);
 
     /* Store global reference for bind mount API */
     g_fakefs_mount = mount;
