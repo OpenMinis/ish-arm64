@@ -119,6 +119,20 @@ else
         status=1
     fi
 
+    # Dart SDK start-up syscalls.
+    echo
+    echo "########## Dart SDK start-up syscalls ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_dart_syscalls" \
+            tests/regress/regress_dart_syscalls.c; then
+        out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_dart_syscalls 2>/dev/null)
+        echo "$out"
+        echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_dart_syscalls"
+    else
+        echo "failed to build regress_dart_syscalls" >&2
+        status=1
+    fi
+
     # AF_NETLINK stub: no read blocks without bound; links and addresses are
     # the host's; everything else is refused at once. The second run pins
     # the ISH_NETLINK_ROUTE=empty switch (read from the host environment).
