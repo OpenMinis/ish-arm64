@@ -188,6 +188,22 @@ else
         status=1
     fi
 
+    # timer after chained blocks.
+    echo
+    echo "########## timer after chained blocks ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_timer_after_chained_blocks" \
+            tests/regress/regress_timer_after_chained_blocks.c; then
+        for jit in 0 1; do   # the interpreter and the JIT each count blocks
+            out=$(ISH_JIT=$jit timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_timer_after_chained_blocks 2>/dev/null)
+            echo "ISH_JIT=$jit: $out"
+            echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        done
+        rm -f "$GUEST_ROOT/tmp/regress_timer_after_chained_blocks"
+    else
+        echo "failed to build regress_timer_after_chained_blocks" >&2
+        status=1
+    fi
+
 fi
 
 # Signals against blocking calls: the output must equal the expected file,
