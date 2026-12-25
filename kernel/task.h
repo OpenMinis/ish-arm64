@@ -97,6 +97,9 @@ struct task {
     dword_t exit_code;
     bool zombie;
     bool exiting;
+    // Ended by a sibling thread's execve (Linux's de_thread): the pending
+    // SIGKILL ends only this thread, not the group.
+    bool ended_by_exec;
     // [T-ish-mm-leak-refcount-handoff] Set by the do_exit_group safety valve
     // when it orphans a thread stuck in an uninterruptible host syscall: the
     // valve can't mm_release() now (the thread may still hold mem->lock inside
