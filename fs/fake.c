@@ -1358,8 +1358,13 @@ static int fakefs_rmdir(struct mount *mount, const char *path) {
     return 0;
 }
 
+// Counts renames (fd->dir_path, fakefs_readdir): a directory's path may
+// have changed after any of them.
+_Atomic uint64_t fakefs_rename_gen;
+
 static int fakefs_rename(struct mount *mount, const char *src, const char *dst) {
     struct fakefs_db *fs = &mount->fakefs;
+    atomic_fetch_add_explicit(&fakefs_rename_gen, 1, memory_order_release);
     if (is_under_readonly_bind_mount(src) || is_under_readonly_bind_mount(dst))
         return _EROFS;
     char host_src[PATH_MAX], host_dst[PATH_MAX];
@@ -2068,10 +2073,35 @@ retry:
     if (res <= 0)
         return res;
 
-    // this is annoying
+    // this is annoying -- so the directory's own path is asked of the host
+    // (F_GETPATH) once a listing, not once an entry: python's start-up lists
+    // its path entries over and over
     char entry_path[MAX_PATH + 1];
-    if (realfs_getpath(fd, entry_path) < 0)
+    uint64_t gen = atomic_load_explicit(&fakefs_rename_gen, memory_order_acquire);
+    char *cached = __atomic_load_n(&fd->dir_path, __ATOMIC_ACQUIRE);
+    if (cached == NULL) {
+        char *fresh = calloc(1, MAX_PATH + 1);
+        if (fresh != NULL) {
+            char *expect = NULL;
+            if (__atomic_compare_exchange_n(&fd->dir_path, &expect, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                cached = fresh;
+            else {
+                free(fresh);
+                cached = expect;
+            }
+        }
+    }
+    if (cached != NULL && (cached[0] == '\0' || fd->dir_path_gen != gen)) {
+        if (realfs_getpath(fd, cached) < 0)
+            cached[0] = '\0';
+        cached[MAX_PATH] = '\0';
+        fd->dir_path_gen = gen;
+    }
+    if (cached != NULL) {
+        memcpy(entry_path, cached, MAX_PATH + 1);
+    } else if (realfs_getpath(fd, entry_path) < 0) {
         entry_path[0] = '\0';
+    }
     entry_path[MAX_PATH] = '\0';
 
     /* [T-ios-log-verbose-tier] Per-ENTRY trace, gated on the app's Verbose

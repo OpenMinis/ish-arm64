@@ -128,6 +128,11 @@ struct tty {
     pid_t_ fg_group;
 
     struct list fds;
+    // Open file descriptions on this tty (the entries of fds). A pty master
+    // reads EIO once its slave has none left, as on Linux; the refcount
+    // above also counts controlling-terminal references and the master's
+    // own, which say nothing about that.
+    _Atomic unsigned fd_count;
     // only locks fds, to keep the lock order
     lock_t fds_lock;
 

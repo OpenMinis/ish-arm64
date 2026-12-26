@@ -70,12 +70,13 @@ static int pty_slave_open(struct tty *tty) {
 }
 
 static int pty_slave_close(struct tty *tty) {
-    // If userland's reference count on the pty slave will go to 0,
-    // hang up the pty master.  But the session leader may have a
-    // reference, and the pty master always has a reference.
-    if (tty->refcount - 1 == (tty->session ? 2 : 1)) {
+    // The last file description of the slave is gone (tty_close took it
+    // off the list before calling here): hang up the master, as Linux
+    // does, so a reader or poller already waiting on it is woken. Open
+    // descriptions are what count; controlling-terminal references (see
+    // pty_is_half_closed_master) are not.
+    if (atomic_load(&tty->fd_count) == 0)
         pty_hangup_other(tty);
-    }
     return 0;
 }
 

@@ -32,6 +32,7 @@
 #include "fs/dev.h"
 #include "fs/devices.h"
 #include "fs/real.h"
+#include "fs/fifo.h"
 #include "kernel/sba.h"
 #define ISH_INTERNAL
 #include "fs/fake.h"
@@ -125,17 +126,32 @@ static dev_t_ realfs_devnum_for_path(const char *path) {
 
 struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mode) {
     int real_flags = open_flags_real_from_fake(flags);
+    // A FIFO node must not make the open wait for its other side: the pipe
+    // standing in for it is joined in generic_openat (fs/fifo.c), which
+    // waits as Linux does. Nothing else notices O_NONBLOCK on an open
+    // (regular files and directories ignore it) and realfs_getflags hides
+    // it until the guest's own F_SETFL.
+    bool nonblock_extra = !(flags & (O_NONBLOCK_ | O_PATH_));
+    if (nonblock_extra)
+        real_flags |= O_NONBLOCK;
     struct sct_mark sct_m;
     bool sct = sctimes_enabled();
     if (sct)
         sctimes_begin(&sct_m);
     int fd_no = openat(mount->root_fd, fix_path(path), real_flags, mode);
+    // ENXIO: a FIFO opened for writing with no reader on the host side (or
+    // a device nobody drives, which generic_openat sorts out). Open it
+    // read-write, which never waits, to have the node for the fstat and
+    // fifo_adopt; the mode asked for is kept in the guest flags.
+    if (fd_no < 0 && errno == ENXIO && nonblock_extra)
+        fd_no = openat(mount->root_fd, fix_path(path), (real_flags & ~O_ACCMODE) | O_RDWR, mode);
     if (sct)
         sctimes_end(&sct_m, SCT_HOST_OPEN);
     if (fd_no < 0)
         return ERR_PTR(errno_map());
     struct fd *fd = fd_create(&realfs_fdops);
     fd->real_fd = fd_no;
+    fd->host_nonblock_extra = nonblock_extra;
     fd->dir = NULL;
 
     /* Bind-mount change tracker: any open that may modify the file fires an
@@ -148,12 +164,67 @@ struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mod
     return fd;
 }
 
+// Closing a host file that was written costs what the host spends on it:
+// APFS pushes the file's dirty pages at close, 20 us on an internal disk and
+// 80-280 us on an external one, against 0.5 us for a file only read (and
+// 0.5 us for Linux). A build writing thousands of files spent a fifth of
+// its host CPU there, in the guest's thread. The guest only needs the
+// descriptor gone: the host close happens on a thread of its own, a bounded
+// queue behind it (full: close here, as before). Nothing the guest can
+// observe depends on when the host closes a regular file it wrote: the
+// data is in the host's cache either way, flocks go with the proxy above.
+#define ACLOSE_MAX 1024
+static pthread_mutex_t aclose_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t aclose_cond = PTHREAD_COND_INITIALIZER;
+static int aclose_queue[ACLOSE_MAX];
+static unsigned aclose_n;
+static bool aclose_thread_on;
+
+static void *aclose_thread(void *arg) {
+    (void) arg;
+    pthread_mutex_lock(&aclose_lock);
+    for (;;) {
+        while (aclose_n == 0)
+            pthread_cond_wait(&aclose_cond, &aclose_lock);
+        int fds[64];
+        unsigned n = aclose_n < 64 ? aclose_n : 64;
+        memcpy(fds, &aclose_queue[aclose_n - n], n * sizeof(int));
+        aclose_n -= n;
+        pthread_mutex_unlock(&aclose_lock);
+        for (unsigned i = 0; i < n; i++)
+            close(fds[i]);
+        pthread_mutex_lock(&aclose_lock);
+    }
+    return NULL;
+}
+
+static bool aclose_defer(int fd) {
+    pthread_mutex_lock(&aclose_lock);
+    if (!aclose_thread_on) {
+        pthread_t t;
+        aclose_thread_on = pthread_create(&t, NULL, aclose_thread, NULL) == 0;
+        if (aclose_thread_on)
+            pthread_detach(t);
+    }
+    bool queued = aclose_thread_on && aclose_n < ACLOSE_MAX;
+    if (queued) {
+        aclose_queue[aclose_n++] = fd;
+        pthread_cond_signal(&aclose_cond);
+    }
+    pthread_mutex_unlock(&aclose_lock);
+    return queued;
+}
+
 int realfs_close(struct fd *fd) {
     if (fd->dir != NULL)
         closedir(fd->dir);
+    if (fd->fifo != NULL)
+        fifo_release(fd);
     int proxy = atomic_load(&fd->flock_proxy);
     if (proxy != 0)
         close(proxy - 1);   // drops this description's flock, like closing the file would
+    if (fd->type == S_IFREG && (fd->flags & O_ACCMODE_) != O_RDONLY_ && aclose_defer(fd->real_fd))
+        return 0;
     int err = close(fd->real_fd);
     if (err < 0)
         return errno_map();
@@ -254,8 +325,9 @@ ssize_t realfs_read(struct fd *fd, void *buf, size_t bufsize) {
 
 ssize_t realfs_write(struct fd *fd, const void *buf, size_t bufsize) {
     ssize_t res;
+    int real_fd = fd->fifo_wfd != 0 ? fd->fifo_wfd - 1 : fd->real_fd;   // an O_RDWR FIFO writes to its pipe's write end
     do {
-        res = write(fd->real_fd, buf, bufsize);
+        res = write(real_fd, buf, bufsize);
     } while (res < 0 && errno == EINTR && realfs_eintr_retry());
     if (res < 0)
         return errno_map();
@@ -318,20 +390,34 @@ int realfs_readdir(struct fd *fd, struct dir_entry *entry) {
         }
         entry->inode = dirent->d_ino;
         memcpy(entry->name, dirent->d_name, namelen + 1);
+        fd->dir_pos++;
         return 1;
     }
 }
 
+// The cookie is the count of entries read so far: telldir(3) on macOS
+// appends to a list and searches it, which cost getdents a tenth of a
+// directory listing; seeking to a count rewinds and reads that many, which
+// only a seekdir() or lseek() on a directory does.
 unsigned long realfs_telldir(struct fd *fd) {
-    realfs_opendir(fd);
-    if (fd->dir == NULL) return 0;
-    return telldir(fd->dir);
+    return fd->dir_pos;
 }
 
 void realfs_seekdir(struct fd *fd, unsigned long ptr) {
     realfs_opendir(fd);
     if (fd->dir == NULL) return;
-    seekdir(fd->dir, ptr);
+    free(fd->dir_pending);
+    fd->dir_pending = NULL;
+    if (ptr == fd->dir_pos)
+        return;
+    rewinddir(fd->dir);
+    fd->dir_pos = 0;
+    while (fd->dir_pos < ptr) {
+        errno = 0;
+        if (readdir(fd->dir) == NULL)
+            break;
+        fd->dir_pos++;
+    }
 }
 
 off_t realfs_lseek(struct fd *fd, off_t offset, int whence) {
@@ -362,7 +448,17 @@ int realfs_poll(struct fd *fd) {
         p.events |= POLLIN;
     if ((flags & O_ACCMODE) != O_RDONLY)
         p.events |= POLLOUT;
-    if (poll(&p, 1, 0) <= 0)
+    int res = poll(&p, 1, 0);
+    if (fd->fifo_wfd != 0) {
+        // An O_RDWR FIFO: real_fd is the read end of its pipe, the write
+        // end says whether it can be written
+        struct pollfd pw = {.fd = fd->fifo_wfd - 1, .events = POLLOUT};
+        if (poll(&pw, 1, 0) > 0) {
+            p.revents |= pw.revents & (POLLOUT | POLLERR);
+            res = 1;
+        }
+    }
+    if (res <= 0)
         return 0;
 
     // An empty pipe whose writers are gone is POLLIN|POLLHUP on Darwin and
@@ -521,19 +617,44 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
     off_t correction = offset - real_offset;
     size_t map_size = (pages * PAGE_SIZE) + correction;
 
+    // A shared mapping of a huge, mostly empty file (LMDB: meilisearch maps
+    // each index at 2 TiB and probes 80 TiB at start-up) gets its page table
+    // entries as its pages are used (pt_map_lazy_data, mem_ptr): an entry
+    // per page up front is 28 GB for 2 TiB. The host mapping is the file
+    // itself, past its end too, as below.
+    if ((mmap_flags & MAP_SHARED) && pages >= LAZY_FILE_PAGES) {
+        char *memory = mmap(NULL, map_size, mmap_prot, mmap_flags, fd->real_fd, real_offset);
+        if (memory == MAP_FAILED)
+            return _ENOMEM;
+        struct data *data = data_new(memory, map_size);
+        if (data == NULL) {
+            munmap(memory, map_size);
+            return _ENOMEM;
+        }
+        data->fd = fd_retain(fd);
+        data->file_offset = offset;
+        int err = pt_map_lazy_data(mem, start, pages, prot, data, correction);
+        if (err < 0) {
+            data->refcount = 1;
+            data_release(data);
+        }
+        return err;
+    }
+
     struct stat st;
     int have_stat = (fstat(fd->real_fd, &st) == 0);
 
     // Check if the mapping extends beyond the file size.
     if (have_stat && (off_t)(real_offset + map_size) > st.st_size) {
-        // For MAP_SHARED writable mappings, use a direct file-backed mmap.
-        // The host kernel handles beyond-EOF correctly: writes within the
-        // file are flushed on munmap, and the zero-filled region between
-        // file end and page boundary is discarded. This is what apk needs
-        // for its posix_fallocate + mmap(MAP_SHARED) extraction pattern.
-        // We must NOT extend the file via ftruncate, because apk doesn't
-        // truncate it back, leaving trailing null bytes that corrupt files.
-        if ((mmap_flags & MAP_SHARED) && (mmap_prot & PROT_WRITE)) {
+        // A shared mapping is the file itself, past its end too: the host
+        // maps it, and what the file comes to hold there (grown, then
+        // written through another descriptor) shows in the mapping, as on
+        // Linux. apk extracts into one (posix_fallocate + MAP_SHARED, the
+        // file not to be extended by ftruncate here: apk would not truncate
+        // it back), bbolt (etcd) maps a database read-only far past its end
+        // and reads pages it grows the file to and writes with pwrite(): a
+        // zero-filled copy of the tail would be stale for good.
+        if (mmap_flags & MAP_SHARED) {
             char *memory = mmap(NULL, map_size,
                     mmap_prot, mmap_flags, fd->real_fd, real_offset);
             if (memory != MAP_FAILED) {
@@ -1079,13 +1200,20 @@ int realfs_getflags(struct fd *fd) {
     int flags = fcntl(fd->real_fd, F_GETFL);
     if (flags < 0)
         return errno_map();
+    if (fd->host_nonblock_extra)
+        flags &= ~O_NONBLOCK;   // realfs_open's, not the guest's
     return open_flags_fake_from_real(flags);
 }
 
 int realfs_setflags(struct fd *fd, dword_t flags) {
-    int ret = fcntl(fd->real_fd, F_SETFL, open_flags_real_from_fake(flags));
+    int real_flags = open_flags_real_from_fake(flags);
+    int ret = fcntl(fd->real_fd, F_SETFL, real_flags);
     if (ret < 0)
         return errno_map();
+    fd->host_nonblock_cache = (real_flags & O_NONBLOCK) ? 1 : 0;
+    fd->host_nonblock_extra = false;
+    if (fd->fifo_wfd != 0)
+        fcntl(fd->fifo_wfd - 1, F_SETFL, open_flags_real_from_fake(flags));
     return 0;
 }
 

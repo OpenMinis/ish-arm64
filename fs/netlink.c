@@ -21,11 +21,13 @@
 #include <netinet/in.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 
 #include "fs/netlink.h"
+#include "util/sync.h"
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
@@ -243,8 +245,8 @@ static void loopback_only(struct netlink_host_link **links, size_t *n_links,
     }
 }
 
-int netlink_host_snapshot(struct netlink_host_link **links, size_t *n_links,
-                          struct netlink_host_addr **addrs, size_t *n_addrs) {
+static int netlink_host_snapshot_fresh(struct netlink_host_link **links, size_t *n_links,
+                                       struct netlink_host_addr **addrs, size_t *n_addrs) {
     *links = NULL;
     *addrs = NULL;
     *n_links = *n_addrs = 0;
@@ -406,6 +408,55 @@ int netlink_host_snapshot(struct netlink_host_link **links, size_t *n_links,
 void netlink_host_free(struct netlink_host_link *links, struct netlink_host_addr *addrs) {
     free(links);
     free(addrs);
+}
+
+// The host is asked at most once a second. A snapshot is a getifaddrs() walk
+// of every host interface (37 on a Mac with its VPN and bridge interfaces,
+// 10-700 ms under load), and /sys/class/net took one per directory entry,
+// per name and per file read: `ls -l /sys/class/net` took 5 s, reading one
+// counter of every interface 27 s, and pm2's metrics loop stalled 65 s.
+// Readers of counters sample them anyway.
+int netlink_host_snapshot(struct netlink_host_link **links, size_t *n_links,
+                          struct netlink_host_addr **addrs, size_t *n_addrs) {
+    static lock_t cache_lock = LOCK_INITIALIZER;
+    static struct netlink_host_link *c_links;
+    static struct netlink_host_addr *c_addrs;
+    static size_t c_n_links, c_n_addrs;
+    static struct timespec c_at;
+    static bool c_valid;
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    lock(&cache_lock);
+    int64_t age_ns = (int64_t) (now.tv_sec - c_at.tv_sec) * 1000000000 + (now.tv_nsec - c_at.tv_nsec);
+    if (!c_valid || age_ns < 0 || age_ns > 1000000000) {
+        struct netlink_host_link *l;
+        struct netlink_host_addr *a;
+        size_t nl, na;
+        netlink_host_snapshot_fresh(&l, &nl, &a, &na);
+        free(c_links);
+        free(c_addrs);
+        c_links = l;
+        c_n_links = nl;
+        c_addrs = a;
+        c_n_addrs = na;
+        c_at = now;
+        c_valid = true;
+    }
+    *links = NULL;
+    *addrs = NULL;
+    *n_links = c_n_links;
+    *n_addrs = c_n_addrs;
+    if (c_n_links > 0) {
+        *links = malloc(c_n_links * sizeof(**links));
+        memcpy(*links, c_links, c_n_links * sizeof(**links));
+    }
+    if (c_n_addrs > 0) {
+        *addrs = malloc(c_n_addrs * sizeof(**addrs));
+        memcpy(*addrs, c_addrs, c_n_addrs * sizeof(**addrs));
+    }
+    unlock(&cache_lock);
+    return 0;
 }
 
 // ---- building messages ----------------------------------------------------
@@ -622,6 +673,84 @@ static int answer_getaddr(const struct nlmsghdr_l *h, netlink_stub_emit_t emit, 
         err = emit_done(h->nlmsg_seq, emit, ctx);
     netlink_host_free(links, addrs);
     return err;
+}
+
+size_t netlink_host_routes4(struct netlink_host_route4 **out) {
+    *out = NULL;
+#if defined(__APPLE__)
+    struct rt_msghdr_d {
+        uint16_t msglen;
+        uint8_t version, type;
+        uint16_t index;
+        int32_t flags, addrs, pid, seq, err, use;
+        uint32_t inits, metrics[14];
+    };
+    enum { RTF_GATEWAY_D = 0x2, RTF_HOST_D = 0x4, RTF_LLINFO_D = 0x400, RTF_WASCLONED_D = 0x20000, RTF_IFSCOPE_D = 0x1000000 };
+    int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, 1 /* NET_RT_DUMP */, 0};
+    size_t size = 0;
+    if (sysctl(mib, 6, NULL, &size, NULL, 0) != 0)
+        return 0;
+    size += size / 4 + 1024;
+    uint8_t *buf = malloc(size);
+    if (buf == NULL || sysctl(mib, 6, buf, &size, NULL, 0) != 0) {
+        free(buf);
+        return 0;
+    }
+    size_t count = 0, cap = 0;
+    struct netlink_host_route4 *routes = NULL;
+    for (size_t at = 0; at + sizeof(struct rt_msghdr_d) <= size;) {
+        struct rt_msghdr_d rt;
+        memcpy(&rt, buf + at, sizeof(rt));
+        if (rt.msglen < sizeof(rt) || at + rt.msglen > size)
+            break;
+        const uint8_t *p = buf + at + sizeof(rt), *end = buf + at + rt.msglen;
+        at += rt.msglen;
+        if (rt.flags & (RTF_LLINFO_D | RTF_WASCLONED_D | RTF_IFSCOPE_D))
+            continue;
+        uint8_t sa[3][28] = {{0}};
+        for (int i = 0; i < 3; i++) {
+            if (!(rt.addrs & 1 << i))
+                continue;
+            if (p >= end)
+                break;
+            size_t len = p[0], step = len ? ALIGN4(len) : 4;
+            if (p + len > end)
+                break;
+            memcpy(sa[i], p, len < sizeof(sa[i]) ? len : sizeof(sa[i]));
+            p += step;
+        }
+        if (sa[0][1] != AF_INET || sa[0][4] >= 224)
+            continue;
+        if (count == cap) {
+            cap = cap ? cap * 2 : 16;
+            struct netlink_host_route4 *more = realloc(routes, cap * sizeof(*routes));
+            if (more == NULL)
+                break;
+            routes = more;
+        }
+        struct netlink_host_route4 *r = &routes[count++];
+        memcpy(&r->dst, sa[0] + 4, 4);
+        r->gateway = rt.flags & RTF_GATEWAY_D && sa[1][1] == AF_INET;
+        r->gw = 0;
+        if (r->gateway)
+            memcpy(&r->gw, sa[1] + 4, 4);
+        if (rt.addrs & 4) {
+            // the mask's sockaddr may be cut short: what is there is the prefix
+            uint8_t m[4] = {0};
+            size_t have = sa[2][0] > 4 ? (size_t) sa[2][0] - 4 : 0;
+            memcpy(m, sa[2] + 4, have < 4 ? have : 4);
+            memcpy(&r->mask, m, 4);
+        } else {
+            r->mask = rt.flags & RTF_HOST_D ? 0xffffffffu : 0;
+        }
+        r->ifindex = rt.index;
+    }
+    free(buf);
+    *out = routes;
+    return count;
+#else
+    return 0;
+#endif
 }
 
 // The host's routes, asked for with a sysctl (local, nothing is sent).

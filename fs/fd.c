@@ -19,6 +19,7 @@ struct fd *fd_create(const struct fd_ops *ops) {
     fd->ops = ops;
     fd->refcount = 1;
     fd->flags = 0;
+    fd->host_nonblock_cache = -1;   // not read yet (fs/fd.h)
     fd->mount = NULL;
     fd->offset = 0;
     list_init(&fd->poll_fds);
@@ -53,6 +54,8 @@ int fd_close(struct fd *fd) {
             inode_release(fd->inode);
         if (fd->mount)
             mount_release(fd->mount);
+        free(fd->dir_path);
+        free(fd->dir_pending);
         free(fd);
     }
     return err;
@@ -292,6 +295,8 @@ void fdtable_do_cloexec(struct fdtable *table) {
 #define F_GETLK_ 5
 #define F_SETLK_ 6
 #define F_SETLKW_ 7
+#define F_SETOWN_ 8
+#define F_GETOWN_ 9
 #define F_GETLK64_ 12
 #define F_SETLK64_ 13
 #define F_SETLKW64_ 14
@@ -354,7 +359,7 @@ int fd_getflags(struct fd *fd) {
     return fd->flags;
 }
 
-#define FD_ALLOWED_FLAGS (O_APPEND_ | O_NONBLOCK_)
+#define FD_ALLOWED_FLAGS (O_APPEND_ | O_NONBLOCK_ | O_ASYNC_)
 int fd_setflags(struct fd *fd, int flags) {
     if (fd->ops->setflags)
         return fd->ops->setflags(fd, flags);
@@ -504,6 +509,16 @@ dword_t sys_fcntl(fd_t f, dword_t cmd, addr_t arg) {
                 return _EFAULT;
             return fcntl_setlk(fd, &flock, cmd == F_SETLKW64_);
 
+        // nginx's master sets every worker channel FIOASYNC and F_SETOWN,
+        // and gives up spawning workers if either fails. Accepted and
+        // remembered; no signal follows (see struct fd.owner).
+        case F_SETOWN_:
+            STRACE("fcntl(%d, F_SETOWN, %d)", f, arg);
+            fd->owner = (pid_t_) arg;
+            return 0;
+        case F_GETOWN_:
+            STRACE("fcntl(%d, F_GETOWN)", f);
+            return fd->owner;
         default:
             STRACE("fcntl(%d, %d)", f, cmd);
             return _EINVAL;

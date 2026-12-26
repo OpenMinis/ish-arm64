@@ -99,6 +99,11 @@ struct fd {
                 uid_t_ gid;
             } unix_cred;
             bool unix_passcred; // SO_PASSCRED
+            // listen() done: /proc/net/* show LISTEN (fs/proc/net.c; the host
+            // does not tell on macOS, SO_ACCEPTCONN fails there)
+            bool listening;
+            // TCP_CORK as set by the guest; not applied to the host (fs/sock.h)
+            bool cork;
         } socket;
 
         // See app/Pasteboard.m
@@ -139,7 +144,36 @@ struct fd {
     // [T-ish-flock-proxy] host fd + 1 of this open file's flock proxy (see
     // realfs_flock), 0 if it never took a flock
     _Atomic int flock_proxy;
+    // fs/fifo.c: this description is an end of the host pipe standing in
+    // for a FIFO node (fifo and fifo_pipe set); fifo_wfd is the write end
+    // + 1 of an O_RDWR open, 0 when there is none
+    struct fifo *fifo;
+    struct fifo_pipe *fifo_pipe;
+    int fifo_wfd;
+    // realfs_open added O_NONBLOCK to the host open (so that a FIFO never
+    // makes it wait) when the guest did not ask for it: hidden from F_GETFL
+    // until the guest's own F_SETFL sets the host flags
+    bool host_nonblock_extra;
+    // Cached O_NONBLOCK of real_fd (-1 unknown, 0 blocking, 1 non-blocking).
+    // Every socket receive used to re-read it with fcntl(F_GETFL), which cost
+    // a host syscall per recv - as much as the recv itself on a ready socket.
+    // Refreshed wherever iSH sets the flags (realfs_setflags).
+    signed char host_nonblock_cache;
     DIR *dir;
+    // fakefs_readdir(): the directory's guest path, asked of the host once a
+    // listing instead of once an entry (MAX_PATH + 1 bytes, directories
+    // only); dir_path_gen is the fakefs_rename_gen it was taken at, so a
+    // rename anywhere has it asked again
+    char *dir_path;
+    uint64_t dir_path_gen;
+    // getdents: the entry read that did not fit the caller's buffer, for
+    // the next call (the fs's cursor is past it already); realfs: entries
+    // consumed from the host so far, its telldir cookie (macOS's telldir
+    // walks a list it grows on every call, and getdents called it twice an
+    // entry)
+    struct dir_entry *dir_pending;
+    off_t_ dir_pending_off;
+    unsigned long dir_pos;
     struct inode_data *inode;
     ino_t fake_inode;
     // [T-ish-hook-fd-meta] fakefs opened this fd through the path-translate
@@ -162,6 +196,9 @@ struct fd {
     struct statbuf open_stat;
     struct statbuf stat; // for adhoc fs
     struct fd_sockrestart sockrestart; // argh
+    // F_SETOWN's owner, for F_GETOWN. No SIGIO or SIGURG is sent: the flag
+    // (O_ASYNC, FIOASYNC) is remembered and that is all.
+    pid_t_ owner;
 
     // these are used for a variety of things related to the fd
     lock_t lock;
@@ -226,6 +263,12 @@ struct fd_ops {
     int (*getflags)(struct fd *fd);
     // handle F_SETFL, i.e. set O_NONBLOCK
     int (*setflags)(struct fd *fd, dword_t arg);
+
+    // What a descriptor of a kind with no path reads as in /proc/<pid>/fd
+    // (fs/adhoc.c): anon_inode:[<kind>], Linux's names ("eventpoll",
+    // "eventfd", "timerfd", "signalfd", "inotify", "pidfd"). Sockets and
+    // pipes go by their mode instead: socket:[inode], pipe:[inode].
+    const char *kind;
 };
 
 struct fdtable {
@@ -250,6 +293,7 @@ void fdtable_do_cloexec(struct fdtable *table);
 struct fd *fdtable_get(struct fdtable *table, fd_t f);
 
 struct fd *f_get(fd_t f);
+bool fd_is_eventfd(struct fd *fd);   // kernel/eventfd.c
 struct fd *f_get_io(fd_t f);
 struct fd *f_get_retained(fd_t f);
 // steals a reference to the fd, gives it to the table on success and destroys it on error

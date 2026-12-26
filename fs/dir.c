@@ -36,12 +36,22 @@ struct linux_dirent64_ {
     char name[];
 } __attribute__((packed));
 
+// Linux rounds d_reclen up to the word size (8 for getdents64, 4 for the
+// 32-bit getdents) and zero-fills the padding, so the next record's header
+// is aligned and never shorter than the fixed part of the struct. Readers
+// that copy the fixed header out as a whole (rustix's Dir, used by
+// procs/procfs) count on this: an unpadded 2-character name made a
+// 22-byte record, the 24-byte header read ran past the end of the buffer,
+// and the last entry of every getdents call was dropped.
+#define DIRENT_ALIGN(len, a) (((len) + (a) - 1) & ~(size_t) ((a) - 1))
+
 size_t fill_dirent_32(void *dirent_data, ino_t inode, off_t_ offset, const char *name, int type) {
     struct linux_dirent_ *dirent = dirent_data;
     dirent->inode = inode;
     dirent->offset = offset;
-    dirent->reclen = offsetof(struct linux_dirent_, name) +
-        strlen(name) + 2; // name, null terminator, type
+    size_t len = offsetof(struct linux_dirent_, name) + strlen(name) + 2; // name, null terminator, type
+    dirent->reclen = DIRENT_ALIGN(len, 4);
+    memset(dirent->name, 0, dirent->reclen - offsetof(struct linux_dirent_, name));
     strcpy(dirent->name, name);
     *((char *) dirent + dirent->reclen - 1) = type;
     return dirent->reclen;
@@ -51,9 +61,10 @@ size_t fill_dirent_64(void *dirent_data, ino_t inode, off_t_ offset, const char 
     struct linux_dirent64_ *dirent = dirent_data;
     dirent->inode = inode;
     dirent->offset = offset;
-    dirent->reclen = offsetof(struct linux_dirent64_, name) +
-        strlen(name) + 1; // name, null terminator
+    size_t len = offsetof(struct linux_dirent64_, name) + strlen(name) + 1; // name, null terminator
+    dirent->reclen = DIRENT_ALIGN(len, 8);
     dirent->type = type;
+    memset(dirent->name, 0, dirent->reclen - offsetof(struct linux_dirent64_, name));
     strcpy(dirent->name, name);
     return dirent->reclen;
 }
@@ -81,22 +92,30 @@ int_t sys_getdents_common(fd_t f, addr_t dirents, dword_t count,
 
     dword_t orig_count = count;
 
-    long ptr;
+    long ptr = fd_telldir(fd);   // only for the no-memory fallback below
     int err;
     int printed = 0;
     while (true) {
-        ptr = fd_telldir(fd);
         struct dir_entry entry;
-        err = fd->ops->readdir(fd, &entry);
-        if (err < 0)
-            return err;
-        if (err == 0)
-            break;
+        off_t_ offset;
+        if (fd->dir_pending != NULL) {
+            // left over from the last call: it did not fit
+            entry = *fd->dir_pending;
+            offset = fd->dir_pending_off;
+            free(fd->dir_pending);
+            fd->dir_pending = NULL;
+        } else {
+            err = fd->ops->readdir(fd, &entry);
+            if (err < 0)
+                return err;
+            if (err == 0)
+                break;
+            offset = fd_telldir(fd);
+        }
 
-        size_t max_reclen = sizeof(struct linux_dirent64_) + strlen(entry.name) + 4;
+        size_t max_reclen = sizeof(struct linux_dirent64_) + strlen(entry.name) + 2 + 8; // name, NUL, type, alignment padding
         char dirent_data[max_reclen];
         ino_t inode = entry.inode;
-        off_t_ offset = fd_telldir(fd);
         const char *name = entry.name;
         int type = 0;
         size_t reclen = fill_dirent(dirent_data, inode, offset, name, type);
@@ -106,8 +125,18 @@ int_t sys_getdents_common(fd_t f, addr_t dirents, dword_t count,
             printed++;
         }
 
-        if (reclen > count)
+        if (reclen > count) {
+            // keep it for the next call instead of seeking the fs back
+            // (fd_seekdir: a second telldir and a seekdir an entry)
+            fd->dir_pending = malloc(sizeof(entry));
+            if (fd->dir_pending != NULL) {
+                *fd->dir_pending = entry;
+                fd->dir_pending_off = offset;
+            } else {
+                fd_seekdir(fd, ptr);   // no memory: the old way, from the start of this call
+            }
             break;
+        }
 #if DENTS_DEBUG
         fprintf(stderr, "getdents: returning entry: name='%s' inode=%lu off=%lu reclen=%zu at addr=%#llx\n",
                 name, (unsigned long)inode, (unsigned long)offset, reclen, (unsigned long long)dirents);
@@ -118,7 +147,6 @@ int_t sys_getdents_common(fd_t f, addr_t dirents, dword_t count,
         count -= reclen;
     }
 
-    fd_seekdir(fd, ptr);
 #if DENTS_DEBUG
     fprintf(stderr, "getdents: returning %d bytes\n", orig_count - count);
 #endif

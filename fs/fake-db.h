@@ -2,6 +2,7 @@
 #define FS_FAKEFS_API_H
 
 #include <sqlite3.h>
+#include <pthread.h>
 #include "fs/fix_path.h"
 #include "misc.h"
 
@@ -31,6 +32,12 @@ struct fakefs_db {
     sqlite3 *checkpoint_db;
     sqlite3_mutex *checkpoint_lock;
     int wal_pages, checkpoint_at;    // under lock
+    // the thread that checkpoints (db_checkpoint), so that the task whose
+    // commit asked for it does not wait for the syncs
+    pthread_t checkpoint_thread;
+    pthread_mutex_t checkpoint_wake_lock;
+    pthread_cond_t checkpoint_wake;
+    bool checkpoint_thread_on, checkpoint_wanted, checkpoint_quit;
     sqlite3_mutex *lock;
     // under lock: the transaction db_begin_read has yet to open, if any
     // statement needs it, and what the lookups below remember (fake-db.c)

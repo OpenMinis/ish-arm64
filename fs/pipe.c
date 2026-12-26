@@ -9,13 +9,16 @@
 // is already closed (f_install() closes the fd it could not install, and with
 // it real_fd), so a caller must never close() it again - by then the number
 // may belong to another thread of the app (CFNetwork, boringssl, AVAudio).
-static fd_t pipe_f_create(int pipe_fd, int flags) {
+// inode: the pipe's, the same for both ends (pipe:[N] in /proc/<pid>/fd, as
+// on Linux, where lsof pairs the ends by it)
+static fd_t pipe_f_create(int pipe_fd, int flags, unsigned long inode) {
     struct fd *fd = adhoc_fd_create(&realfs_fdops);
     if (fd == NULL) {
         close(pipe_fd);
         return _ENOMEM;
     }
     fd->real_fd = pipe_fd;
+    fd->stat.inode = inode;
     fd->stat.mode = S_IFIFO | 0660;
     fd->stat.uid = current->uid;
     fd->stat.gid = current->gid;
@@ -38,12 +41,13 @@ int_t sys_pipe2(addr_t pipe_addr, int_t flags) {
     // by pipe_f_create() when it fails, by f_close() once it is installed,
     // and here only while it has no guest fd yet.
     int fp[2];
-    err = fp[0] = pipe_f_create(p[0], flags);
+    unsigned long inode = adhoc_inode_next();
+    err = fp[0] = pipe_f_create(p[0], flags, inode);
     if (fp[0] < 0) {
         close(p[1]);
         return err;
     }
-    err = fp[1] = pipe_f_create(p[1], flags);
+    err = fp[1] = pipe_f_create(p[1], flags, inode);
     if (fp[1] < 0)
         goto close_fake_0;
 

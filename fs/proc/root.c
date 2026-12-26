@@ -1,10 +1,14 @@
 #include <sys/stat.h>
+#if __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <inttypes.h>
 #include <string.h>
 #include "kernel/calls.h"
 #include "fs/proc.h"
 #include "fs/dev.h"
 #include "platform/platform.h"
+#include "kernel/mm.h"
 #include "kernel/random.h"
 #include "util/sync.h"
 
@@ -67,7 +71,19 @@ static int proc_show_cpuinfo(struct proc_entry *UNUSED(entry), struct proc_data 
             if (names[bit] != NULL && guest_arm64_hwcap() >> bit & 1)
                 proc_printf(buf, " %s", names[bit]);
         proc_printf(buf, "\n");
+#if __APPLE__
+        // the chip's name as the host gives it (fastfetch, neofetch, lscpu
+        // and inxi show it); not on iOS, which has no such sysctl
+        char brand[128];
+        size_t brand_len = sizeof(brand) - 1;
+        if (sysctlbyname("machdep.cpu.brand_string", brand, &brand_len, NULL, 0) == 0 && brand_len > 1) {
+            brand[brand_len] = '\0';
+            proc_printf(buf, "model name\t: %s\n", brand);
+        }
+        proc_printf(buf, "CPU implementer\t: 0x61\n");   // Apple
+#else
         proc_printf(buf, "CPU implementer\t: 0x00\n");
+#endif
         proc_printf(buf, "CPU architecture: 8\n");
         proc_printf(buf, "CPU variant\t: 0x0\n");
         proc_printf(buf, "CPU part\t: 0x000\n");
@@ -81,22 +97,37 @@ static int proc_show_cpuinfo(struct proc_entry *UNUSED(entry), struct proc_data 
     return 0;
 }
 
+// what the guest is told it has (kernel/mm.h): the host's allowance for this
+// process and its live headroom when a feed is installed, host RAM capped
+// otherwise
+static struct mem_usage guest_mem_usage(void) {
+    struct mem_usage usage = get_mem_usage();
+#if defined(GUEST_64BIT)
+    usage.total = ish_guest_ram_bytes();
+    usage.free = ish_guest_free_bytes(usage.free);
+#endif
+#if ANON_MMAP_LIMIT_PAGES > 0
+    // What the guest's processes hold (the anonymous-page ledger, as
+    // sysinfo counts it): free is at most what they have not taken, so
+    // free/top/glances show memory in use rather than none.
+    extern _Atomic long anon_page_count;
+    long used_pages = atomic_load(&anon_page_count);
+    uint64_t used = (uint64_t) (used_pages > 0 ? used_pages : 0) * 4096;
+    uint64_t not_taken = used < usage.total ? usage.total - used : 0;
+    if (usage.free > not_taken)
+        usage.free = not_taken;
+#endif
+    if (usage.free > usage.total)
+        usage.free = usage.total;
+    return usage;
+}
+
 static void show_kb(struct proc_data *buf, const char *name, uint64_t value) {
     proc_printf(buf, "%s%8"PRIu64" kB\n", name, value / 1024);
 }
 
 static int proc_show_meminfo(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    struct mem_usage usage = get_mem_usage();
-#if defined(GUEST_64BIT)
-    // Cap reported memory to match sys_sysinfo limit.
-    // Reporting full host RAM (e.g. 24GB) causes V8 to set heap_size_limit=4GB
-    // which exhausts the emulator's limited address space.
-    #define MEMINFO_MAX_RAM (4ULL * 1024 * 1024 * 1024)
-    if (usage.total > MEMINFO_MAX_RAM)
-        usage.total = MEMINFO_MAX_RAM;
-    if (usage.free > MEMINFO_MAX_RAM)
-        usage.free = MEMINFO_MAX_RAM;
-#endif
+    struct mem_usage usage = guest_mem_usage();
     show_kb(buf, "MemTotal:       ", usage.total);
     show_kb(buf, "MemFree:        ", usage.free);
     // what a program may still have: the JVM sizes its heap from this, and
@@ -145,7 +176,10 @@ static int proc_show_loadavg(struct proc_entry *UNUSED(entry), struct proc_data 
 }
 
 static int proc_readlink_self(struct proc_entry *UNUSED(entry), char *buf) {
-    sprintf(buf, "%d/", current->pid);
+    // Linux: the bare pid, no trailing slash. prometheus/procfs
+    // (node_exporter) does strconv.Atoi(readlink("/proc/self")) and
+    // panicked on "40/".
+    sprintf(buf, "%d", current->pid);
     return 0;
 }
 
@@ -300,9 +334,26 @@ static int proc_show_random_uuid(struct proc_entry *UNUSED(entry), struct proc_d
     return 0;
 }
 
+// Settings programs read, with the values Linux boots with: iSH enforces none
+// of them. Writing one is refused, as it is to a process without the
+// capability, except drop_caches, whose flush nobody needs is accepted.
+#define SYSCTL_TEXT(name, text) \
+    static int proc_show_##name(struct proc_entry *UNUSED(entry), struct proc_data *buf) { \
+        proc_printf(buf, "%s\n", text); \
+        return 0; \
+    }
+// the pool is always full since Linux 5.18 (and here: the host's generator)
+SYSCTL_TEXT(entropy_avail, "256")
+SYSCTL_TEXT(poolsize, "256")
+SYSCTL_TEXT(urandom_min_reseed_secs, "60")
+SYSCTL_TEXT(write_wakeup_threshold, "256")
 static struct proc_children proc_sys_kernel_random_children = PROC_CHILDREN({
     {"boot_id", .show = proc_show_boot_id},
+    {"entropy_avail", .show = proc_show_entropy_avail},
+    {"poolsize", .show = proc_show_poolsize},
+    {"urandom_min_reseed_secs", .show = proc_show_urandom_min_reseed_secs},
     {"uuid", .show = proc_show_random_uuid},
+    {"write_wakeup_threshold", .show = proc_show_write_wakeup_threshold},
 });
 
 // Limits and settings that programs look at: iSH's own where it has one, the
@@ -340,6 +391,158 @@ static int proc_show_osrelease(struct proc_entry *UNUSED(entry), struct proc_dat
     return 0;
 }
 
+
+SYSCTL_TEXT(core_pattern, "core")
+SYSCTL_TEXT(dmesg_restrict, "0")
+SYSCTL_TEXT(domainname, "(none)")
+SYSCTL_TEXT(kptr_restrict, "1")
+SYSCTL_TEXT(msgmax, "8192")
+SYSCTL_TEXT(msgmnb, "16384")
+SYSCTL_TEXT(msgmni, "32000")
+SYSCTL_TEXT(ngroups_max, "65536")
+SYSCTL_TEXT(perf_event_paranoid, "2")
+SYSCTL_TEXT(sem, "32000\t1024000000\t500\t32000")
+SYSCTL_TEXT(shmall, "18446744073692774399")
+SYSCTL_TEXT(shmmax, "18446744073692774399")
+SYSCTL_TEXT(shmmni, "4096")
+SYSCTL_TEXT(ptrace_scope, "0")
+static int proc_show_kernel_version(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    struct uname uts;
+    do_uname(&uts);
+    proc_printf(buf, "%s\n", uts.version);
+    return 0;
+}
+static struct proc_children proc_sys_kernel_yama_children = PROC_CHILDREN({
+    {"ptrace_scope", .show = proc_show_ptrace_scope},
+});
+
+SYSCTL_TEXT(dirty_background_ratio, "10")
+SYSCTL_TEXT(dirty_ratio, "20")
+SYSCTL_TEXT(min_free_kbytes, "67584")
+SYSCTL_TEXT(mmap_min_addr, "65536")
+SYSCTL_TEXT(nr_hugepages, "0")
+SYSCTL_TEXT(overcommit_ratio, "50")
+SYSCTL_TEXT(page_cluster, "3")
+SYSCTL_TEXT(vfs_cache_pressure, "100")
+SYSCTL_TEXT(zone_reclaim_mode, "0")
+// echo 3 > drop_caches: taken, there is no cache of ours to drop
+static ssize_t proc_drop_caches_pread(struct proc_entry *UNUSED(entry), struct proc_data *buf, off_t offset) {
+    static const char text[] = "0\n";
+    if (offset < 0 || offset >= (off_t) (sizeof(text) - 1))
+        return 0;
+    size_t n = sizeof(text) - 1 - offset < buf->size ? sizeof(text) - 1 - offset : buf->size;
+    memcpy(buf->data, text + offset, n);
+    return n;
+}
+static ssize_t proc_drop_caches_pwrite(struct proc_entry *UNUSED(entry), struct proc_data *buf, off_t UNUSED(offset)) {
+    return buf->size;
+}
+
+SYSCTL_TEXT(aio_max_nr, "65536")
+SYSCTL_TEXT(aio_nr, "0")
+SYSCTL_TEXT(lease_break_time, "45")
+SYSCTL_TEXT(protected_fifos, "0")
+SYSCTL_TEXT(protected_hardlinks, "1")
+SYSCTL_TEXT(protected_regular, "0")
+SYSCTL_TEXT(protected_symlinks, "1")
+SYSCTL_TEXT(suid_dumpable, "0")
+SYSCTL_TEXT(mq_msg_max, "10")
+SYSCTL_TEXT(mq_msgsize_max, "8192")
+SYSCTL_TEXT(mq_queues_max, "256")
+// as Linux sizes it: a 25th of memory in 128-byte watches
+static int proc_show_epoll_max_user_watches(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "%llu\n", (unsigned long long) (ish_guest_ram_bytes() / 25 / 128));
+    return 0;
+}
+// open files, none on a free list, the limit: the descriptors of every
+// process, each table taken with a reference of our own and pids_lock dropped
+// before its lock, in the order fs/proc/pid.c keeps
+static int proc_show_file_nr(struct proc_entry *entry, struct proc_data *buf) {
+    unsigned long open = 0;
+    for (pid_t_ pid = 1; pid <= MAX_PID; pid++) {
+        lock(&pids_lock);
+        struct task *task = pid_get_task(pid);
+        struct fdtable *files = NULL;
+        if (task != NULL && task_is_leader(task)) {
+            lock(&task->general_lock);
+            files = task->files;
+            if (files != NULL)
+                files->refcount++;
+            unlock(&task->general_lock);
+        }
+        unlock(&pids_lock);
+        if (files == NULL)
+            continue;
+        lock(&files->lock);
+        for (unsigned i = 0; i < files->size; i++)
+            if (files->files[i] != NULL)
+                open++;
+        unlock(&files->lock);
+        fdtable_release(files);
+    }
+    proc_printf(buf, "%lu\t0\t", open);
+    return proc_show_file_max(entry, buf);
+}
+static struct proc_children proc_sys_fs_epoll_children = PROC_CHILDREN({
+    {"max_user_watches", .show = proc_show_epoll_max_user_watches},
+});
+static struct proc_children proc_sys_fs_mqueue_children = PROC_CHILDREN({
+    {"msg_max", .show = proc_show_mq_msg_max},
+    {"msgsize_max", .show = proc_show_mq_msgsize_max},
+    {"queues_max", .show = proc_show_mq_queues_max},
+});
+
+SYSCTL_TEXT(netdev_max_backlog, "1000")
+SYSCTL_TEXT(optmem_max, "20480")
+SYSCTL_TEXT(rmem_default, "212992")
+SYSCTL_TEXT(rmem_max, "212992")
+SYSCTL_TEXT(wmem_default, "212992")
+SYSCTL_TEXT(wmem_max, "212992")
+SYSCTL_TEXT(ip_default_ttl, "64")
+SYSCTL_TEXT(ip_forward, "0")
+SYSCTL_TEXT(ip_local_reserved_ports, "")
+SYSCTL_TEXT(ip_unprivileged_port_start, "1024")
+SYSCTL_TEXT(ping_group_range, "0\t2147483647")
+SYSCTL_TEXT(tcp_available_congestion_control, "reno cubic")
+SYSCTL_TEXT(tcp_congestion_control, "cubic")
+SYSCTL_TEXT(tcp_fastopen, "1")
+SYSCTL_TEXT(tcp_fin_timeout, "60")
+SYSCTL_TEXT(tcp_keepalive_intvl, "75")
+SYSCTL_TEXT(tcp_keepalive_probes, "9")
+SYSCTL_TEXT(tcp_keepalive_time, "7200")
+SYSCTL_TEXT(tcp_max_syn_backlog, "1024")
+SYSCTL_TEXT(tcp_max_tw_buckets, "16384")
+SYSCTL_TEXT(tcp_mtu_probing, "0")
+SYSCTL_TEXT(tcp_rmem, "4096\t131072\t6291456")
+SYSCTL_TEXT(tcp_sack, "1")
+SYSCTL_TEXT(tcp_syncookies, "1")
+SYSCTL_TEXT(tcp_timestamps, "1")
+SYSCTL_TEXT(tcp_tw_reuse, "2")
+SYSCTL_TEXT(tcp_window_scaling, "1")
+SYSCTL_TEXT(tcp_wmem, "4096\t16384\t4194304")
+SYSCTL_TEXT(udp_rmem_min, "4096")
+SYSCTL_TEXT(udp_wmem_min, "4096")
+SYSCTL_TEXT(bindv6only, "0")
+SYSCTL_TEXT(disable_ipv6, "0")
+SYSCTL_TEXT(ipv6_forwarding, "0")
+SYSCTL_TEXT(max_dgram_qlen, "512")
+static struct proc_children proc_sys_net_ipv6_conf_if_children = PROC_CHILDREN({
+    {"disable_ipv6", .show = proc_show_disable_ipv6},
+    {"forwarding", .show = proc_show_ipv6_forwarding},
+});
+static struct proc_children proc_sys_net_ipv6_conf_children = PROC_CHILDREN({
+    {"all", S_IFDIR, .children = &proc_sys_net_ipv6_conf_if_children},
+    {"default", S_IFDIR, .children = &proc_sys_net_ipv6_conf_if_children},
+    {"lo", S_IFDIR, .children = &proc_sys_net_ipv6_conf_if_children},
+});
+static struct proc_children proc_sys_net_ipv6_children = PROC_CHILDREN({
+    {"bindv6only", .show = proc_show_bindv6only},
+    {"conf", S_IFDIR, .children = &proc_sys_net_ipv6_conf_children},
+});
+static struct proc_children proc_sys_net_unix_children = PROC_CHILDREN({
+    {"max_dgram_qlen", .show = proc_show_max_dgram_qlen},
+});
+
 static struct proc_children proc_sys_kernel_children = PROC_CHILDREN({
     {"cap_last_cap", .show = proc_show_cap_last_cap},
     {"hostname", .show = proc_show_hostname},
@@ -349,12 +552,37 @@ static struct proc_children proc_sys_kernel_children = PROC_CHILDREN({
     {"overflowuid", .show = proc_show_overflowid},
     {"pid_max", .show = proc_show_pid_max},
     {"random", S_IFDIR, .children = &proc_sys_kernel_random_children},
+    {"core_pattern", .show = proc_show_core_pattern},
+    {"dmesg_restrict", .show = proc_show_dmesg_restrict},
+    {"domainname", .show = proc_show_domainname},
+    {"kptr_restrict", .show = proc_show_kptr_restrict},
+    {"msgmax", .show = proc_show_msgmax},
+    {"msgmnb", .show = proc_show_msgmnb},
+    {"msgmni", .show = proc_show_msgmni},
+    {"ngroups_max", .show = proc_show_ngroups_max},
+    {"perf_event_paranoid", .show = proc_show_perf_event_paranoid},
+    {"sem", .show = proc_show_sem},
+    {"shmall", .show = proc_show_shmall},
+    {"shmmax", .show = proc_show_shmmax},
+    {"shmmni", .show = proc_show_shmmni},
+    {"version", .show = proc_show_kernel_version},
+    {"yama", S_IFDIR, .children = &proc_sys_kernel_yama_children},
     {"threads-max", .show = proc_show_threads_max},
 });
 static struct proc_children proc_sys_vm_children = PROC_CHILDREN({
     {"max_map_count", .show = proc_show_max_map_count},
     {"overcommit_memory", .show = proc_show_overcommit_memory},
     {"swappiness", .show = proc_show_swappiness},
+    {"dirty_background_ratio", .show = proc_show_dirty_background_ratio},
+    {"dirty_ratio", .show = proc_show_dirty_ratio},
+    {"drop_caches", S_IFREG | 0644, .pread = proc_drop_caches_pread, .pwrite = proc_drop_caches_pwrite},
+    {"min_free_kbytes", .show = proc_show_min_free_kbytes},
+    {"mmap_min_addr", .show = proc_show_mmap_min_addr},
+    {"nr_hugepages", .show = proc_show_nr_hugepages},
+    {"overcommit_ratio", .show = proc_show_overcommit_ratio},
+    {"page-cluster", .show = proc_show_page_cluster},
+    {"vfs_cache_pressure", .show = proc_show_vfs_cache_pressure},
+    {"zone_reclaim_mode", .show = proc_show_zone_reclaim_mode},
 });
 static struct proc_children proc_sys_fs_inotify_children = PROC_CHILDREN({
     {"max_queued_events", .show = proc_show_max_queued_events},
@@ -366,16 +594,61 @@ static struct proc_children proc_sys_fs_children = PROC_CHILDREN({
     {"inotify", S_IFDIR, .children = &proc_sys_fs_inotify_children},
     {"nr_open", .show = proc_show_nr_open},
     {"pipe-max-size", .show = proc_show_pipe_max_size},
+    {"aio-max-nr", .show = proc_show_aio_max_nr},
+    {"aio-nr", .show = proc_show_aio_nr},
+    {"epoll", S_IFDIR, .children = &proc_sys_fs_epoll_children},
+    {"file-nr", .show = proc_show_file_nr},
+    {"lease-break-time", .show = proc_show_lease_break_time},
+    {"mqueue", S_IFDIR, .children = &proc_sys_fs_mqueue_children},
+    {"overflowgid", .show = proc_show_overflowid},
+    {"overflowuid", .show = proc_show_overflowid},
+    {"protected_fifos", .show = proc_show_protected_fifos},
+    {"protected_hardlinks", .show = proc_show_protected_hardlinks},
+    {"protected_regular", .show = proc_show_protected_regular},
+    {"protected_symlinks", .show = proc_show_protected_symlinks},
+    {"suid_dumpable", .show = proc_show_suid_dumpable},
 });
 static struct proc_children proc_sys_net_core_children = PROC_CHILDREN({
     {"somaxconn", .show = proc_show_somaxconn},
+    {"netdev_max_backlog", .show = proc_show_netdev_max_backlog},
+    {"optmem_max", .show = proc_show_optmem_max},
+    {"rmem_default", .show = proc_show_rmem_default},
+    {"rmem_max", .show = proc_show_rmem_max},
+    {"wmem_default", .show = proc_show_wmem_default},
+    {"wmem_max", .show = proc_show_wmem_max},
 });
 static struct proc_children proc_sys_net_ipv4_children = PROC_CHILDREN({
     {"ip_local_port_range", .show = proc_show_ip_local_port_range},
+    {"ip_default_ttl", .show = proc_show_ip_default_ttl},
+    {"ip_forward", .show = proc_show_ip_forward},
+    {"ip_local_reserved_ports", .show = proc_show_ip_local_reserved_ports},
+    {"ip_unprivileged_port_start", .show = proc_show_ip_unprivileged_port_start},
+    {"ping_group_range", .show = proc_show_ping_group_range},
+    {"tcp_available_congestion_control", .show = proc_show_tcp_available_congestion_control},
+    {"tcp_congestion_control", .show = proc_show_tcp_congestion_control},
+    {"tcp_fastopen", .show = proc_show_tcp_fastopen},
+    {"tcp_fin_timeout", .show = proc_show_tcp_fin_timeout},
+    {"tcp_keepalive_intvl", .show = proc_show_tcp_keepalive_intvl},
+    {"tcp_keepalive_probes", .show = proc_show_tcp_keepalive_probes},
+    {"tcp_keepalive_time", .show = proc_show_tcp_keepalive_time},
+    {"tcp_max_syn_backlog", .show = proc_show_tcp_max_syn_backlog},
+    {"tcp_max_tw_buckets", .show = proc_show_tcp_max_tw_buckets},
+    {"tcp_mtu_probing", .show = proc_show_tcp_mtu_probing},
+    {"tcp_rmem", .show = proc_show_tcp_rmem},
+    {"tcp_sack", .show = proc_show_tcp_sack},
+    {"tcp_syncookies", .show = proc_show_tcp_syncookies},
+    {"tcp_timestamps", .show = proc_show_tcp_timestamps},
+    {"tcp_tw_reuse", .show = proc_show_tcp_tw_reuse},
+    {"tcp_window_scaling", .show = proc_show_tcp_window_scaling},
+    {"tcp_wmem", .show = proc_show_tcp_wmem},
+    {"udp_rmem_min", .show = proc_show_udp_rmem_min},
+    {"udp_wmem_min", .show = proc_show_udp_wmem_min},
 });
 static struct proc_children proc_sys_net_children = PROC_CHILDREN({
     {"core", S_IFDIR, .children = &proc_sys_net_core_children},
     {"ipv4", S_IFDIR, .children = &proc_sys_net_ipv4_children},
+    {"ipv6", S_IFDIR, .children = &proc_sys_net_ipv6_children},
+    {"unix", S_IFDIR, .children = &proc_sys_net_unix_children},
 });
 static struct proc_children proc_sys_children = PROC_CHILDREN({
     {"fs", S_IFDIR, .children = &proc_sys_fs_children},
@@ -384,9 +657,141 @@ static struct proc_children proc_sys_children = PROC_CHILDREN({
     {"vm", S_IFDIR, .children = &proc_sys_vm_children},
 });
 
+
+// Block devices, swap, modules and locks: none here, and the files say so in
+// the shape Linux gives them, so that iostat, swapon, lsmod, lslocks, free
+// and vmstat run and find nothing. No stall accounting either (pressure).
+static int proc_show_cmdline(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "ish\n");
+    return 0;
+}
+static int proc_show_empty(struct proc_entry *UNUSED(entry), struct proc_data *UNUSED(buf)) {
+    return 0;
+}
+static int proc_show_swaps(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+    return 0;
+}
+static int proc_show_partitions(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "major minor  #blocks  name\n\n");
+    return 0;
+}
+static int proc_show_cgroups(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
+    return 0;
+}
+static int proc_show_interrupts(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "           ");
+    for (unsigned i = 0; i < proc_cpu_count(); i++)
+        proc_printf(buf, "CPU%-8u", i);
+    proc_printf(buf, "\n");
+    return 0;
+}
+// An empty directory: /sys/block and the like, which lsblk, blkid and
+// psutil's disk counters look through; there are no block devices here.
+bool proc_readdir_none(struct proc_entry *UNUSED(entry), unsigned long *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
+    return false;
+}
+static int proc_show_softirqs(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    static const char *const names[] = {"HI", "TIMER", "NET_TX", "NET_RX", "BLOCK", "IRQ_POLL", "TASKLET", "SCHED", "HRTIMER", "RCU"};
+    proc_printf(buf, "                    ");
+    for (unsigned i = 0; i < proc_cpu_count(); i++)
+        proc_printf(buf, "CPU%-8u", i);
+    proc_printf(buf, "\n");
+    for (size_t j = 0; j < sizeof(names) / sizeof(names[0]); j++) {
+        proc_printf(buf, "%12s:", names[j]);
+        for (unsigned i = 0; i < proc_cpu_count(); i++)
+            proc_printf(buf, " %10u", 0);
+        proc_printf(buf, "\n");
+    }
+    return 0;
+}
+// One zone holding the guest's RAM; the per-order and per-cpu detail of a
+// real allocator is not there to give.
+static int proc_show_zoneinfo(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    struct mem_usage usage = guest_mem_usage();
+    uint64_t pages = usage.total / 4096, free = usage.free / 4096;
+    proc_printf(buf, "Node 0, zone   Normal\n"
+                     "  per-node stats\n"
+                     "      nr_inactive_anon %llu\n"
+                     "      nr_active_anon 0\n"
+                     "      nr_inactive_file 0\n"
+                     "      nr_active_file 0\n"
+                     "  pages free     %llu\n"
+                     "        min      0\n"
+                     "        low      0\n"
+                     "        high     0\n"
+                     "        spanned  %llu\n"
+                     "        present  %llu\n"
+                     "        managed  %llu\n"
+                     "        cma      0\n"
+                     "        protection: (0, 0, 0, 0)\n"
+                     "  pagesets\n"
+                     "  node_unreclaimable:  0\n"
+                     "  start_pfn:           0\n",
+                (unsigned long long) (pages - free), (unsigned long long) free,
+                (unsigned long long) pages, (unsigned long long) pages, (unsigned long long) pages);
+    return 0;
+}
+static int proc_show_buddyinfo(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    // no page allocator of our own to report on: one zone, no free-list counts
+    proc_printf(buf, "Node 0, zone   Normal      0      0      0      0      0      0      0      0      0      0      0\n");
+    return 0;
+}
+// The device drivers there are (fs/dev.c), by major number.
+static int proc_show_devices(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n128 ptm\n136 pts\n240 ish\n\nBlock devices:\n");
+    return 0;
+}
+static int proc_show_pressure(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+            "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
+    return 0;
+}
+static struct proc_children proc_pressure_children = PROC_CHILDREN({
+    {"cpu", .show = proc_show_pressure},
+    {"io", .show = proc_show_pressure},
+    {"memory", .show = proc_show_pressure},
+});
+// the CPUs' running time as /proc/stat has it, nothing waiting or sliced
+static int proc_show_schedstat(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    struct timespec now = timespec_now(CLOCK_MONOTONIC);
+    proc_printf(buf, "version 15\ntimestamp %llu\n",
+            (unsigned long long) now.tv_sec * 100 + now.tv_nsec / 10000000);
+    struct cpu_usage usage = get_cpu_usage();
+    unsigned cpus = proc_cpu_count();
+    unsigned long long running_ns = (usage.user_ticks + usage.nice_ticks + usage.system_ticks) / cpus * 10000000ull;
+    for (unsigned i = 0; i < cpus; i++)
+        proc_printf(buf, "cpu%u 0 0 0 0 0 0 %llu 0 0\n", i, running_ns);
+    return 0;
+}
+// the counters vmstat, psutil and node_exporter read; pages of 4096
+static int proc_show_vmstat(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    struct mem_usage usage = guest_mem_usage();
+    unsigned long long free_pages = usage.free / 4096, used_pages = (usage.total - usage.free) / 4096;
+    proc_printf(buf, "nr_free_pages %llu\n", free_pages);
+    proc_printf(buf, "nr_zone_inactive_anon 0\nnr_zone_active_anon %llu\nnr_zone_inactive_file 0\nnr_zone_active_file 0\n"
+            "nr_zone_unevictable 0\nnr_mlock 0\nnr_inactive_anon 0\nnr_active_anon %llu\nnr_inactive_file 0\n"
+            "nr_active_file 0\nnr_unevictable 0\nnr_anon_pages %llu\nnr_mapped 0\nnr_file_pages 0\nnr_dirty 0\n"
+            "nr_writeback 0\nnr_shmem 0\nnr_slab_reclaimable 0\nnr_slab_unreclaimable 0\nnr_page_table_pages 0\n"
+            "nr_kernel_stack 0\nnr_dirty_threshold 0\nnr_dirty_background_threshold 0\n"
+            "pgpgin 0\npgpgout 0\npswpin 0\npswpout 0\npgalloc_normal 0\npgfree 0\npgfault 0\npgmajfault 0\n"
+            "pgscan_kswapd 0\npgscan_direct 0\npgsteal_kswapd 0\npgsteal_direct 0\noom_kill 0\n",
+            used_pages, used_pages, used_pages);
+    return 0;
+}
+// /proc/thread-self: the calling thread
+static int proc_readlink_thread_self(struct proc_entry *UNUSED(entry), char *buf) {
+    sprintf(buf, "%d/task/%d", current->tgid, current->pid);
+    return 0;
+}
+
 // what mount(2) takes and Linux knows
 static int proc_show_filesystems(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    proc_printf(buf, "nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevpts\n");
+    // The types of /proc/mounts, the disk-backed ones without "nodev":
+    // psutil's disk_partitions (glances, many monitors) lists a mount only
+    // when its type is a disk type here.
+    proc_printf(buf, "nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevpts\n\tfake\n\treal\n");
     return 0;
 }
 
@@ -397,19 +802,36 @@ extern struct proc_children proc_fs_children;
 
 // in alphabetical order
 struct proc_dir_entry proc_root_entries[] = {
+    {"buddyinfo", .show = proc_show_buddyinfo},
+    {"cgroups", .show = proc_show_cgroups},
+    {"cmdline", .show = proc_show_cmdline},
     {"cpuinfo", .show = proc_show_cpuinfo},
+    {"crypto", .show = proc_show_empty},
+    {"devices", .show = proc_show_devices},
+    {"diskstats", .show = proc_show_empty},
     {"filesystems", .show = proc_show_filesystems},
     {"fs", S_IFDIR, .children = &proc_fs_children},
+    {"interrupts", .show = proc_show_interrupts},
     {"ish", S_IFDIR, .children = &proc_ish_children},
     {"loadavg", .show = proc_show_loadavg},
+    {"locks", .show = proc_show_empty},
     {"meminfo", .show = proc_show_meminfo},
+    {"modules", .show = proc_show_empty},
     {"mounts", .show = proc_show_mounts},
     {"net", S_IFDIR, .children = &proc_net_children},
+    {"partitions", .show = proc_show_partitions},
+    {"pressure", S_IFDIR, .children = &proc_pressure_children},
+    {"schedstat", .show = proc_show_schedstat},
     {"self", S_IFLNK, .readlink = proc_readlink_self},
+    {"softirqs", .show = proc_show_softirqs},
     {"stat", .show = proc_show_stat},
+    {"swaps", .show = proc_show_swaps},
     {"sys", S_IFDIR, .children = &proc_sys_children},
+    {"thread-self", S_IFLNK, .readlink = proc_readlink_thread_self},
     {"uptime", .show = proc_show_uptime},
     {"version", .show = proc_show_version},
+    {"vmstat", .show = proc_show_vmstat},
+    {"zoneinfo", .show = proc_show_zoneinfo},
 };
 #define PROC_ROOT_LEN sizeof(proc_root_entries)/sizeof(proc_root_entries[0])
 
@@ -519,7 +941,10 @@ static struct proc_children sys_cpu_topology_children = PROC_CHILDREN({
 // as /proc/cpuinfo has it: implementer, variant, part and revision 0. oneDNN
 // (in PyTorch) complains on every start if it is missing.
 static int sys_show_midr(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    proc_printf(buf, "0x%016x\n", 0xf << 16);   // architecture: see the ID registers
+    extern bool guest_arm64_id_register(uint32_t key, uint64_t *value);
+    uint64_t midr = 0;
+    guest_arm64_id_register(1 << 14, &midr);   // op0=3 op1=0 CRn=0 CRm=0 op2=0: what MRS gives
+    proc_printf(buf, "0x%016llx\n", (unsigned long long) midr);
     return 0;
 }
 static struct proc_children sys_cpu_identification_children = PROC_CHILDREN({
@@ -529,22 +954,139 @@ static struct proc_children sys_cpu_regs_children = PROC_CHILDREN({
     {"identification", S_IFDIR, .children = &sys_cpu_identification_children},
 });
 #endif
+
+// Caches, per CPU: L1 data, L1 instruction, L2 (index0..2), the sizes the
+// host's (its smallest core's on a mixed one) and the line 128 bytes on Apple
+// silicon. hwloc, OpenBLAS, PyTorch's cpuinfo and lscpu read them; L2 is
+// shared by the host's cluster of cores. (entry->fd is the CPU, entry->pid the
+// index.)
+struct sys_cache {
+    unsigned level;
+    const char *type;
+    const char *host_key;
+    uint64_t fallback;
+    bool shared;
+};
+static const struct sys_cache sys_caches[] = {
+    {1, "Data", "hw.l1dcachesize", 64 << 10, false},
+    {1, "Instruction", "hw.l1icachesize", 128 << 10, false},
+    {2, "Unified", "hw.l2cachesize", 4 << 20, true},
+};
+static uint64_t sys_host_value(const char *key, uint64_t fallback) {
+#if __APPLE__
+    uint64_t value = 0;
+    size_t len = sizeof(value);
+    if (sysctlbyname(key, &value, &len, NULL, 0) == 0 && value != 0)
+        return value;
+#else
+    (void) key;
+#endif
+    return fallback;
+}
+static void sys_cache_span(struct proc_entry *entry, unsigned *first, unsigned *last) {
+    unsigned cpu = entry->fd, cpus = proc_cpu_count();
+    if (!sys_caches[entry->pid].shared) {
+        *first = *last = cpu;
+        return;
+    }
+    unsigned per = (unsigned) sys_host_value("hw.perflevel0.cpusperl2", cpus);
+    if (per == 0 || per > cpus)
+        per = cpus;
+    *first = cpu - cpu % per;
+    *last = *first + per - 1 < cpus ? *first + per - 1 : cpus - 1;
+}
+static int sys_show_cache_level(struct proc_entry *entry, struct proc_data *buf) {
+    proc_printf(buf, "%u\n", sys_caches[entry->pid].level);
+    return 0;
+}
+static int sys_show_cache_type(struct proc_entry *entry, struct proc_data *buf) {
+    proc_printf(buf, "%s\n", sys_caches[entry->pid].type);
+    return 0;
+}
+static int sys_show_cache_size(struct proc_entry *entry, struct proc_data *buf) {
+    const struct sys_cache *cache = &sys_caches[entry->pid];
+    proc_printf(buf, "%lluK\n", (unsigned long long) (sys_host_value(cache->host_key, cache->fallback) >> 10));
+    return 0;
+}
+static int sys_show_cache_line(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+#if __APPLE__
+    uint64_t fallback = 128;
+#else
+    uint64_t fallback = 64;
+#endif
+    proc_printf(buf, "%llu\n", (unsigned long long) sys_host_value("hw.cachelinesize", fallback));
+    return 0;
+}
+static int sys_show_cache_id(struct proc_entry *entry, struct proc_data *buf) {
+    unsigned first, last;
+    sys_cache_span(entry, &first, &last);
+    proc_printf(buf, "%u\n", first);
+    return 0;
+}
+static int sys_show_cache_shared_list(struct proc_entry *entry, struct proc_data *buf) {
+    unsigned first, last;
+    sys_cache_span(entry, &first, &last);
+    if (first == last)
+        proc_printf(buf, "%u\n", first);
+    else
+        proc_printf(buf, "%u-%u\n", first, last);
+    return 0;
+}
+static int sys_show_cache_shared_map(struct proc_entry *entry, struct proc_data *buf) {
+    unsigned first, last;
+    sys_cache_span(entry, &first, &last);
+    sys_print_mask(buf, first, last);
+    return 0;
+}
+static struct proc_children sys_cache_index_children = PROC_CHILDREN({
+    {"coherency_line_size", .show = sys_show_cache_line},
+    {"id", .show = sys_show_cache_id},
+    {"level", .show = sys_show_cache_level},
+    {"shared_cpu_list", .show = sys_show_cache_shared_list},
+    {"shared_cpu_map", .show = sys_show_cache_shared_map},
+    {"size", .show = sys_show_cache_size},
+    {"type", .show = sys_show_cache_type},
+});
+static void sys_cache_index_getname(struct proc_entry *entry, char *buf) {
+    sprintf(buf, "index%d", entry->pid);
+}
+static struct proc_dir_entry sys_cache_index = {NULL, S_IFDIR,
+    .getname = sys_cache_index_getname, .children = &sys_cache_index_children};
+static bool sys_cache_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+    if (*index >= array_size(sys_caches))
+        return false;
+    *next_entry = (struct proc_entry) {&sys_cache_index, .pid = (pid_t_) *index, .fd = entry->fd};
+    (*index)++;
+    return true;
+}
 static struct proc_children sys_cpu_n_children = PROC_CHILDREN({
 #ifdef GUEST_ARM64
     {"regs", S_IFDIR, .children = &sys_cpu_regs_children},
 #endif
+    {"cache", S_IFDIR, .readdir = sys_cache_readdir},
     {"topology", S_IFDIR, .children = &sys_cpu_topology_children},
 });
 static void sys_cpu_n_getname(struct proc_entry *entry, char *buf) {
     sprintf(buf, "cpu%d", entry->fd);
 }
 static struct proc_dir_entry sys_cpu_n = {NULL, S_IFDIR, .getname = sys_cpu_n_getname, .children = &sys_cpu_n_children};
+
+// no CPU is isolated or tickless; no SMT to control
+SYSCTL_TEXT(smt_active, "0")
+SYSCTL_TEXT(smt_control, "notsupported")
+static struct proc_children sys_cpu_smt_children = PROC_CHILDREN({
+    {"active", .show = proc_show_smt_active},
+    {"control", .show = proc_show_smt_control},
+});
 static struct proc_dir_entry sys_cpu_files[] = {
+    {"isolated", .show = sys_show_offline},
     {"kernel_max", .show = sys_show_kernel_max},
+    {"nohz_full", .show = sys_show_offline},
     {"offline", .show = sys_show_offline},
     {"online", .show = sys_show_cpu_list},
     {"possible", .show = sys_show_cpu_list},
     {"present", .show = sys_show_cpu_list},
+    {"smt", S_IFDIR, .children = &sys_cpu_smt_children},
 };
 #define SYS_CPU_FILES (sizeof(sys_cpu_files) / sizeof(sys_cpu_files[0]))
 static bool sys_cpu_readdir(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
@@ -558,13 +1100,93 @@ static bool sys_cpu_readdir(struct proc_entry *UNUSED(entry), unsigned long *ind
     return true;
 }
 
+
+// NUMA: the one node, with every CPU and all the memory (numactl, hwloc, the
+// JVM's and OpenBLAS's topology scans)
+SYSCTL_TEXT(node_zero, "0")
+SYSCTL_TEXT(node_distance, "10")
+static int sys_show_node_meminfo(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    struct mem_usage usage = guest_mem_usage();
+    proc_printf(buf, "Node 0 MemTotal:       %llu kB\nNode 0 MemFree:        %llu kB\nNode 0 MemUsed:        %llu kB\n",
+            (unsigned long long) usage.total / 1024, (unsigned long long) usage.free / 1024,
+            (unsigned long long) (usage.total - usage.free) / 1024);
+    return 0;
+}
+static struct proc_children sys_node0_children = PROC_CHILDREN({
+    {"cpulist", .show = sys_show_cpu_list},
+    {"cpumap", .show = sys_show_package_mask},
+    {"distance", .show = proc_show_node_distance},
+    {"meminfo", .show = sys_show_node_meminfo},
+});
+static struct proc_children sys_node_children = PROC_CHILDREN({
+    {"has_cpu", .show = proc_show_node_zero},
+    {"has_memory", .show = proc_show_node_zero},
+    {"has_normal_memory", .show = proc_show_node_zero},
+    {"node0", S_IFDIR, .children = &sys_node0_children},
+    {"online", .show = proc_show_node_zero},
+    {"possible", .show = proc_show_node_zero},
+});
+// transparent huge pages: none, said the way Linux says it (Redis, valkey and
+// MongoDB read the choice and warn when it is [always])
+SYSCTL_TEXT(thp_enabled, "always madvise [never]")
+SYSCTL_TEXT(thp_defrag, "always defer defer+madvise madvise [never]")
+SYSCTL_TEXT(thp_shmem_enabled, "always within_size advise [never] deny force")
+SYSCTL_TEXT(thp_hpage_pmd_size, "2097152")
+SYSCTL_TEXT(thp_use_zero_page, "1")
+static struct proc_children sys_thp_children = PROC_CHILDREN({
+    {"defrag", .show = proc_show_thp_defrag},
+    {"enabled", .show = proc_show_thp_enabled},
+    {"hpage_pmd_size", .show = proc_show_thp_hpage_pmd_size},
+    {"shmem_enabled", .show = proc_show_thp_shmem_enabled},
+    {"use_zero_page", .show = proc_show_thp_use_zero_page},
+});
+static struct proc_children sys_kernel_mm_children = PROC_CHILDREN({
+    {"transparent_hugepage", S_IFDIR, .children = &sys_thp_children},
+});
+static struct proc_children sys_kernel_children = PROC_CHILDREN({
+    {"mm", S_IFDIR, .children = &sys_kernel_mm_children},
+});
+// the machine, as the host names it, where a device tree would (fastfetch's Host line)
+static int sys_show_dt_model(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    char model[64] = "";
+#if __APPLE__
+    size_t len = sizeof(model) - 1;
+    if (sysctlbyname("hw.model", model, &len, NULL, 0) != 0 || model[0] == '\0')
+        strcpy(model, "Apple");
+#else
+    strcpy(model, "ish");
+#endif
+    proc_printf(buf, "%s\n", model);
+    return 0;
+}
+static struct proc_children sys_dt_base_children = PROC_CHILDREN({
+    {"model", .show = sys_show_dt_model},
+});
+static struct proc_children sys_devicetree_children = PROC_CHILDREN({
+    {"base", S_IFDIR, .children = &sys_dt_base_children},
+});
+static struct proc_children sys_firmware_children = PROC_CHILDREN({
+    {"devicetree", S_IFDIR, .children = &sys_devicetree_children},
+});
 static struct proc_children sys_devices_system_children = PROC_CHILDREN({
     {"cpu", S_IFDIR, .readdir = sys_cpu_readdir},
+    {"node", S_IFDIR, .children = &sys_node_children},
 });
 static struct proc_children sys_devices_children = PROC_CHILDREN({
     {"system", S_IFDIR, .children = &sys_devices_system_children},
 });
+// /sys/class/net (fs/proc/net.c)
+extern struct proc_children sys_class_children;
+static struct proc_children sys_dev_children = PROC_CHILDREN({
+    {"block", S_IFDIR, .readdir = proc_readdir_none},
+    {"char", S_IFDIR, .readdir = proc_readdir_none},
+});
 static struct proc_children sys_children = PROC_CHILDREN({
+    {"block", S_IFDIR, .readdir = proc_readdir_none},
+    {"class", S_IFDIR, .children = &sys_class_children},
+    {"dev", S_IFDIR, .children = &sys_dev_children},
     {"devices", S_IFDIR, .children = &sys_devices_children},
+    {"firmware", S_IFDIR, .children = &sys_firmware_children},
+    {"kernel", S_IFDIR, .children = &sys_kernel_children},
 });
 struct proc_dir_entry sys_root = {NULL, S_IFDIR, .children = &sys_children};

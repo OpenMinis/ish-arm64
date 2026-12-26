@@ -1,4 +1,5 @@
 #include "fs/proc.h"
+#include "fs/path.h"
 #include "fs/proc/ish.h"
 #include "kernel/errno.h"
 #include "kernel/diag.h"
@@ -168,6 +169,29 @@ static int proc_ish_show_version(struct proc_entry *UNUSED(entry), struct proc_d
 #ifdef ISH_JIT
 #include "asbestos/guest-arm64/jit.h"
 // Whether the JIT / AOT images are in use (asbestos/guest-arm64/jit.h).
+// What fakefs's lookups remembered (fs/fake-db.c): how often meta.db was
+// spared, and how often another process sharing it made that memory stale.
+static int proc_ish_show_fakefs(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    extern void meta_cache_stats(uint64_t out[5]);
+    extern unsigned meta_cache_paths(void);
+    uint64_t mc[5];
+    meta_cache_stats(mc);
+    proc_printf(buf, "meta cache: %llu hits, %llu misses; %llu writes; %llu data_version checks, made stale %llu times by others; %u path slots\n",
+                (unsigned long long) mc[0], (unsigned long long) mc[1], (unsigned long long) mc[2],
+                (unsigned long long) mc[4], (unsigned long long) mc[3], meta_cache_paths());
+    // fs/path.c: the whole-path cache in front of the walk, and the component
+    // (dentry) cache the walk itself uses
+    uint64_t pc[6], dc[2];
+    path_cache_stats(pc);
+    dentry_cache_stats(dc);
+    proc_printf(buf, "path cache: %llu hits, %llu misses (%llu slot, %llu stale, %llu expired, %llu flags), %llu invalidations\n",
+                (unsigned long long) pc[0], (unsigned long long) (pc[1] + pc[2] + pc[3] + pc[4]),
+                (unsigned long long) pc[1], (unsigned long long) pc[2], (unsigned long long) pc[3],
+                (unsigned long long) pc[4], (unsigned long long) pc[5]);
+    proc_printf(buf, "component cache: %llu hits, %llu misses\n", (unsigned long long) dc[0], (unsigned long long) dc[1]);
+    return 0;
+}
+
 static int proc_ish_show_jit(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
     size_t size = 16384;
     char *text = malloc(size);
@@ -214,6 +238,35 @@ static int proc_ish_show_xnet(struct proc_entry *UNUSED(entry), struct proc_data
     return 0;
 }
 
+// node runs with V8 flags the kernel adds to its command line (kernel/exec.c). V8
+// takes them for the whole process, but node also keeps them in process.execArgv,
+// which a Worker inherits and then refuses as it knows only node's own options
+// (ERR_WORKER_INVALID_EXEC_ARGV: yarn, vitest, nx and every other worker_threads
+// user that passes process.execArgv on died at the first Worker). exec.c preloads
+// this file (--require) to take the V8 options out again; they stay in effect, as
+// V8 flags are process-wide. The --require entries stay: a Worker accepts those,
+// and loading the polyfills there is what inheriting execArgv did all along.
+static int proc_ish_show_node_prelude(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    static const char text[] =
+        "(function () {\n"
+        "  var ours = ['--no-sparkplug', '--no-maglev', '--regexp-interpret-all', '--no-concurrent-marking',\n"
+        "    '--no-concurrent-recompilation', '--no-lazy-compile-dispatcher', '--single-generation',\n"
+        "    '--jitless', '--no-lazy', '--predictable', '--minimum-invocations-after-ic-update=',\n"
+        "    '--max-old-space-size='];\n"
+        "  var env = process.env.ISH_NODE_FLAGS;\n"
+        "  if (env) env.split(' ').forEach(function (f) { if (f) ours.push(f); });\n"
+        "  var a = process.execArgv;\n"
+        "  for (var i = a.length - 1; i >= 0; i--) {\n"
+        "    for (var j = 0; j < ours.length; j++) {\n"
+        "      var o = ours[j];\n"
+        "      if (a[i] === o || (o[o.length - 1] === '=' && a[i].indexOf(o) === 0)) { a.splice(i, 1); break; }\n"
+        "    }\n"
+        "  }\n"
+        "})();\n";
+    proc_printf(buf, "%s", text);
+    return 0;
+}
+
 // [FEAT-261027-15] Diagnostic counters (kernel/diag.h): numbers only.
 static int proc_ish_show_diag(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
     char text[2048];
@@ -228,12 +281,14 @@ struct proc_children proc_ish_children = PROC_CHILDREN({
     {"defaults", S_IFDIR, .readdir = proc_ish_defaults_readdir},
     {"diag", .show = proc_ish_show_diag},
     {"documents", .show = proc_ish_show_documents},
+    {"fakefs", .show = proc_ish_show_fakefs},
 #if ISH_HVF
     {"hvf", .show = proc_ish_show_hvf},
 #endif
 #ifdef ISH_JIT
     {"jit", .show = proc_ish_show_jit, .pwrite = proc_ish_write_jit},
 #endif
+    {"node-prelude.js", .show = proc_ish_show_node_prelude},
     {"poll_spin", .show = proc_ish_show_poll_spin, .pwrite = proc_ish_write_poll_spin},
     {"version", .show = proc_ish_show_version},
     {"xnet", .show = proc_ish_show_xnet},

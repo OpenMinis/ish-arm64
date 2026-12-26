@@ -220,8 +220,26 @@ static ssize_t proc_pwrite(struct fd *fd, const void *buf, size_t bufsize, off_t
 }
 
 static int proc_readdir(struct fd *fd, struct dir_entry *entry) {
+    // "." and ".." first, as Linux lists them in /proc and /sys too. procps'
+    // sysctl -a skips the first two entries of every directory for them, so
+    // without these it dropped fs and kernel at the top and the first two
+    // keys of every subtree (11 of 103 keys came out, all vm.*).
+    if (fd->offset < 2) {
+        struct proc_entry *dir = &fd->proc.entry;
+        strcpy(entry->name, fd->offset == 0 ? "." : "..");
+        if (fd->offset == 1 && dir->meta->parent != NULL) {
+            struct proc_entry parent = {.meta = dir->meta->parent, .pid = dir->pid, .fd = dir->fd};
+            entry->inode = proc_entry_inode(&parent);
+        } else {
+            entry->inode = proc_entry_inode(dir);
+        }
+        fd->offset++;
+        return 1;
+    }
+    unsigned long index = fd->offset - 2;
     struct proc_entry proc_entry = {0};
-    bool any_left = proc_dir_read(&fd->proc.entry, &fd->offset, &proc_entry);
+    bool any_left = proc_dir_read(&fd->proc.entry, &index, &proc_entry);
+    fd->offset = index + 2;
     if (!any_left)
         return 0;
     proc_entry_getname(&proc_entry, entry->name);

@@ -4,6 +4,8 @@
 
 #include "kernel/fs.h"
 #include "fs/fd.h"
+#include "fs/fifo.h"
+#include "fs/real.h"
 #include "fs/inode.h"
 #include "fs/path.h"
 #include "fs/dev.h"
@@ -50,15 +52,6 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     if (flags & O_RDWR_ && flags & O_WRONLY_)
         return ERR_PTR(_EINVAL);
 
-    // /proc/self/fd/N of a pipe or socket: the open file itself (sharing
-    // its description, where Linux would make a new one on the same pipe)
-    if (!(flags & O_NOFOLLOW_)) {
-        extern struct fd *proc_magic_fd(struct fd *at, const char *path_raw);
-        struct fd *fd = proc_magic_fd(at, path_raw);
-        if (fd != NULL)
-            return fd;
-    }
-
     // TODO really, really, seriously reconsider what I'm doing with the strings
     char path[MAX_PATH];
     // O_NOFOLLOW has to be honored here rather than by handing the flag to the
@@ -68,6 +61,18 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     int err = path_normalize(at, path_raw, path,
             (flags & O_NOFOLLOW_ ? N_SYMLINK_NOFOLLOW : N_SYMLINK_FOLLOW) |
             (flags & O_CREAT_ ? N_PARENT_DIR_WRITE : 0));
+    // /proc/self/fd/N of a pipe or socket: the open file itself (sharing
+    // its description, where Linux would make a new one on the same pipe).
+    // Its link reads pipe:[N], which the walk takes for a name in the fd
+    // directory: only a walk or an open in /proc that finds nothing asks
+    // (asking first cost every open a readlink).
+    extern struct fd *proc_magic_fd(struct fd *at, const char *path_raw);
+    bool may_be_magic = !(flags & O_NOFOLLOW_);
+    if (err == _ENOENT && may_be_magic) {
+        struct fd *fd = proc_magic_fd(at, path_raw);
+        if (fd != NULL)
+            return fd;
+    }
     if (err < 0)
         return ERR_PTR(err);
     // "name/" is a directory, and O_CREAT makes files
@@ -86,7 +91,13 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     if (IS_ERR(fd)) {
         // if an error happens after this point, fd_close will release the
         // mount, but right now we need to do it manually
+        bool ask = PTR_ERR(fd) == _ENOENT && may_be_magic && mount->fs == &procfs;
         mount_release(mount);
+        if (ask) {
+            struct fd *magic = proc_magic_fd(at, path_raw);
+            if (magic != NULL)
+                return magic;
+        }
         return fd;
     }
     fd->mount = mount;
@@ -142,6 +153,15 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
         // return an error instead of crashing the whole app.
         err = _ELOOP;
         goto error;
+    }
+    // A FIFO node on the host only names the pipe (fs/fifo.c): the host
+    // open did not wait for the other side, this does.
+    // (fakefs's fd ops are realfs's with its own readdir: the poll op tells
+    // a host-backed descriptor, as fs/poll.c does)
+    if (S_ISFIFO(fd->type) && !path_only && fd->ops->poll == realfs_poll) {
+        err = fifo_adopt(fd, flags);
+        if (err < 0)
+            goto error;
     }
     if ((S_ISBLK(fd->type) || S_ISCHR(fd->type)) && !path_only) {
         int type;

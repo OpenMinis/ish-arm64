@@ -65,15 +65,15 @@ static inline void safe_close(int fd) {
 // select() and epoll_wait() took a new one: keep a few released ones.
 // Nothing writes to a pipe once its poll gave it up (poll_wakeup checks
 // notify_pipe under poll->lock), so draining it on release is enough.
-#ifdef _WIN32
+
 #define NOTIFY_POOL 16
 static int notify_pool[NOTIFY_POOL][2];
 static int notify_pooled;
 static pthread_mutex_t notify_pool_lock = PTHREAD_MUTEX_INITIALIZER;
-#endif
+
 
 static int notify_pipe_get(int p[2]) {
-#ifdef _WIN32
+
     pthread_mutex_lock(&notify_pool_lock);
     if (notify_pooled > 0) {
         notify_pooled--;
@@ -83,7 +83,6 @@ static int notify_pipe_get(int p[2]) {
         return 0;
     }
     pthread_mutex_unlock(&notify_pool_lock);
-#endif
     if (pipe(p) < 0)
         return -1;
     fcntl(p[0], F_SETFL, O_NONBLOCK);
@@ -92,7 +91,7 @@ static int notify_pipe_get(int p[2]) {
 }
 
 static void notify_pipe_put(int p[2]) {
-#ifdef _WIN32
+
     char buf[64];
     while (read(p[0], buf, sizeof(buf)) > 0)
         ;
@@ -105,7 +104,6 @@ static void notify_pipe_put(int p[2]) {
         return;
     }
     pthread_mutex_unlock(&notify_pool_lock);
-#endif
     safe_close(p[0]);
     safe_close(p[1]);
 }
@@ -239,8 +237,27 @@ bool poll_has_fd(struct poll *poll, struct fd *fd, int fd_no) {
     return found;
 }
 
+static int poll_fd_ready(struct poll_fd *poll_fd);
+
+// Linux (ep_insert, ep_modify) polls the file right after a registration is
+// added or changed and, if it is ready, queues it and wakes the set's
+// waiters. ASIO's epoll_reactor::interrupt() is built on that: its
+// interrupter is an eventfd written once and never drained, and an interrupt
+// is an EPOLL_CTL_MOD on it (edge re-armed, fd ready -> epoll_wait returns).
+// mongod's shutdown hung forever here: the listener never left epoll_pwait.
+// poll->lock held; returns whether the caller must also wake the owner (an
+// epoll set inside another set), which must happen after poll->lock is dropped.
+static bool poll_fd_kick(struct poll *poll, struct poll_fd *poll_fd) {
+    if (poll->waiters == 0 || poll_fd_ready(poll_fd) == 0)
+        return false;
+    if (poll->notify_pipe[1] != -1)
+        write(poll->notify_pipe[1], "", 1);
+    return poll->owner != NULL;
+}
+
 int poll_add_fd(struct poll *poll, struct fd *fd, int fd_no, int types, union poll_fd_info info) {
     int err;
+    bool kick_owner = false;
     lock(&fd->poll_lock);
     lock(&poll->lock);
 
@@ -280,9 +297,12 @@ int poll_add_fd(struct poll *poll, struct fd *fd, int fd_no, int types, union po
         }
     }
 
+    kick_owner = poll_fd_kick(poll, poll_fd);
     err = 0;
 out:
     unlock(&poll->lock);
+    if (kick_owner)
+        poll_wakeup(poll->owner, POLL_READ);
     unlock(&fd->poll_lock);
     return err;
 }
@@ -321,6 +341,7 @@ out:
 
 int poll_mod_fd(struct poll *poll, struct fd *fd, int fd_no, int types, union poll_fd_info info) {
     int err;
+    bool kick_owner = false;
     lock(&fd->poll_lock);
     lock(&poll->lock);
     struct poll_fd *poll_fd = poll_find_fd(poll, fd, fd_no);
@@ -331,7 +352,9 @@ int poll_mod_fd(struct poll *poll, struct fd *fd, int fd_no, int types, union po
 
     poll_fd->types = types;
     poll_fd->info = info;
-    poll_fd->triggered_types &= types;
+    // A changed registration starts over: Linux re-polls it and reports an
+    // edge-triggered member that is ready again, reported before or not.
+    poll_fd->triggered_types = 0;
     poll_fd->oneshot_fired = false; // EPOLL_CTL_MOD re-arms a fired oneshot
 
     if (poll_fd_is_real(poll_fd)) {
@@ -342,9 +365,12 @@ int poll_mod_fd(struct poll *poll, struct fd *fd, int fd_no, int types, union po
         }
     }
 
+    kick_owner = poll_fd_kick(poll, poll_fd);
     err = 0;
 out:
     unlock(&poll->lock);
+    if (kick_owner)
+        poll_wakeup(poll->owner, POLL_READ);
     unlock(&fd->poll_lock);
     return err;
 }

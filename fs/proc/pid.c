@@ -58,6 +58,16 @@ static struct mem_pages proc_count_pages(struct task *task) {
     struct mem *mem = task->mem;
     if (mem == NULL)
         return n;
+#ifdef GUEST_64BIT
+    // O(1) from the counters pt_used_adjust keeps. The walk below held the
+    // global pids_lock (proc_get_task) for the whole of a multi-GB address
+    // space: ClickHouse reads /proc/thread-self/{stat,io} from every worker
+    // thread per pipeline step, which serialized them (count query 1.4 -> 5 s).
+    // mem_pt() only returns entries with data, so total == resident here too.
+    n.total = n.resident = __atomic_load_n(&mem->resident, __ATOMIC_RELAXED);
+    n.shared = __atomic_load_n(&mem->resident_shared, __ATOMIC_RELAXED);
+    return n;
+#else
     read_wrlock(&mem->lock);
     page_t page = 0;
     while (page < MEM_PAGES) {
@@ -76,6 +86,7 @@ static struct mem_pages proc_count_pages(struct task *task) {
     }
     read_wrunlock(&mem->lock);
     return n;
+#endif
 }
 
 static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
@@ -208,12 +219,18 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
         unsigned long kb = PAGE_SIZE / 1024;
         proc_printf(buf, "VmPeak:\t%8lu kB\nVmSize:\t%8lu kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\n",
                 n.total * kb, n.total * kb);
+        unsigned long hwm = __atomic_load_n(&task->mem->resident_peak, __ATOMIC_RELAXED);
+        if (hwm < n.resident)
+            hwm = n.resident;
         proc_printf(buf, "VmHWM:\t%8lu kB\nVmRSS:\t%8lu kB\nRssAnon:\t%8lu kB\nRssFile:\t       0 kB\nRssShmem:\t%8lu kB\n",
-                n.resident * kb, n.resident * kb, (n.resident - n.shared) * kb, n.shared * kb);
+                hwm * kb, n.resident * kb, (n.resident - n.shared) * kb, n.shared * kb);
         proc_printf(buf, "VmData:\t%8lu kB\nVmStk:\t     132 kB\nVmExe:\t       0 kB\nVmLib:\t       0 kB\nVmPTE:\t       0 kB\nVmSwap:\t       0 kB\n",
                 n.resident * kb);
     }
     proc_printf(buf, "Threads:\t%lu\n", list_size(&task->group->threads));
+    // pending signals / RLIMIT_SIGPENDING: procfs (Rust, procs) takes the
+    // line as required and showed no Uid, Gid or State without it
+    proc_printf(buf, "SigQ:\t0/%lu\n", (unsigned long) task->group->limits[RLIMIT_SIGPENDING_].cur);
     unsigned long long ignored = 0, caught = 0;
     for (int i = 0; i < NUM_SIGS; i++) {
         if (task->sighand->action[i].handler == SIG_IGN_)
@@ -413,7 +430,11 @@ static void proc_maps_print(struct task *task, struct proc_data *buf, enum maps_
             break;
         page_t start = page;
         struct pt_entry *start_pt = mem_pt(mem, start);
-        struct data *data = start_pt->data;
+        struct data *data = pt_data(start_pt);   // once: a thread of the task may be unmapping it (pt_unmap_fast)
+        if (data == NULL) {
+            page++;
+            continue;
+        }
 
         // find the end of said region
         while (page < MEM_PAGES) {
@@ -450,7 +471,7 @@ static void proc_maps_print(struct task *task, struct proc_data *buf, enum maps_
         } else if (data->name != NULL) {
             strcpy(path, data->name);
         } else if (data->fd != NULL) {
-            generic_getpath(start_pt->data->fd, path);
+            generic_getpath(data->fd, path);
         }
 #ifdef GUEST_64BIT
         proc_printf(buf, "%012llx-%012llx %c%c%c%c %08lx 00:00 %-10d %s\n",
@@ -854,6 +875,121 @@ static int proc_pid_root_readlink(struct proc_entry *entry, char *buf) {
     return err;
 }
 
+// /proc/<pid>/net: the process's network namespace's view, the one view
+// here (fs/proc/net.c); Go's procfs and node_exporter read it there
+extern struct proc_children proc_net_children;
+
+
+// /proc/<pid>/io: calls to and bytes through the read and write syscalls
+// (struct task), the thread group's for a process and the thread's own under
+// task/. read_bytes and write_bytes, what reached storage, are not accounted.
+static int proc_pid_io_show(struct proc_entry *entry, struct proc_data *buf) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    uint64_t rchar = 0, wchar = 0, syscr = 0, syscw = 0;
+    if (task->pid == task->tgid) {
+        struct task *t;
+        list_for_each_entry(&task->group->threads, t, group_links) {
+            rchar += t->io_rchar;
+            wchar += t->io_wchar;
+            syscr += t->io_syscr;
+            syscw += t->io_syscw;
+        }
+    } else {
+        rchar = task->io_rchar;
+        wchar = task->io_wchar;
+        syscr = task->io_syscr;
+        syscw = task->io_syscw;
+    }
+    proc_put_task(task);
+    proc_printf(buf, "rchar: %llu\nwchar: %llu\nsyscr: %llu\nsyscw: %llu\n"
+            "read_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n",
+            (unsigned long long) rchar, (unsigned long long) wchar,
+            (unsigned long long) syscr, (unsigned long long) syscw);
+    return 0;
+}
+
+// /proc/<pid>/ns: the one namespace of each kind there is, numbered as Linux
+// numbers the initial ones. Programs compare them between processes (nsenter,
+// podman, systemd-detect-virt) and tell a container by a difference.
+#define PROC_NS_LINK(file, text) \
+    static int proc_pid_ns_##file##_readlink(struct proc_entry *UNUSED(entry), char *buf) { \
+        strcpy(buf, text); \
+        return 0; \
+    }
+PROC_NS_LINK(cgroup, "cgroup:[4026531835]")
+PROC_NS_LINK(ipc, "ipc:[4026531839]")
+PROC_NS_LINK(mnt, "mnt:[4026531841]")
+PROC_NS_LINK(net, "net:[4026531840]")
+PROC_NS_LINK(pid, "pid:[4026531836]")
+PROC_NS_LINK(pid_for_children, "pid:[4026531836]")
+PROC_NS_LINK(time, "time:[4026531834]")
+PROC_NS_LINK(time_for_children, "time:[4026531834]")
+PROC_NS_LINK(user, "user:[4026531837]")
+PROC_NS_LINK(uts, "uts:[4026531838]")
+static struct proc_children proc_pid_ns_children = PROC_CHILDREN({
+    {"cgroup", S_IFLNK, .readlink = proc_pid_ns_cgroup_readlink},
+    {"ipc", S_IFLNK, .readlink = proc_pid_ns_ipc_readlink},
+    {"mnt", S_IFLNK, .readlink = proc_pid_ns_mnt_readlink},
+    {"net", S_IFLNK, .readlink = proc_pid_ns_net_readlink},
+    {"pid", S_IFLNK, .readlink = proc_pid_ns_pid_readlink},
+    {"pid_for_children", S_IFLNK, .readlink = proc_pid_ns_pid_for_children_readlink},
+    {"time", S_IFLNK, .readlink = proc_pid_ns_time_readlink},
+    {"time_for_children", S_IFLNK, .readlink = proc_pid_ns_time_for_children_readlink},
+    {"user", S_IFLNK, .readlink = proc_pid_ns_user_readlink},
+    {"uts", S_IFLNK, .readlink = proc_pid_ns_uts_readlink},
+});
+
+// Fixed answers: the identity for a user namespace mapping, no cpusets, no
+// wait channel to name, the default personality and core dump filter, no
+// scheduler statistics.
+#define PROC_PID_TEXT(file, text) \
+    static int proc_pid_##file##_show(struct proc_entry *UNUSED(entry), struct proc_data *buf) { \
+        proc_printf(buf, "%s\n", text); \
+        return 0; \
+    }
+PROC_PID_TEXT(coredump_filter, "00000033")
+PROC_PID_TEXT(cpuset, "/")
+PROC_PID_TEXT(gid_map, "         0          0 4294967295")
+PROC_PID_TEXT(personality, "00000000")
+PROC_PID_TEXT(schedstat, "0 0 0")
+PROC_PID_TEXT(setgroups, "allow")
+PROC_PID_TEXT(uid_map, "         0          0 4294967295")
+PROC_PID_TEXT(wchan, "0")
+
+// oom_adj: oom_score_adj on the old scale, -17..15 for -1000..1000
+static ssize_t proc_pid_oom_adj_pread(struct proc_entry *entry, struct proc_data *buf, off_t offset) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    int adj = task->group->oom_score_adj;
+    proc_put_task(task);
+    char text[16];
+    int size = snprintf(text, sizeof(text), "%d\n", adj == -1000 ? -17 : adj * 17 / 1000);
+    if (offset < 0 || offset >= size)
+        return 0;
+    size_t n = size - offset < (off_t) buf->size ? (size_t) (size - offset) : buf->size;
+    memcpy(buf->data, text + offset, n);
+    return n;
+}
+static ssize_t proc_pid_oom_adj_pwrite(struct proc_entry *entry, struct proc_data *buf, off_t UNUSED(offset)) {
+    char text[16], *end;
+    if (buf->size >= sizeof(text))
+        return _EINVAL;
+    memcpy(text, buf->data, buf->size);
+    text[buf->size] = '\0';
+    long adj = strtol(text, &end, 10);
+    if (end == text || (*end != '\0' && *end != '\n') || adj < -17 || adj > 15)
+        return _EINVAL;
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    task->group->oom_score_adj = adj == -17 ? -1000 : (int) (adj * 1000 / 17);
+    proc_put_task(task);
+    return buf->size;
+}
+
 struct proc_children proc_pid_children = PROC_CHILDREN({
     {"auxv", .show = proc_pid_auxv_show},
     {"cgroup", .show = proc_pid_cgroup_show},
@@ -876,6 +1012,18 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     {"smaps_rollup", .show = proc_pid_smaps_rollup_show},
     {"stat", .show = proc_pid_stat_show},
     {"statm", .show = proc_pid_statm_show},
+    {"net", S_IFDIR, .children = &proc_net_children},
+    {"coredump_filter", .show = proc_pid_coredump_filter_show},
+    {"cpuset", .show = proc_pid_cpuset_show},
+    {"gid_map", .show = proc_pid_gid_map_show},
+    {"io", S_IFREG | 0400, .show = proc_pid_io_show},
+    {"ns", S_IFDIR, .children = &proc_pid_ns_children},
+    {"oom_adj", S_IFREG | 0644, .pread = proc_pid_oom_adj_pread, .pwrite = proc_pid_oom_adj_pwrite},
+    {"personality", .show = proc_pid_personality_show},
+    {"schedstat", .show = proc_pid_schedstat_show},
+    {"setgroups", .show = proc_pid_setgroups_show},
+    {"uid_map", .show = proc_pid_uid_map_show},
+    {"wchan", .show = proc_pid_wchan_show},
     {"status", .show = proc_pid_status_show},
     {"task", S_IFDIR, .readdir = proc_pid_task_readdir, .nlink = proc_pid_task_nlink},
 });

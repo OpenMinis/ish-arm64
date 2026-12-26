@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/stat.h>
 #include "debug.h"
@@ -8,13 +9,22 @@
 
 static struct mount adhoc_mount;
 
+// An inode number a descriptor: what fstat() and the /proc/<pid>/fd link
+// show, the same for every process that holds it, distinct from every
+// other's, as on Linux, where lsof, ss -p and fuser pair /proc/net/* rows
+// with descriptors by it. Pipes give both ends one (fs/pipe.c).
+static _Atomic unsigned long adhoc_inodes = 1 << 16;
+unsigned long adhoc_inode_next(void) {
+    return atomic_fetch_add(&adhoc_inodes, 1);
+}
+
 struct fd *adhoc_fd_create(const struct fd_ops *ops) {
     struct fd *fd = fd_create(ops);
     if (fd == NULL)
         return NULL;
     mount_retain(&adhoc_mount);
     fd->mount = &adhoc_mount;
-    fd->stat = (struct statbuf) {};
+    fd->stat = (struct statbuf) {.inode = adhoc_inode_next()};
     return fd;
 }
 
@@ -47,11 +57,14 @@ static int adhoc_fsetattr(struct fd *fd, struct attr attr) {
 }
 
 static int adhoc_getpath(struct fd *fd, char *buf) {
-    const char *type = "unknown"; // TODO allow this to be customized
-    if (fd->stat.inode == 0)
-        sprintf(buf, "anon_inode:[%s]", type);
+    if (S_ISSOCK(fd->stat.mode))
+        sprintf(buf, "socket:[%lu]", (unsigned long) fd->stat.inode);
+    else if (S_ISFIFO(fd->stat.mode))
+        sprintf(buf, "pipe:[%lu]", (unsigned long) fd->stat.inode);
+    else if (fd->ops->kind != NULL && strcmp(fd->ops->kind, "inotify") == 0)
+        strcpy(buf, "anon_inode:inotify");   // Linux spells this one without brackets
     else
-        sprintf(buf, "%s:[%lu]", type, (unsigned long) fd->stat.inode);
+        sprintf(buf, "anon_inode:[%s]", fd->ops->kind != NULL ? fd->ops->kind : "unknown");
     return 0;
 }
 

@@ -9,6 +9,8 @@
 #include "misc.h"
 #include "debug.h"
 
+extern const struct fd_ops socket_fdops;   // fs/sock.c: every socket's, the mark of one in an fd table
+
 int_t sys_socketcall(dword_t call_num, addr_t args_addr);
 
 int_t sys_socket(dword_t domain, dword_t type, dword_t protocol);
@@ -245,6 +247,7 @@ static inline int sock_flags_from_real(int real) {
 #define IP_MULTICAST_ALL_ 49
 #define TCP_NODELAY_ 1
 #define TCP_MAXSEG_ 2
+#define TCP_CORK_ 3
 #define TCP_KEEPIDLE_ 4
 #define TCP_KEEPINTVL_ 5
 #define TCP_KEEPCNT_ 6
@@ -306,6 +309,12 @@ static inline int sock_opt_to_real(int fake, int level) {
             case TCP_KEEPINTVL_: return TCP_KEEPINTVL;
             case TCP_KEEPCNT_: return TCP_KEEPCNT;
             case TCP_DEFER_ACCEPT_: return 0; // unimplemented
+            // TCP_CORK holds partial frames back until the cork comes out: a
+            // sending hint (nginx sets it for every sendfile response with
+            // tcp_nopush on, its default config). Darwin's TCP_NOPUSH has
+            // held data back until close on some versions, so the frames go
+            // out as they are and the option is only remembered (socket.cork).
+            case TCP_CORK_: return 0;
 #if defined(__linux__)
             case TCP_INFO_: return TCP_INFO;
             case TCP_CONGESTION_: return TCP_CONGESTION;

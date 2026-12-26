@@ -1,6 +1,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <unistd.h>
 #include "kernel/errno.h"
 #include "debug.h"
@@ -11,10 +14,11 @@
 #include "util/timer.h"
 
 // what the lookups' memory (below) did, for ISH_XJIT_STATS
-static _Atomic uint64_t mc_hits, mc_misses, mc_writes, mc_others;
-void meta_cache_stats(uint64_t out[4]) {
-    out[0] = mc_hits; out[1] = mc_misses; out[2] = mc_writes; out[3] = mc_others;
+static _Atomic uint64_t mc_hits, mc_misses, mc_writes, mc_others, mc_checks;
+void meta_cache_stats(uint64_t out[5]) {
+    out[0] = mc_hits; out[1] = mc_misses; out[2] = mc_writes; out[3] = mc_others; out[4] = mc_checks;
 }
+unsigned meta_cache_paths(void);
 
 static void db_check_error(struct fakefs_db *fs) {
     int errcode = sqlite3_errcode(fs->db);
@@ -232,7 +236,7 @@ void db_begin_write(struct fakefs_db *fs) {
 // others keep adding to it, that does not happen: go again after some more,
 // and when it is CHECKPOINT_MAX_PAGES long, let them wait after all.
 #define CHECKPOINT_PAGES 10000
-#define CHECKPOINT_AGAIN_PAGES 2000
+#define CHECKPOINT_AGAIN_PAGES 10000
 #define CHECKPOINT_MAX_PAGES 50000
 static int db_wal_hook(void *data, sqlite3 *UNUSED(db), const char *UNUSED(name), int pages) {
     struct fakefs_db *fs = data;
@@ -241,11 +245,70 @@ static int db_wal_hook(void *data, sqlite3 *UNUSED(db), const char *UNUSED(name)
     fs->wal_pages = pages;
     return SQLITE_OK;
 }
-static void db_checkpoint(struct fakefs_db *fs) {
+// A passive checkpoint copies the WAL back but cannot make it start over:
+// that takes a write that finds all of it copied, and under a steady stream
+// of writes some frame is always newer than the copy. The WAL then grows
+// (git committing 200 files: 10 MB/s) until CHECKPOINT_MAX_PAGES, when every
+// commit past it checkpoints and syncs under fs->lock. So once it is this
+// long, a RESTART checkpoint follows the passive one: it copies the few
+// frames since, syncs, waits for the readers to leave the WAL (the busy
+// timeout below; writers wait meanwhile, which is why the passive pass goes
+// first and does the bulk) and the next write starts the WAL over.
+#define CHECKPOINT_RESTART_PAGES 20000
+static void db_checkpoint_now(struct fakefs_db *fs) {
     if (sqlite3_mutex_try(fs->checkpoint_lock) != SQLITE_OK)
         return;   // somebody is at it
     sqlite3_wal_checkpoint_v2(fs->checkpoint_db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
+    if (fs->wal_pages >= CHECKPOINT_RESTART_PAGES) {
+        sqlite3_busy_timeout(fs->checkpoint_db, 100);
+        sqlite3_wal_checkpoint_v2(fs->checkpoint_db, NULL, SQLITE_CHECKPOINT_RESTART, NULL, NULL);
+        sqlite3_busy_timeout(fs->checkpoint_db, 0);
+    }
     sqlite3_mutex_leave(fs->checkpoint_lock);
+}
+// A checkpoint syncs the database file: tens of milliseconds on an external
+// or a slow disk, during which the task that committed could not go on (a
+// git init or an untar spent most of its time there). A thread of the
+// database's own does it instead; the commit only wakes it.
+static void *db_checkpoint_thread(void *arg) {
+    struct fakefs_db *fs = arg;
+    pthread_mutex_lock(&fs->checkpoint_wake_lock);
+    for (;;) {
+        while (!fs->checkpoint_wanted && !fs->checkpoint_quit)
+            pthread_cond_wait(&fs->checkpoint_wake, &fs->checkpoint_wake_lock);
+        if (fs->checkpoint_quit)
+            break;
+        fs->checkpoint_wanted = false;
+        pthread_mutex_unlock(&fs->checkpoint_wake_lock);
+        db_checkpoint_now(fs);
+        pthread_mutex_lock(&fs->checkpoint_wake_lock);
+    }
+    pthread_mutex_unlock(&fs->checkpoint_wake_lock);
+    return NULL;
+}
+static void db_checkpoint(struct fakefs_db *fs) {
+    pthread_mutex_lock(&fs->checkpoint_wake_lock);
+    if (!fs->checkpoint_thread_on && !fs->checkpoint_quit)
+        fs->checkpoint_thread_on = pthread_create(&fs->checkpoint_thread, NULL, db_checkpoint_thread, fs) == 0;
+    bool handed = fs->checkpoint_thread_on;
+    if (handed) {
+        fs->checkpoint_wanted = true;
+        pthread_cond_signal(&fs->checkpoint_wake);
+    }
+    pthread_mutex_unlock(&fs->checkpoint_wake_lock);
+    if (!handed)   // no thread to be had: here, as before
+        db_checkpoint_now(fs);
+}
+// Before the checkpoint connection closes: the thread, with whatever it is at.
+static void db_checkpoint_stop(struct fakefs_db *fs) {
+    pthread_mutex_lock(&fs->checkpoint_wake_lock);
+    fs->checkpoint_quit = true;
+    bool on = fs->checkpoint_thread_on;
+    fs->checkpoint_thread_on = false;
+    pthread_cond_signal(&fs->checkpoint_wake);
+    pthread_mutex_unlock(&fs->checkpoint_wake_lock);
+    if (on)
+        pthread_join(fs->checkpoint_thread, NULL);
 }
 static _Thread_local bool checkpoint_held, checkpoint_due;
 void db_checkpoint_hold(void) {
@@ -300,8 +363,19 @@ void db_rollback(struct fakefs_db *fs) {
 // write (renames: a whole subtree moves) bumps fs->gen, and so does a rollback
 // of a transaction that wrote, and a write by another process sharing
 // meta.db, which `pragma data_version` tells, asked every MC_OTHERS_NS at most.
-#define MC_PATHS 8192
-#define MC_INODES 4096
+// Sized for a tree walk (find, grep -r, git status: a lookup or three per
+// entry): 8192 direct-mapped slots missed 37% of a repeated walk of a 17k-file
+// tree. calloc'd, so slots never used cost no memory. Two slots per hash
+// (MC_WAYS), the stale or older one replaced, so two hot paths that collide
+// stop evicting each other.
+#if defined(__APPLE__) && !TARGET_OS_OSX
+#define MC_PATHS 16384
+#define MC_INODES 8192
+#else
+#define MC_PATHS 65536
+#define MC_INODES 32768
+#endif
+#define MC_WAYS 2
 #define MC_KEY 232
 #define MC_OTHERS_NS 100000000ull
 struct mc_path {
@@ -335,6 +409,7 @@ static void mc_check_others(struct fakefs_db *fs) {
     if (now - fs->data_version_seen < MC_OTHERS_NS || fs->stmt.data_version == NULL)
         return;
     fs->data_version_seen = now;
+    mc_checks++;
     sqlite3_stmt *s = fs->stmt.data_version;
     if (sqlite3_step(s) == SQLITE_ROW) {
         int64_t v = sqlite3_column_int64(s, 0);
@@ -353,10 +428,13 @@ static struct mc_path *mc_path_get(struct fakefs_db *fs, const char *path) {
         return NULL;
     mc_check_others(fs);
     uint32_t h = mc_hash(path);
-    struct mc_path *e = &fs->cache->paths[h % MC_PATHS];
-    if (e->known && e->hash == h && e->gen == fs->gen && strcmp(e->key, path) == 0) {
-        mc_hits++;
-        return e;
+    struct mc_path *set = &fs->cache->paths[(h % (MC_PATHS / MC_WAYS)) * MC_WAYS];
+    for (int w = 0; w < MC_WAYS; w++) {
+        struct mc_path *e = &set[w];
+        if (e->known && e->hash == h && e->gen == fs->gen && strcmp(e->key, path) == 0) {
+            mc_hits++;
+            return e;
+        }
     }
     mc_misses++;
     return NULL;
@@ -369,7 +447,18 @@ static void mc_path_put(struct fakefs_db *fs, const char *path, inode_t inode) {
         return;
     size_t len = strlen(path);
     uint32_t h = mc_hash(path);
-    struct mc_path *e = &fs->cache->paths[h % MC_PATHS];
+    struct mc_path *set = &fs->cache->paths[(h % (MC_PATHS / MC_WAYS)) * MC_WAYS];
+    // its own slot if it has one, else an empty or stale one, else the one
+    // the hash picks (no order kept: the entry's cost is the strcmp)
+    struct mc_path *e = NULL;
+    for (int w = 0; w < MC_WAYS && e == NULL; w++)
+        if (set[w].known && set[w].hash == h && strcmp(set[w].key, path) == 0)
+            e = &set[w];
+    for (int w = 0; w < MC_WAYS && e == NULL; w++)
+        if (!set[w].known || set[w].gen != fs->gen)
+            e = &set[w];
+    if (e == NULL)
+        e = &set[(h >> 24) % MC_WAYS];
     if (len >= MC_KEY) {
         if (e->hash == h)
             e->known = false;
@@ -411,6 +500,10 @@ static bool mc_inode_get(struct fakefs_db *fs, inode_t inode, struct ish_stat *s
         *stat = e->stat;
     *exists = e->exists;
     return true;
+}
+
+unsigned meta_cache_paths(void) {
+    return MC_PATHS;
 }
 
 static void bind_path(sqlite3_stmt *stmt, int i, const char *path) {
@@ -628,10 +721,18 @@ int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
     //    process crashes (like FULL) but skips an fsync per commit,
     //    cheap when fakefs writes are infrequent.
     //  - PRAGMA temp_store=MEMORY: keeps sort/temp tables off disk.
+    //  - PRAGMA fullfsync / checkpoint_fullfsync OFF: Apple's sqlite syncs
+    //    with F_FULLFSYNC (the drive's cache flushed too; tens of ms on an
+    //    external disk), at every checkpoint: a git init or untar spent
+    //    most of its time there. The files' data is never synced unless the
+    //    guest asks, so meta.db flushed to the platter protects nothing a
+    //    plain fsync() does not.
     static const char *tuning[] = {
         "pragma mmap_size=268435456",   // 256 MB
         "pragma cache_size=-65536",     // 64 MB in-process page cache
         "pragma synchronous=NORMAL",
+        "pragma fullfsync=OFF",
+        "pragma checkpoint_fullfsync=OFF",
         "pragma temp_store=MEMORY",
         // (used only if db_checkpoint cannot be, below)
         // a checkpoint (and its syncs) every 10000 pages of WAL rather than
@@ -715,10 +816,14 @@ int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
     fs->checkpoint_lock = NULL;
     fs->wal_pages = 0;
     fs->checkpoint_at = CHECKPOINT_PAGES;
+    pthread_mutex_init(&fs->checkpoint_wake_lock, NULL);
+    pthread_cond_init(&fs->checkpoint_wake, NULL);
+    fs->checkpoint_thread_on = fs->checkpoint_wanted = fs->checkpoint_quit = false;
     sqlite3 *checkpoint_db = NULL;
     if (sqlite3_open_v2(db_path, &checkpoint_db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
             // (reads the header, so that it knows of the WAL)
-            sqlite3_exec(checkpoint_db, "pragma synchronous=NORMAL; pragma cache_size=-64; select count(*) from sqlite_master",
+            sqlite3_exec(checkpoint_db, "pragma synchronous=NORMAL; pragma fullfsync=OFF; pragma checkpoint_fullfsync=OFF; "
+                "pragma cache_size=-64; select count(*) from sqlite_master",
                 NULL, NULL, NULL) == SQLITE_OK &&
             (fs->checkpoint_lock = sqlite3_mutex_alloc(SQLITE_MUTEX_FAST)) != NULL) {
         fs->checkpoint_db = checkpoint_db;
@@ -763,6 +868,7 @@ init_fail:
     // fails gracefully (the caller handles a negative return).
     printk("fakefs db init: FAILED for %s — mount aborted (app kept alive)\n", db_path);
     if (fs->checkpoint_db) {
+        db_checkpoint_stop(fs);
         sqlite3_close(fs->checkpoint_db);
         fs->checkpoint_db = NULL;
         sqlite3_mutex_free(fs->checkpoint_lock);
@@ -797,7 +903,8 @@ int fake_db_deinit(struct fakefs_db *fs) {
         free(fs->cache);
         fs->cache = NULL;
         if (fs->checkpoint_db != NULL) {
-            sqlite3_close(fs->checkpoint_db);
+            db_checkpoint_stop(fs);
+        sqlite3_close(fs->checkpoint_db);
             fs->checkpoint_db = NULL;
             sqlite3_mutex_free(fs->checkpoint_lock);
         }

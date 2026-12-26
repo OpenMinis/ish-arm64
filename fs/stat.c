@@ -78,30 +78,32 @@ struct stat_x86_64 stat_convert_x86_64(struct statbuf stat) {
 }
 
 int generic_statat(struct fd *at, const char *path_raw, struct statbuf *stat, bool follow_links) {
-    if (follow_links) {
+    char path[MAX_PATH];
+    int err = path_normalize(at, path_raw, path, follow_links ? N_SYMLINK_FOLLOW : N_SYMLINK_NOFOLLOW);
+    struct mount *mount = NULL;
+    if (err >= 0) {
+        mount = find_mount_and_trim_path(path);
+        memset(stat, 0, sizeof(*stat));
+        err = mount->fs->stat(mount, path, stat);
+    }
+    // a /proc/self/fd/N link to a pipe or socket (see generic_openat)
+    if (err == _ENOENT && follow_links && (mount == NULL || mount->fs == &procfs)) {
         extern struct fd *proc_magic_fd(struct fd *at, const char *path_raw);
         struct fd *fd = proc_magic_fd(at, path_raw);
         if (fd != NULL) {
             memset(stat, 0, sizeof(*stat));
-            int err = fd->mount->fs->fstat(fd, stat);
+            err = fd->mount->fs->fstat(fd, stat);
             fd_close(fd);
-            return err;
         }
     }
-    char path[MAX_PATH];
-    int err = path_normalize(at, path_raw, path, follow_links ? N_SYMLINK_FOLLOW : N_SYMLINK_NOFOLLOW);
-    if (err < 0)
-        return err;
-    struct mount *mount = find_mount_and_trim_path(path);
-    memset(stat, 0, sizeof(*stat));
-    err = mount->fs->stat(mount, path, stat);
-    mount_release(mount);
+    if (mount != NULL)
+        mount_release(mount);
     return err;
 }
 
 // TODO get rid of this and maybe everything else in the file
-static struct fd *at_fd(fd_t f) {
-    if (f == AT_FDCWD_)
+static struct fd *at_fd(fd_t f, const char *path) {
+    if (f == AT_FDCWD_ || path[0] == '/')   // the fd is not looked at for an absolute path (Linux)
         return AT_PWD;
     return f_get(f);
 }
@@ -109,7 +111,7 @@ static struct fd *at_fd(fd_t f) {
 static dword_t sys_stat_at(fd_t at_f, const char *path, addr_t statbuf_addr, bool follow_links) {
     int err;
     STRACE("stat(at=%d, path=\"%s\", statbuf=0x%x, follow_links=%d)", at_f, path, statbuf_addr, follow_links);
-    struct fd *at = at_fd(at_f);
+    struct fd *at = at_fd(at_f, path);
     if (at == NULL)
         return _EBADF;
     struct statbuf stat = {};
@@ -193,7 +195,7 @@ dword_t sys_statx(fd_t at_f, addr_t path_addr, int_t flags, uint_t mask, addr_t 
     char path[MAX_PATH];
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
-    struct fd *at = at_fd(at_f);
+    struct fd *at = at_fd(at_f, path);
     if (at == NULL)
         return _EBADF;
 

@@ -32,6 +32,7 @@ struct tty *tty_alloc(struct tty_driver *driver, int type, int num) {
     tty->session = 0;
     tty->fg_group = 0;
     list_init(&tty->fds);
+    atomic_init(&tty->fd_count, 0);   // malloc: nothing here is zero by itself
 
     tty->termios.iflags = ICRNL_ | IXON_;
     tty->termios.oflags = OPOST_ | ONLCR_;
@@ -135,6 +136,7 @@ int tty_open(struct tty *tty, struct fd *fd) {
 
     lock(&tty->fds_lock);
     list_add(&tty->fds, &fd->tty_other_fds);
+    atomic_fetch_add(&tty->fd_count, 1);
     unlock(&tty->fds_lock);
 
     if (!(fd->flags & O_NOCTTY_)) {
@@ -201,6 +203,7 @@ static int tty_close(struct fd *fd) {
         struct tty *tty = fd->tty;
         lock(&tty->fds_lock);
         list_remove_safe(&fd->tty_other_fds);
+        atomic_fetch_sub(&tty->fd_count, 1);
         unlock(&tty->fds_lock);
         lock(&ttys_lock);
         if (tty->driver->ops->close)
@@ -384,6 +387,23 @@ no_special:
     return err;
 }
 
+// Room made in a pty's buffer: the peer's writers, waiting in poll or for an
+// edge-triggered EPOLLOUT (tokio, mio, asyncio), see it again. Called with
+// no tty lock held: poll_wakeup takes the pollers' locks, which tty_poll
+// takes tty->lock under.
+static void tty_wake_peer_writers(struct tty *tty) {
+    if (tty->driver != &pty_master && tty->driver != &pty_slave)
+        return;
+    struct tty *other = tty->pty.other;
+    if (other == NULL)
+        return;
+    struct fd *fd;
+    lock(&other->fds_lock);
+    list_for_each_entry(&other->fds, fd, tty_other_fds)
+        poll_wakeup(fd, POLL_WRITE);
+    unlock(&other->fds_lock);
+}
+
 // expects bufsize <= tty->bufsize
 static void tty_read_into_buf(struct tty *tty, void *buf, size_t bufsize) {
     assert(bufsize <= tty->bufsize);
@@ -408,7 +428,13 @@ static bool pty_is_half_closed_master(struct tty *tty) {
     struct tty *slave = tty->pty.other;
     // only time one tty lock is nested in another
     lock(&slave->lock);
-    bool half_closed = slave->ever_opened && (slave->refcount == 1 || slave->hung_up);
+    // Linux: the master reads EIO once no file description of the slave is
+    // left. The refcount is not that: a process whose controlling terminal
+    // this is holds one until it is reaped, and pty.spawn reaps its child
+    // only after this EIO (it read for ever); a child forked just before
+    // the exit holds another until its exec or setsid, so a check made at
+    // the moment of the last close missed the hangup for good.
+    bool half_closed = slave->ever_opened && (atomic_load(&slave->fd_count) == 0 || slave->hung_up);
     unlock(&slave->lock);
     return half_closed;
 }
@@ -549,6 +575,8 @@ static ssize_t tty_read(struct fd *fd, void *buf, size_t bufsize) {
 
 out:
     unlock(&tty->lock);
+    if (bufsize > 0)
+        tty_wake_peer_writers(tty);
     return bufsize + bufsize_extra;
 error:
     unlock(&tty->lock);
@@ -571,6 +599,7 @@ static ssize_t tty_write(struct fd *fd, const void *buf, size_t bufsize) {
     unlock(&tty->lock);
 
     int err = 0;
+    const char *source = buf;
     char *postbuf = NULL;
     size_t postbufsize = bufsize;
     if (oflags & OPOST_) {
@@ -594,6 +623,26 @@ static ssize_t tty_write(struct fd *fd, const void *buf, size_t bufsize) {
         free(postbuf);
     if (err < 0)
         return err;
+    // A pty takes what fits in its peer's buffer (tty_input) and says how
+    // much: the caller is told how many of its own bytes those were, counting
+    // what OPOST made of each, and writes the rest when there is room again
+    // (poll says when: tty_poll, tty_read). A terminal takes it all.
+    if ((tty->driver == &pty_master || tty->driver == &pty_slave) && (size_t) err < postbufsize) {
+        size_t taken = 0, out = 0;
+        bool opost = oflags & OPOST_;
+        for (; taken < bufsize && out < (size_t) err; taken++) {
+            char ch = source[taken];
+            if (opost && ch == '\r' && oflags & ONLRET_)
+                continue;
+            size_t n = opost && ch == '\n' && oflags & ONLCR_ ? 2 : 1;
+            if (out + n > (size_t) err)
+                break;  // a \r\n pair cut in two: the \n stays the caller's, the \r out there is harmless
+            out += n;
+        }
+        if (taken == 0)
+            return blocking ? _EINTR : _EAGAIN;
+        return taken;
+    }
     return bufsize;
 }
 
@@ -601,17 +650,25 @@ static int tty_poll(struct fd *fd) {
     struct tty *tty = fd->tty;
     lock(&tty->lock);
     int types = 0;
-    types |= POLL_WRITE; // FIXME now that we have ptys, you can't always write without blocking
     if (tty->hung_up) {
         types |= POLL_READ | POLL_WRITE | POLL_ERR | POLL_HUP;
     } else if (pty_is_half_closed_master(tty)) {
-        types |= POLL_READ | POLL_HUP;
-    } else if (tty->termios.lflags & ICANON_) {
-        if (tty_canon_size(tty) != (size_t) -1)
-            types |= POLL_READ;
+        types |= POLL_READ | POLL_WRITE | POLL_HUP;   // a write fails at once (EIO)
     } else {
-        if (tty->bufsize > 0)
-            types |= POLL_READ;
+        // A pty is writable while its peer's buffer has room (its reader wakes
+        // the writers' pollers when it makes some: tty_read); a terminal
+        // always is. The peer's count is read without its lock: a stale value
+        // costs a poller one more round, never a hang.
+        struct tty *other = tty->driver == &pty_master || tty->driver == &pty_slave ? tty->pty.other : NULL;
+        if (other == NULL || other->bufsize < sizeof(other->buf))
+            types |= POLL_WRITE;
+        if (tty->termios.lflags & ICANON_) {
+            if (tty_canon_size(tty) != (size_t) -1)
+                types |= POLL_READ;
+        } else {
+            if (tty->bufsize > 0)
+                types |= POLL_READ;
+        }
     }
     if (tty->driver == &pty_master && tty->packet_flags != 0)
         types |= POLL_PRI;

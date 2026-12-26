@@ -82,4 +82,14 @@ int netlink_host_snapshot(struct netlink_host_link **links, size_t *n_links,
                           struct netlink_host_addr **addrs, size_t *n_addrs);
 void netlink_host_free(struct netlink_host_link *links, struct netlink_host_addr *addrs);
 
+// The host's IPv4 unicast routes (no neighbours, clones or per-interface
+// copies), as /proc/net/route shows them. Addresses in network byte order.
+struct netlink_host_route4 {
+    uint32_t dst, gw, mask;
+    unsigned ifindex;
+    bool gateway;
+};
+// Newly allocated (free with free()); the count, 0 when the host gives none.
+size_t netlink_host_routes4(struct netlink_host_route4 **out);
+
 #endif
