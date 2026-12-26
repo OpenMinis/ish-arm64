@@ -83,7 +83,12 @@ void task_leave_session(struct task *task) {
     list_remove_safe(&group->session);
     if (group->tty) {
         lock(&ttys_lock);
-        if (list_empty(&pid_get(group->sid)->session)) {
+        // The leader's pid entry is gone once it has been reaped and the
+        // session has no other member (pid_empty): zsh exits, and its
+        // gitstatusd, with the terminal still its controlling one, is reaped
+        // later, the last of the session.
+        struct pid *sid = pid_get(group->sid);
+        if (sid == NULL || list_empty(&sid->session)) {
             lock(&group->tty->lock);
             group->tty->session = 0;
             unlock(&group->tty->lock);

@@ -2,6 +2,7 @@
 #include <string.h>
 #include "kernel/calls.h"
 #include "platform/platform.h"
+#include "kernel/mm.h"
 
 #if __APPLE__
 #include <sys/sysctl.h>
@@ -61,28 +62,43 @@ static uint64_t get_total_ram() {
     return total_ram;
 #endif
 }
+// The memory view (kernel/mm.h): the host's allowance for this process when
+// a feed is installed, host RAM capped at 4GB otherwise.
+uint64_t ish_guest_ram_bytes(void) {
+    uint64_t total = get_total_ram();
+    uint64_t limit = ish_mem_limit_bytes();
+    uint64_t cap = limit != 0 ? 16ULL << 30 : 4ULL << 30;
+    if (limit != 0 && limit < total)
+        total = limit;
+    return total > cap ? cap : total;
+}
+// The live headroom when a feed is installed; the caller's legacy figure
+// otherwise. Never more than the total.
+uint64_t ish_guest_free_bytes(uint64_t legacy_free) {
+    uint64_t total = ish_guest_ram_bytes();
+    uint64_t free = ish_mem_limit_bytes() != 0 ? ish_mem_avail_bytes() : legacy_free;
+    return free > total ? total : free;
+}
+
 static void sysinfo_specific(struct sys_info *info) {
     uint64_t total_ram = get_total_ram();
 #if defined(GUEST_64BIT)
-    // Cap reported RAM to avoid musl/V8 allocating enormous arenas.
-    // Must be consistent with MEMINFO_MAX_RAM in fs/proc/root.c.
-    // Go runtime needs ~1.1GB for page summaries; 4GB gives headroom.
-    #define GUEST_MAX_RAM (4ULL * 1024 * 1024 * 1024)
-    if (total_ram > GUEST_MAX_RAM)
-        total_ram = GUEST_MAX_RAM;
+    total_ram = ish_guest_ram_bytes();
     info->totalram = total_ram;
     info->mem_unit = 1;
 
-    // Report realistic free memory based on anon_page_count.
-    // Without this, freeram=0 makes runtimes think memory is exhausted.
+    // Legacy figure: what the ledger has not charged yet. Without a feed,
+    // freeram=0 made runtimes think memory was exhausted.
+    uint64_t legacy_free;
 #if ANON_MMAP_LIMIT_PAGES > 0
     extern _Atomic long anon_page_count;
     long used_pages = atomic_load(&anon_page_count);
     uint64_t used_bytes = (uint64_t)(used_pages > 0 ? used_pages : 0) * 4096;
-    info->freeram = used_bytes < total_ram ? total_ram - used_bytes : 0;
+    legacy_free = used_bytes < total_ram ? total_ram - used_bytes : 0;
 #else
-    info->freeram = total_ram / 2;  // fallback: report 50% free
+    legacy_free = total_ram / 2;  // fallback: report 50% free
 #endif
+    info->freeram = ish_guest_free_bytes(legacy_free);
 #else
     // For x86, scale down to 32-bit with mem_unit
     if (total_ram > UINT32_MAX) {
@@ -95,6 +111,21 @@ static void sysinfo_specific(struct sys_info *info) {
 #endif
 }
 #elif __linux__
+// The memory view (kernel/mm.h), Linux host: see the Apple/Windows twin above.
+uint64_t ish_guest_ram_bytes(void) {
+    struct sysinfo si;
+    uint64_t total = sysinfo(&si) == 0 ? (uint64_t) si.totalram * si.mem_unit : 0;
+    uint64_t limit = ish_mem_limit_bytes();
+    uint64_t cap = limit != 0 ? 16ULL << 30 : 4ULL << 30;
+    if (limit != 0 && limit < total)
+        total = limit;
+    return total > cap ? cap : total;
+}
+uint64_t ish_guest_free_bytes(uint64_t legacy_free) {
+    uint64_t total = ish_guest_ram_bytes();
+    uint64_t free = ish_mem_limit_bytes() != 0 ? ish_mem_avail_bytes() : legacy_free;
+    return free > total ? total : free;
+}
 static void sysinfo_specific(struct sys_info *info) {
     struct sysinfo host_info;
     sysinfo(&host_info);

@@ -1,3 +1,5 @@
+#include <sched.h>
+#include <stdatomic.h>
 #include <poll.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -40,6 +42,7 @@ struct futex {
     atomic_uint refcount;
     struct mem *mem;
     addr_t addr;
+    unsigned bucket;   // of futex_hash and futex_waiters
     struct list queue;
     struct list chain; // locked by futex_hash_lock
 };
@@ -49,21 +52,93 @@ struct futex_wait {
     struct futex *futex; // will be changed by a requeue
     struct list queue;
     struct task *task;   // owning task (for per-thread futex_pipe wakeup)
+    unsigned stripe;     // the lock of futex's word; a requeue changes it under both stripes
+    // 0 queued; 1 taken off the queue by a waker, its wake on the way
+    // (futex_wake_flush, after the stripe is let go); 2 woken. The waiter
+    // returns, and its frame goes, only at 2.
+    int woken;
 };
 
 #define FUTEX_HASH_BITS 12
 #define FUTEX_HASH_SIZE (1 << FUTEX_HASH_BITS)
-static lock_t futex_lock = LOCK_INITIALIZER;
+// The table is locked in stripes, FUTEX_HASH_SIZE / FUTEX_STRIPES buckets to
+// a lock. One lock for all of it had the 12 rayon workers of a typst compile
+// (2.8 M futex calls in 7 s, each worker sleeping on a word of its own)
+// queue up behind each other: a quarter of the emulator's mutex waits.
+#define FUTEX_STRIPES 64
+// Spinlocks: what they cover is short (a lookup, a queue operation, the
+// writes that wake waiters), and threads that contend for one word (musl's
+// allocator lock under a dozen threads) all come to the same stripe. As
+// mutexes, the losers slept in the kernel: a third of typst's samples were
+// in that wait.
+static _Atomic int futex_stripe_locks[FUTEX_STRIPES];
 static struct list futex_hash[FUTEX_HASH_SIZE];
+// Waits queued on the bucket's words. FUTEX_WAKE reads it before it takes
+// the stripe and leaves when it is 0: most wakes find nobody (a mutex
+// unlock that saw the waiters bit set by a waiter that has since gone, a
+// thread pool's "work may be here" after every job), and with a dozen
+// threads on one word the stripe was what they waited for. A wait counts
+// itself before it reads the word, a wake reads the count after the word
+// was written (a fence on each side): one of them sees the other.
+static _Atomic unsigned futex_waiters[FUTEX_HASH_SIZE];
+
+static inline void futex_slock(unsigned i) {
+    _Atomic int *l = &futex_stripe_locks[i];
+    for (unsigned n = 0;; n++) {
+        if (atomic_load_explicit(l, memory_order_relaxed) == 0 &&
+                atomic_exchange_explicit(l, 1, memory_order_acquire) == 0)
+            return;
+        if (n < 2000) {
+#if defined(__aarch64__)
+            __asm__ volatile("isb" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+            __asm__ volatile("pause" ::: "memory");
+#endif
+        } else {
+            sched_yield();
+        }
+    }
+}
+static inline void futex_sunlock(unsigned i) {
+    atomic_store_explicit(&futex_stripe_locks[i], 0, memory_order_release);
+}
 
 static void __attribute__((constructor)) init_futex_hash() {
     for (int i = 0; i < FUTEX_HASH_SIZE; i++)
         list_init(&futex_hash[i]);
 }
 
+// Mixed before it is split in buckets and stripes: the low bits of a futex
+// word are not random (the workers' words a thread pool pads to cache lines
+// are 128 bytes apart, and all went to one stripe when it was addr % 64).
+static inline uint64_t futex_mix(addr_t addr) {
+    uint64_t h = ((uint64_t) addr >> 2) ^ ((uintptr_t) current->mem >> 4);
+    return h * 0x9E3779B97F4A7C15ull;
+}
+static inline unsigned futex_bucket(addr_t addr) {
+    return (unsigned) (futex_mix(addr) >> (64 - FUTEX_HASH_BITS));
+}
+static inline unsigned futex_stripe(addr_t addr) {
+    return futex_bucket(addr) % FUTEX_STRIPES;
+}
+// Two words at once (requeue, wake_op): in index order, each stripe once.
+static void futex_lock_stripes(unsigned a, unsigned b) {
+    if (a == b) {
+        futex_slock(a);
+        return;
+    }
+    futex_slock(a < b ? a : b);
+    futex_slock(a < b ? b : a);
+}
+static void futex_unlock_stripes(unsigned a, unsigned b) {
+    futex_sunlock(a);
+    if (a != b)
+        futex_sunlock(b);
+}
+
+// Caller holds the stripe of addr.
 static struct futex *futex_get_unlocked(addr_t addr) {
-    int hash = (addr ^ (uintptr_t) current->mem) % FUTEX_HASH_SIZE;
-    struct list *bucket = &futex_hash[hash];
+    struct list *bucket = &futex_hash[futex_bucket(addr)];
     struct futex *futex;
     list_for_each_entry(bucket, futex, chain) {
         if (futex->addr == addr && futex->mem == current->mem) {
@@ -73,13 +148,12 @@ static struct futex *futex_get_unlocked(addr_t addr) {
     }
 
     futex = malloc(sizeof(struct futex));
-    if (futex == NULL) {
-        unlock(&futex_lock);
+    if (futex == NULL)
         return NULL;
-    }
     futex->refcount = 1;
     futex->mem = current->mem;
     futex->addr = addr;
+    futex->bucket = futex_bucket(addr);
     list_init(&futex->queue);
     list_add(bucket, &futex->chain);
     return futex;
@@ -88,10 +162,10 @@ static struct futex *futex_get_unlocked(addr_t addr) {
 // Returns the futex for the current process at the given addr, and locks it
 // Unlocked variant is available for times when you need to get two futexes at once
 static struct futex *futex_get(addr_t addr) {
-    lock(&futex_lock);
+    futex_slock(futex_stripe(addr));
     struct futex *futex = futex_get_unlocked(addr);
     if (futex == NULL)
-        unlock(&futex_lock);
+        futex_sunlock(futex_stripe(addr));
     return futex;
 }
 
@@ -106,8 +180,9 @@ static void futex_put_unlocked(struct futex *futex) {
 // Must be called on the result of futex_get when you're done with it
 // Also has an unlocked version, for releasing the result of futex_get_unlocked
 static void futex_put(struct futex *futex) {
+    unsigned stripe = futex_stripe(futex->addr);   // before the put frees it
     futex_put_unlocked(futex);
-    unlock(&futex_lock);
+    futex_sunlock(stripe);
 }
 
 static int futex_load(struct futex *futex, dword_t *out) {
@@ -183,6 +258,7 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
     }
     int err = 0;
     dword_t tmp;
+    atomic_fetch_add_explicit(&futex_waiters[futex->bucket], 1, memory_order_seq_cst);
     if (futex_load(futex, &tmp))
         err = _EFAULT;
     else if (tmp != val)
@@ -191,6 +267,7 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
         // Lazily create per-thread futex pipe (reused across all futex_wait calls)
 #ifdef _WIN32
         if (current->futex_wake == NULL && (current->futex_wake = px_wake_new()) == NULL) {
+            atomic_fetch_sub_explicit(&futex_waiters[futex->bucket], 1, memory_order_seq_cst);
             futex_put(futex);
             return _ENOMEM;
         }
@@ -198,6 +275,7 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
 #else
         if (current->futex_pipe[0] == -1) {
             if (pipe(current->futex_pipe) < 0) {
+                atomic_fetch_sub_explicit(&futex_waiters[futex->bucket], 1, memory_order_seq_cst);
                 futex_put(futex);
                 return _ENOMEM;
             }
@@ -212,10 +290,12 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
         wait.cond = COND_INITIALIZER;
         wait.futex = futex;
         wait.task = current;
+        wait.stripe = futex_stripe(uaddr);
+        wait.woken = 0;
 
         // Stay in queue so futex_wakelike can find us and write to our pipe
         list_add_tail(&futex->queue, &wait.queue);
-        unlock(&futex_lock);
+        futex_sunlock(wait.stripe);
 
         // Calculate deadline for timed waits
         int64_t deadline_ns = 0; // 0 = infinite
@@ -366,13 +446,36 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
         }
         current->blocking = false;
 
-        // Remove from queue (pipe stays open for reuse)
-        lock(&futex_lock);
-        list_remove_safe(&wait.queue);
+        // Remove from queue (pipe stays open for reuse). A requeue may have
+        // moved the wait to another word, under both words' stripes: lock
+        // the stripe the wait names and make sure it still names it.
+        unsigned stripe;
+        for (;;) {
+            stripe = __atomic_load_n(&wait.stripe, __ATOMIC_ACQUIRE);
+            futex_slock(stripe);
+            if (__atomic_load_n(&wait.stripe, __ATOMIC_ACQUIRE) == stripe)
+                break;
+            futex_sunlock(stripe);
+        }
+        if (!list_null(&wait.queue)) {   // not taken off by a wake: still counted
+            list_remove(&wait.queue);
+            atomic_fetch_sub_explicit(&futex_waiters[wait.futex->bucket], 1, memory_order_seq_cst);
+        }
         futex_put_unlocked(wait.futex);
-        unlock(&futex_lock);
+        futex_sunlock(stripe);
+        // a waker that took us off the queue is still to write our pipe
+        for (unsigned n = 0; __atomic_load_n(&wait.woken, __ATOMIC_ACQUIRE) == 1; n++) {
+            if (n < 2000) {
+#if defined(__aarch64__)
+                __asm__ volatile("isb" ::: "memory");
+#endif
+            } else {
+                sched_yield();
+            }
+        }
         goto futex_wait_done;
     }
+    atomic_fetch_sub_explicit(&futex_waiters[futex->bucket], 1, memory_order_seq_cst);
     futex_put(futex);
 futex_wait_done:
     futex_dbg_set(current->pid, 0, 0);
@@ -380,31 +483,71 @@ futex_wait_done:
     return err;
 }
 
-// Wake up to `max` waiters on the given futex. Caller must hold futex_lock.
+// Wake via per-thread pipe write — the waiter is blocked on poll(futex_pipe[0])
+static void futex_wake_one(struct futex_wait *wait) {
+#ifdef _WIN32
+    if (wait->task->futex_wake != NULL)
+        px_wake_set(wait->task->futex_wake);
+#else
+    if (wait->task->futex_pipe[1] != -1) {
+        char c = 1;
+        write(wait->task->futex_pipe[1], &c, 1);
+    }
+#endif
+}
+
+// The waiters taken off a queue whose wake (a system call each) is still to
+// be done, once the stripe is let go: with a dozen threads on one word, the
+// writes were most of what the others waited for.
+#define FUTEX_WAKE_BATCH 64
+static __thread struct futex_wait *futex_pending[FUTEX_WAKE_BATCH];
+static __thread unsigned futex_npending;
+
+static void futex_wake_flush(void) {
+    for (unsigned i = 0; i < futex_npending; i++) {
+        struct futex_wait *wait = futex_pending[i];
+        futex_wake_one(wait);
+        __atomic_store_n(&wait->woken, 2, __ATOMIC_RELEASE);   // the waiter may go now
+    }
+    futex_npending = 0;
+}
+
+// Takes up to `max` waiters off the given futex's queue, to be woken by
+// futex_wake_flush() once the caller has let the stripe go. Caller must hold
+// its stripe.
 static unsigned futex_wake_queue(struct futex *futex, dword_t max) {
     struct futex_wait *wait, *tmp;
     unsigned woken = 0;
     list_for_each_entry_safe(&futex->queue, wait, tmp, queue) {
         if (woken >= max)
             break;
-        // Wake via per-thread pipe write — waiter is blocked on poll(futex_pipe[0])
-#ifdef _WIN32
-        if (wait->task->futex_wake != NULL)
-            px_wake_set(wait->task->futex_wake);
-#else
-        if (wait->task->futex_pipe[1] != -1) {
-            char c = 1;
-            write(wait->task->futex_pipe[1], &c, 1);
-        }
-#endif
         list_remove(&wait->queue);
+        atomic_fetch_sub_explicit(&futex_waiters[futex->bucket], 1, memory_order_seq_cst);
+        if (futex_npending < FUTEX_WAKE_BATCH) {
+            __atomic_store_n(&wait->woken, 1, __ATOMIC_RELEASE);
+            futex_pending[futex_npending++] = wait;
+        } else {
+            futex_wake_one(wait);
+            __atomic_store_n(&wait->woken, 2, __ATOMIC_RELEASE);
+        }
         woken++;
     }
     return woken;
 }
 
 static int futex_wakelike(int op, addr_t uaddr, dword_t wake_max, dword_t requeue_max, addr_t requeue_addr) {
-    struct futex *futex = futex_get(uaddr);
+    if (op == FUTEX_WAKE_) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);   // after the guest's write of the word
+        if (atomic_load_explicit(&futex_waiters[futex_bucket(uaddr)], memory_order_seq_cst) == 0)
+            return 0;
+    }
+    unsigned s1 = futex_stripe(uaddr), s2 = op == FUTEX_REQUEUE_ ? futex_stripe(requeue_addr) : s1;
+    futex_lock_stripes(s1, s2);
+    struct futex *futex = futex_get_unlocked(uaddr);
+    if (futex == NULL) {
+        futex_unlock_stripes(s1, s2);
+        return _ENOMEM;
+    }
 
     unsigned woken = futex_wake_queue(futex, wake_max);
     if (uaddr == futex_watch_addr()) {
@@ -416,25 +559,35 @@ static int futex_wakelike(int op, addr_t uaddr, dword_t wake_max, dword_t requeu
 
     if (op == FUTEX_REQUEUE_) {
         struct futex *futex2 = futex_get_unlocked(requeue_addr);
-        struct futex_wait *wait, *tmp;
-        unsigned requeued = 0;
-        list_for_each_entry_safe(&futex->queue, wait, tmp, queue) {
-            if (requeued >= requeue_max)
-                break;
-            // sketchy as hell
-            list_remove(&wait->queue);
-            list_add_tail(&futex2->queue, &wait->queue);
-            assert(futex->refcount > 1); // should be true because this function keeps a reference
-            futex->refcount--;
-            futex2->refcount++;
-            wait->futex = futex2;
-            requeued++;
+        if (futex2 != NULL) {
+            struct futex_wait *wait, *tmp;
+            unsigned requeued = 0;
+            list_for_each_entry_safe(&futex->queue, wait, tmp, queue) {
+                if (requeued >= requeue_max)
+                    break;
+                // sketchy as hell
+                // The destination's count goes up first: a FUTEX_WAKE there reads it
+                // without the stripe (futex_wakelike) and would pass a waiter already
+                // on the queue by, to sleep on until its safety poll.
+                atomic_fetch_add_explicit(&futex_waiters[futex2->bucket], 1, memory_order_seq_cst);
+                list_remove(&wait->queue);
+                list_add_tail(&futex2->queue, &wait->queue);
+                atomic_fetch_sub_explicit(&futex_waiters[futex->bucket], 1, memory_order_seq_cst);
+                assert(futex->refcount > 1); // should be true because this function keeps a reference
+                futex->refcount--;
+                futex2->refcount++;
+                wait->futex = futex2;
+                __atomic_store_n(&wait->stripe, s2, __ATOMIC_RELEASE);
+                requeued++;
+            }
+            futex_put_unlocked(futex2);
+            woken += requeued;
         }
-        futex_put_unlocked(futex2);
-        woken += requeued;
     }
 
-    futex_put(futex);
+    futex_put_unlocked(futex);
+    futex_unlock_stripes(s1, s2);
+    futex_wake_flush();
     return woken;
 }
 
@@ -446,39 +599,53 @@ int futex_wake(addr_t uaddr, dword_t wake_max) {
 // Returns total woken+requeued, or _EAGAIN on mismatch, or _EFAULT on bad addr.
 static int futex_cmp_requeue(addr_t uaddr, dword_t wake_max, dword_t requeue_max,
                              addr_t requeue_addr, dword_t expected) {
-    struct futex *futex = futex_get(uaddr);
-    if (futex == NULL)
+    unsigned s1 = futex_stripe(uaddr), s2 = futex_stripe(requeue_addr);
+    futex_lock_stripes(s1, s2);
+    struct futex *futex = futex_get_unlocked(uaddr);
+    if (futex == NULL) {
+        futex_unlock_stripes(s1, s2);
         return _ENOMEM;
-
-    dword_t cur;
-    if (futex_load(futex, &cur)) {
-        futex_put(futex);
-        return _EFAULT;
     }
-    if (cur != expected) {
-        futex_put(futex);
-        return _EAGAIN;
+
+    int err = 0;
+    dword_t cur;
+    if (futex_load(futex, &cur))
+        err = _EFAULT;
+    else if (cur != expected)
+        err = _EAGAIN;
+    if (err != 0) {
+        futex_put_unlocked(futex);
+        futex_unlock_stripes(s1, s2);
+        return err;
     }
 
     unsigned woken = futex_wake_queue(futex, wake_max);
-
-    struct futex *futex2 = futex_get_unlocked(requeue_addr);
-    struct futex_wait *wait, *tmp;
     unsigned requeued = 0;
-    list_for_each_entry_safe(&futex->queue, wait, tmp, queue) {
-        if (requeued >= requeue_max)
-            break;
-        list_remove(&wait->queue);
-        list_add_tail(&futex2->queue, &wait->queue);
-        assert(futex->refcount > 1);
-        futex->refcount--;
-        futex2->refcount++;
-        wait->futex = futex2;
-        requeued++;
+    struct futex *futex2 = futex_get_unlocked(requeue_addr);
+    if (futex2 != NULL) {
+        struct futex_wait *wait, *tmp;
+        list_for_each_entry_safe(&futex->queue, wait, tmp, queue) {
+            if (requeued >= requeue_max)
+                break;
+            // The destination's count goes up first: a FUTEX_WAKE there reads it
+            // without the stripe (futex_wakelike) and would pass a waiter already
+            // on the queue by, to sleep on until its safety poll.
+            atomic_fetch_add_explicit(&futex_waiters[futex2->bucket], 1, memory_order_seq_cst);
+            list_remove(&wait->queue);
+            list_add_tail(&futex2->queue, &wait->queue);
+            atomic_fetch_sub_explicit(&futex_waiters[futex->bucket], 1, memory_order_seq_cst);
+            assert(futex->refcount > 1);
+            futex->refcount--;
+            futex2->refcount++;
+            wait->futex = futex2;
+            __atomic_store_n(&wait->stripe, s2, __ATOMIC_RELEASE);
+            requeued++;
+        }
+        futex_put_unlocked(futex2);
     }
-    futex_put_unlocked(futex2);
 
-    futex_put(futex);
+    futex_put_unlocked(futex);
+    futex_unlock_stripes(s1, s2);
     return woken + requeued;
 }
 
@@ -544,10 +711,11 @@ static int futex_wake_op(addr_t uaddr, dword_t wake_max1, addr_t uaddr2,
         default: return _ENOSYS;
     }
 
-    // Wake waiters on both queues. Acquire both futexes under futex_lock.
-    lock(&futex_lock);
+    // Wake waiters on both queues, under both words' stripes.
+    unsigned s1 = futex_stripe(uaddr), s2 = cmp_true ? futex_stripe(uaddr2) : s1;
+    futex_lock_stripes(s1, s2);
     struct futex *f1 = futex_get_unlocked(uaddr);
-    if (f1 == NULL) { unlock(&futex_lock); return _ENOMEM; }
+    if (f1 == NULL) { futex_unlock_stripes(s1, s2); return _ENOMEM; }
     unsigned total = futex_wake_queue(f1, wake_max1);
     if (cmp_true) {
         struct futex *f2 = futex_get_unlocked(uaddr2);
@@ -557,7 +725,7 @@ static int futex_wake_op(addr_t uaddr, dword_t wake_max1, addr_t uaddr2,
         }
     }
     futex_put_unlocked(f1);
-    unlock(&futex_lock);
+    futex_unlock_stripes(s1, s2);
     return total;
 }
 
@@ -571,7 +739,7 @@ static int futex_wake_op(addr_t uaddr, dword_t wake_max1, addr_t uaddr2,
 // unlock in between makes the wait return at once, and a woken waiter
 // retries the acquire rather than being handed the lock.
 
-// Is anyone queued on uaddr? Called with futex_lock held.
+// Is anyone queued on uaddr? Called with the stripe of uaddr held.
 static bool futex_pi_has_waiters(addr_t uaddr) {
     struct futex *f = futex_get_unlocked(uaddr);
     if (f == NULL)
@@ -585,7 +753,8 @@ static bool futex_pi_has_waiters(addr_t uaddr) {
 // word (FUTEX_WAITERS now set in it) if someone else owns it.
 static int futex_pi_try(addr_t uaddr, bool set_waiters, dword_t *seen) {
     dword_t tid = current->pid & FUTEX_TID_MASK_;
-    lock(&futex_lock);
+    unsigned stripe = futex_stripe(uaddr);
+    futex_slock(stripe);
     read_wrlock(&current->mem->lock);
     uint32_t *ptr = mem_ptr(current->mem, uaddr, MEM_WRITE);
     int err;
@@ -623,7 +792,7 @@ static int futex_pi_try(addr_t uaddr, bool set_waiters, dword_t *seen) {
     }
 out:
     read_wrunlock(&current->mem->lock);
-    unlock(&futex_lock);
+    futex_sunlock(stripe);
     return err;
 }
 
@@ -658,24 +827,25 @@ static int futex_lock_pi(addr_t uaddr, struct timespec *deadline, bool realtime)
 
 static int futex_unlock_pi(addr_t uaddr) {
     dword_t tid = current->pid & FUTEX_TID_MASK_;
-    lock(&futex_lock);
+    unsigned stripe = futex_stripe(uaddr);
+    futex_slock(stripe);
     read_wrlock(&current->mem->lock);
     uint32_t *ptr = mem_ptr(current->mem, uaddr, MEM_WRITE);
     if (ptr == NULL) {
         read_wrunlock(&current->mem->lock);
-        unlock(&futex_lock);
+        futex_sunlock(stripe);
         return _EFAULT;
     }
     uint32_t old = __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
     if ((old & FUTEX_TID_MASK_) != tid) {
         read_wrunlock(&current->mem->lock);
-        unlock(&futex_lock);
+        futex_sunlock(stripe);
         return _EPERM;
     }
     struct futex *f = futex_get_unlocked(uaddr);
     if (f == NULL) {
         read_wrunlock(&current->mem->lock);
-        unlock(&futex_lock);
+        futex_sunlock(stripe);
         return _ENOMEM;
     }
     // Waiters still queued after the one woken keep FUTEX_WAITERS set, so
@@ -685,11 +855,19 @@ static int futex_unlock_pi(addr_t uaddr) {
     __atomic_store_n(ptr, list_empty(&f->queue) ? 0 : FUTEX_WAITERS_, __ATOMIC_SEQ_CST);
     futex_put_unlocked(f);
     read_wrunlock(&current->mem->lock);
-    unlock(&futex_lock);
+    futex_sunlock(stripe);
     return 0;
 }
 
+static dword_t sys_futex_(addr_t uaddr, dword_t op, dword_t val, addr_t timeout_or_val2, addr_t uaddr2, dword_t val3);
+
 dword_t sys_futex(addr_t uaddr, dword_t op, dword_t val, addr_t timeout_or_val2, addr_t uaddr2, dword_t val3) {
+    dword_t res = sys_futex_(uaddr, op, val, timeout_or_val2, uaddr2, val3);
+    futex_wake_flush();   // whatever the operation took off a queue
+    return res;
+}
+
+static dword_t sys_futex_(addr_t uaddr, dword_t op, dword_t val, addr_t timeout_or_val2, addr_t uaddr2, dword_t val3) {
     if (!(op & FUTEX_PRIVATE_FLAG_)) {
         STRACE("!FUTEX_PRIVATE ");
     }

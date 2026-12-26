@@ -72,8 +72,39 @@ struct mmu {
         uint64_t start, pages;
     } log[MMU_LOG];
 #endif
+    int tlbs_spin;   // mmu_tlbs_lock(); tlbs_lock above is no longer used
 #endif
 };
+
+#ifdef GUEST_64BIT
+#include <sched.h>
+// The list of TLBs attached to this address space (tlb_attach(),
+// mmu_tlbs_stale(), the pokes). Its critical sections are a list operation
+// or a walk of a dozen entries, and every syscall's entry and exit took the
+// lock once each: as a pthread mutex, contention put threads to sleep in the
+// kernel, and half of the mutex waits of a 12-thread typst compile were
+// here. A spin lock keeps them on the CPU for the few ns it takes.
+static inline void mmu_tlbs_lock(struct mmu *mmu) {
+    while (__atomic_exchange_n(&mmu->tlbs_spin, 1, __ATOMIC_ACQUIRE)) {
+        unsigned spins = 0;
+        while (__atomic_load_n(&mmu->tlbs_spin, __ATOMIC_RELAXED)) {
+            if (++spins >= 2000) {
+                sched_yield();
+                spins = 0;
+            } else {
+#if defined(__aarch64__)
+                __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+                __asm__ volatile("pause" ::: "memory");
+#endif
+            }
+        }
+    }
+}
+static inline void mmu_tlbs_unlock(struct mmu *mmu) {
+    __atomic_store_n(&mmu->tlbs_spin, 0, __ATOMIC_RELEASE);
+}
+#endif
 #if defined(GUEST_ARM64) && ISH_OPT
 void sba_populate(struct mmu *mmu, addr_t addr);
 #endif

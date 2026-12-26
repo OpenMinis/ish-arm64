@@ -416,6 +416,7 @@ static int inotify_ioctl(struct fd *fd, int UNUSED(cmd), void *arg) {
 }
 
 static struct fd_ops inotify_ops = {
+    .kind = "inotify",
     .read = inotify_read,
     .poll = inotify_poll,
     .ioctl_size = inotify_ioctl_size,

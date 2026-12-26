@@ -77,6 +77,7 @@ struct task *task_create_(struct task *parent) {
     if (parent != NULL)
         *task = *parent;
     task->thread_running = false;
+    task->io_rchar = task->io_wchar = task->io_syscr = task->io_syscw = 0;
 #ifdef _WIN32
     // The parent is inside fork(); the child is not (state_dump.c).
     task->sc_active = false;
@@ -467,6 +468,9 @@ static void *task_thread_first(void *v) {
     current = f.task;
     task_thread_runs();
     update_thread_name();
+#if ISH_MAC_OPT
+    pmu_thread_init();   // the first task's thread counts too (ISH_PMU)
+#endif
 #ifdef _WIN32
     px_prof_register();
 #endif

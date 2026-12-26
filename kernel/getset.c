@@ -241,3 +241,17 @@ int_t sys_personality(dword_t persona) {
 
     return current->group->personality;
 }
+
+// There is no fsuid/fsgid of its own here: a process's file accesses carry
+// its euid/egid. The calls answer as Linux's do, with the previous value, so
+// procps (top, ps) and the like go on instead of seeing ENOSYS.
+uid_t_ sys_setfsuid(uid_t_ uid) {
+    STRACE("setfsuid(%d)", uid);
+    (void) uid;
+    return current->euid;
+}
+uid_t_ sys_setfsgid(uid_t_ gid) {
+    STRACE("setfsgid(%d)", gid);
+    (void) gid;
+    return current->egid;
+}

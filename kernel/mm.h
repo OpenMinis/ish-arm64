@@ -138,6 +138,21 @@ bool ish_footprint_mode(void);
 bool ish_mem_commit_ok(uint64_t bytes);
 #endif
 
+// [memory view] What the guest is told it has. Once a host feed is installed
+// (the iOS app, the CLI governor) the total is the host's live allowance for
+// this process, capped at 16GB (half the 32GB SBA window), and the free figure
+// is the live headroom; without a feed (tests) it stays the legacy view, host
+// RAM capped at 4GB. Node's heap flag (exec.c) follows the same number, so a
+// 24GB Mac gives V8 its usual 4GB and a 2GB iPhone allowance the 512MB it had.
+uint64_t ish_mem_limit_bytes(void);   // 0 until a feed is installed
+uint64_t ish_mem_avail_bytes(void);   // 0 until a feed is installed
+uint64_t ish_guest_ram_bytes(void);
+uint64_t ish_guest_free_bytes(uint64_t legacy_free);
+// A sampler the kernel may run itself when the feed has gone stale: the CLI
+// installs its tick here, so a sampler thread starved by host load is re-run
+// on demand instead of turning every allocation into ENOMEM.
+extern void (*ish_mem_refresh_hook)(void);
+
 // uses mem.lock instead of having a lock of its own
 struct mm {
     atomic_uint refcount;

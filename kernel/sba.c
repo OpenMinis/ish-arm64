@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/mman.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -35,6 +36,68 @@ static inline void hvf_region_free(struct sba_region *r) { (void) r; }
 static inline void hvf_invalidate(struct mem *mem, page_t start, pages_t pages) { (void) mem; (void) start; (void) pages; }
 #endif
 
+// --- alias bookkeeping (struct sba_region synced/open): bits per host page ---
+#define BITS_WORDS ((SBA_SPAN >> SBA_CHUNK_BITS) / 64)
+static _Atomic uint64_t *bits_new(void) {
+    // lazily backed: a bitmap of the whole window costs only what is touched
+    void *p = mmap(NULL, BITS_WORDS * sizeof(uint64_t), PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+static void bits_free(_Atomic uint64_t *b) {
+    if (b)
+        munmap(b, BITS_WORDS * sizeof(uint64_t));
+}
+// [a, b) shadow offsets, host page aligned
+static void bits_set(_Atomic uint64_t *b, uint64_t a, uint64_t e, bool on) {
+    if (b == NULL)
+        return;
+    for (uint64_t i = a >> SBA_CHUNK_BITS, n = e >> SBA_CHUNK_BITS; i < n;) {
+        uint64_t w = i / 64, lo = i % 64, hi = n - w * 64 < 64 ? n - w * 64 : 64;
+        uint64_t mask = (hi == 64 ? ~0ull : (1ull << hi) - 1) & ~((1ull << lo) - 1);
+        if (on)
+            atomic_fetch_or_explicit(&b[w], mask, memory_order_release);
+        else
+            atomic_fetch_and_explicit(&b[w], ~mask, memory_order_release);
+        i = (w + 1) * 64;
+    }
+}
+static bool bits_any(_Atomic uint64_t *b, uint64_t a, uint64_t e) {
+    if (b == NULL)
+        return true;
+    for (uint64_t i = a >> SBA_CHUNK_BITS, n = e >> SBA_CHUNK_BITS; i < n;) {
+        uint64_t w = i / 64, lo = i % 64, hi = n - w * 64 < 64 ? n - w * 64 : 64;
+        uint64_t mask = (hi == 64 ? ~0ull : (1ull << hi) - 1) & ~((1ull << lo) - 1);
+        if (atomic_load_explicit(&b[w], memory_order_acquire) & mask)
+            return true;
+        i = (w + 1) * 64;
+    }
+    return false;
+}
+static bool bits_all(_Atomic uint64_t *b, uint64_t a, uint64_t e) {
+    if (b == NULL)
+        return false;
+    for (uint64_t i = a >> SBA_CHUNK_BITS, n = e >> SBA_CHUNK_BITS; i < n;) {
+        uint64_t w = i / 64, lo = i % 64, hi = n - w * 64 < 64 ? n - w * 64 : 64;
+        uint64_t mask = (hi == 64 ? ~0ull : (1ull << hi) - 1) & ~((1ull << lo) - 1);
+        if ((atomic_load_explicit(&b[w], memory_order_acquire) & mask) != mask)
+            return false;
+        i = (w + 1) * 64;
+    }
+    return true;
+}
+
+// ISH_SBA_BITS=0: remap and close the alias every time, as if the bitmaps
+// were not kept (a diagnostic).
+static bool bits_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("ISH_SBA_BITS");
+        v = e ? atoi(e) != 0 : 1;
+    }
+    return v;
+}
+
 // The alias's protection of [p, p + len).
 static void alias_protect(char *p, uint64_t len, bool read, bool write) {
 #ifdef __APPLE__
@@ -52,7 +115,41 @@ static bool filemap_any(struct sba_region *r, uint64_t a, uint64_t b);
 static void filemap_give_back(struct sba_region *r, uint64_t a, uint64_t b, bool keep);
 #endif
 
+// [a, b) of the window (shadow offsets) gets pages, or the alias shows some:
+// the scrub of the region, when it is recycled (region_scrub()), goes by
+// these marks. Every path that puts memory in the window marks it (zero_range,
+// base_fresh, sba_map_file, fork_copy, and resync/unsync for the alias, which
+// everything that maps or unmaps shadow memory ends with); what native code
+// may write is always a mapped page, so it is marked. Cleared by the scrub
+// alone, when nothing refers to the region any more.
+static void touch(struct sba_region *r, uint64_t a, uint64_t b) {
+    if (b > SBA_SPAN)
+        b = SBA_SPAN;
+    if (a >= b)
+        return;
+    for (uint64_t i = a >> SBA_TOUCH_BITS, n = (b - 1) >> SBA_TOUCH_BITS; i <= n;) {
+        uint64_t w = i / 64, lo = i % 64, hi = n / 64 == w ? n % 64 + 1 : 64;
+        uint64_t mask = (hi == 64 ? ~0ull : (1ull << hi) - 1) & ~((1ull << lo) - 1);
+        __atomic_fetch_or(&r->touched[w], mask, __ATOMIC_RELAXED);
+        i = (w + 1) * 64;
+    }
+}
+
+// The alias's [a, b) (shadow offsets, host pages) shows nothing any more:
+// fresh address space that only faults.
+static bool alias_fresh(struct sba_region *r, uint64_t a, uint64_t b) {
+#ifdef __APPLE__
+    return mmap(r->alias + a, b - a, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED;
+#else
+    alias_protect(r->alias + a, b - a, false, false);   // the hole punched took the pages
+    return true;
+#endif
+}
+
 static void base_fresh(struct sba_region *r, uint64_t a, uint64_t len) {
+    touch(r, a, a + len);
+    // the alias shows the old pages until resync()
+    bits_set(r->synced, a & ~(SBA_CHUNK - 1), (a + len + SBA_CHUNK - 1) & ~(SBA_CHUNK - 1), false);
 #ifdef __linux__
     if (r->fd >= 0) {
         if (filemap_any(r, a, a + len))
@@ -68,12 +165,25 @@ static void base_fresh(struct sba_region *r, uint64_t a, uint64_t len) {
 static int sba_state = -1, fastmem_state = -1;
 static _Atomic uint64_t st_calls, st_ok_rw, st_ok_r, st_unmapped, st_foreign, st_unreadable, st_raced, st_faults;
 
+static _Atomic uint64_t st_scrubs, st_scrub_runs, st_scrub_mb, st_scrub_ns, st_pool_hits, st_pool_misses, st_pool_full;
+static _Atomic uint64_t st_budget_full;
+static _Atomic unsigned regions_live;   // regions holding address space: in use or in the pool
+static unsigned regions_max(void);
+static bool fastmem_on(void);   // below, with sba_on()
+
 void sba_stats(void) {
     fprintf(stderr, "📊 SBA populate: calls %llu, rw %llu, r %llu | unmapped %llu, not shadow %llu, "
             "unreadable %llu, raced %llu | fastmem opens %llu\n", (unsigned long long) st_calls,
             (unsigned long long) st_ok_rw, (unsigned long long) st_ok_r, (unsigned long long) st_unmapped,
             (unsigned long long) st_foreign, (unsigned long long) st_unreadable, (unsigned long long) st_raced,
             (unsigned long long) st_faults);
+    fprintf(stderr, "♻️  SBA pool: regions taken %llu, reserved %llu, scrubbed %llu (%llu runs, %llu MB, %llu us), full %llu\n",
+            (unsigned long long) st_pool_hits, (unsigned long long) st_pool_misses, (unsigned long long) st_scrubs,
+            (unsigned long long) st_scrub_runs, (unsigned long long) st_scrub_mb, (unsigned long long) (st_scrub_ns / 1000),
+            (unsigned long long) st_pool_full);
+    fprintf(stderr, "🧭 SBA budget: %u regions (%s), %u reserved now, %llu processes past it took the TLB path\n",
+            regions_max(), fastmem_on() ? "320GB each" : "32GB each", (unsigned) atomic_load(&regions_live),
+            (unsigned long long) st_budget_full);
 }
 
 // On by default; ISH_SBA=0 turns it off.
@@ -108,40 +218,52 @@ static bool fastmem_on(void) {
 // Show the alias the window's host pages of [a, b) (shadow offsets, rounded
 // out to host pages) again, closed: what it showed may have been replaced.
 static void resync(struct sba_region *r, uint64_t a, uint64_t b) {
+    touch(r, a, b);
     hvf_region_remap(r, a, b);
     if (r->alias == NULL || b <= a)
         return;
     a &= ~(SBA_CHUNK - 1);
     b = (b + SBA_CHUNK - 1) & ~(SBA_CHUNK - 1);
+    bool synced = bits_on() && bits_all(r->synced, a, b), open = !bits_on() || bits_any(r->open, a, b);
+    if (synced && !open)
+        return;   // shows these pages already, closed
 #ifdef __APPLE__
-    mach_vm_address_t t = (mach_vm_address_t) (r->alias + a);
-    vm_prot_t cur, max;
-    if (mach_vm_remap(mach_task_self(), &t, b - a, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
-                      (mach_vm_address_t) (r->base + a), FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS)
-        fprintf(stderr, "SBA: alias remap failed at %#llx\n", (unsigned long long) a);
+    if (!synced) {
+        mach_vm_address_t t = (mach_vm_address_t) (r->alias + a);
+        vm_prot_t cur, max;
+        if (mach_vm_remap(mach_task_self(), &t, b - a, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                          (mach_vm_address_t) (r->base + a), FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS)
+            fprintf(stderr, "SBA: alias remap failed at %#llx\n", (unsigned long long) a);
+        bits_set(r->synced, a, b, true);
+        // the remap left the new mapping closed (VM_PROT_NONE inherited)... not
+        // relied on: closed below as before
+    }
 #endif
     // closed either way: an alias page that is not the window's only ever faults
     alias_protect(r->alias + a, b - a, false, false);
+    bits_set(r->open, a, b, false);
 }
 
 // The alias's host pages of [a, b) let go of what they showed (released
 // shadow memory stays resident while anything maps it); whatever maps them
 // again resyncs them.
 static void unsync(struct sba_region *r, uint64_t a, uint64_t b) {
+    touch(r, a, b);
     hvf_region_remap(r, a, b);
     if (r->alias == NULL || b <= a)
         return;
-#ifdef __APPLE__
-    mmap(r->alias + a, b - a, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
-#else
-    alias_protect(r->alias + a, b - a, false, false);   // the hole punched took the pages
-#endif
+    alias_fresh(r, a, b);
+    bits_set(r->synced, a & ~(SBA_CHUNK - 1), (b + SBA_CHUNK - 1) & ~(SBA_CHUNK - 1), false);
+    bits_set(r->open, a & ~(SBA_CHUNK - 1), (b + SBA_CHUNK - 1) & ~(SBA_CHUNK - 1), false);
 }
 
+// The caller changed what the window's [host, host + len) maps (not just
+// what is in it): the alias shows it again whatever the bookkeeping said.
 void sba_resync_host(struct mem *mem, void *host, size_t len) {
     if (mem->sba == NULL)
         return;
     uint64_t a = (uint64_t) ((char *) host - mem->sba->base);
+    bits_set(mem->sba->synced, a & ~(SBA_CHUNK - 1), (a + len + SBA_CHUNK - 1) & ~(SBA_CHUNK - 1), false);
     resync(mem->sba, a, a + len);
 }
 
@@ -248,6 +370,7 @@ void sba_reset(struct mem *mem, page_t start, pages_t pages) {
 bool sba_map_file(struct mem *mem, void *host, size_t len, int real_fd, off_t off, bool writable) {
     struct sba_region *r = mem->sba;
     uint64_t a = (uint64_t) ((char *) host - r->base);
+    touch(r, a, a + len);
 #ifdef __linux__
     if (r->fd >= 0) {
         if (writable || r->filemap == NULL)
@@ -266,6 +389,8 @@ bool sba_map_file(struct mem *mem, void *host, size_t len, int real_fd, off_t of
     (void) writable;
     if (mmap(host, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, real_fd, off) == MAP_FAILED)
         return false;
+    // the window maps the file now: the alias shows the old pages until resync()
+    bits_set(r->synced, a & ~(SBA_CHUNK - 1), (a + len + SBA_CHUNK - 1) & ~(SBA_CHUNK - 1), false);
     resync(r, a, a + len);
     return true;
 }
@@ -274,7 +399,50 @@ bool sba_map_file(struct mem *mem, void *host, size_t len, int real_fd, off_t of
 #define WINDOW_SPAN (SBA_MAP_ENTRIES + SBA_SPAN + SBA_CHUNK)   // [map][window][one chunk of slack]
 
 static void *reserve(size_t size, int prot) {
+#ifdef __APPLE__
+    // 64TB and up, as the hint says (sba.h SBA_HIGH_HINT); the kernel falls
+    // back to anywhere by itself when nothing fits above it
+    void *p = mmap((void *) SBA_HIGH_HINT, size, prot, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p != MAP_FAILED)
+        return p;
+#endif
     return mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+}
+
+// How many regions may hold address space at once, in use or pooled. Each
+// is 320GB with fastmem (32GB without), address space only, so a few hundred
+// processes alive at the same time -- a build, a test with 300 sleeps --
+// would take all 127TB a macOS process has, and mmap would fail for
+// everyone, libmalloc included. The budget is the largest power of two one
+// reservation gets, about half of the address space (64TB where addresses
+// are 47 bits: 200 fastmem processes; 256GB at 39 bits: 8 windows).
+// Processes past it take the TLB path, as without SBA, until a region is
+// freed. ISH_SBA_MAX=<n> sets the number.
+static unsigned regions_max(void) {
+    static _Atomic int v = -1;
+    int n = atomic_load(&v);
+    if (n >= 0)
+        return (unsigned) n;
+    const char *e = getenv("ISH_SBA_MAX");
+    if (e != NULL && atol(e) >= 0) {
+        n = atol(e) > 1000000 ? 1000000 : (int) atol(e);
+    } else {
+        uint64_t va = 0;
+        for (int bits = 48; bits >= 32; bits--) {
+            // anywhere, not reserve(): a probe of the whole space, not of what is above the hint
+            void *p = mmap(NULL, 1ull << bits, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+            if (p != MAP_FAILED) {
+                munmap(p, 1ull << bits);
+                va = 1ull << bits;
+                break;
+            }
+        }
+        uint64_t per = WINDOW_SPAN + (fastmem_on() ? ALIAS_SPAN : 0);
+        uint64_t count = va / per;
+        n = count > 1000000 ? 1000000 : (int) count;
+    }
+    atomic_store(&v, n);
+    return (unsigned) n;
 }
 
 // fastmem without an alias (no window, or the remap failed): one that only
@@ -334,16 +502,11 @@ static void no_window(struct mem *mem) {
     mem->mmu.sba_xbase = fastmem_on() ? dead_alias : NULL;
 }
 
-void sba_init(struct mem *mem) {
-    mem->sba = NULL;
-    mem->sba_dying = false;
-    mem->sba_keep = false;
-    no_window(mem);
-    if (!sba_on())
-        return;
+// A region of its own for an address space: the window reserved, the alias
+// (fastmem) and the bitmaps with it. NULL (said once) if the host has no
+// room.
+static struct sba_region *region_new(void) {
 #ifdef __linux__
-    if (sysconf(_SC_PAGESIZE) != (long) SBA_CHUNK)
-        return;   // a host page the size sba.h has in mind, or no window
     int fd = -1;
     if (fastmem_on()) {
         fd = (int) syscall(SYS_memfd_create, "ish-sba", 1u /* MFD_CLOEXEC */);
@@ -367,16 +530,16 @@ void sba_init(struct mem *mem) {
         if (fd >= 0)
             close(fd);
 #endif
-        return;
+        return NULL;
     }
-    struct sba_region *r = malloc(sizeof(*r));
+    struct sba_region *r = calloc(1, sizeof(*r));
     if (r == NULL) {
         munmap(p, size);
 #ifdef __linux__
         if (fd >= 0)
             close(fd);
 #endif
-        return;
+        return NULL;
     }
     r->base = p + SBA_MAP_ENTRIES;
     r->alias = NULL;
@@ -384,11 +547,11 @@ void sba_init(struct mem *mem) {
     r->hvf_blk = NULL;
     r->fd = -1;
     r->filemap = NULL;
+    r->synced = r->open = NULL;
 #ifdef __linux__
     // fastmem: the window and the alias, both the memfd
     if (fd >= 0) {
-        void *g = mmap(NULL, SBA_GUARD + SBA_SPAN + SBA_CHUNK + SBA_GUARD, PROT_NONE,
-                       MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        void *g = reserve(ALIAS_SPAN, PROT_NONE);
         void *a = g == MAP_FAILED ? MAP_FAILED : (char *) g + SBA_GUARD;
         if (a != MAP_FAILED && mmap(r->base, SBA_SPAN + SBA_CHUNK, PROT_READ | PROT_WRITE,
                                     MAP_SHARED | MAP_FIXED | MAP_NORESERVE, fd, 0) != MAP_FAILED &&
@@ -412,24 +575,27 @@ void sba_init(struct mem *mem) {
         // Closed address space to begin with: whatever puts memory in the
         // window shows it to the alias (resync()), closed, and pt_map()
         // opens it (sba_open()).
-        void *a = mmap(NULL, SBA_GUARD + SBA_SPAN + SBA_CHUNK + SBA_GUARD, PROT_NONE,
-                       MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        void *a = reserve(ALIAS_SPAN, PROT_NONE);
         if (a != MAP_FAILED)
             r->alias = (char *) a + SBA_GUARD;
     }
 #endif
-    mem->sba = r;
-    mem->mmu.sba_base = r->base;
-    mem->mmu.sba_map = (uint8_t *) p;
-    if (r->alias)
-        mem->mmu.sba_xbase = r->alias;
+    if (r->alias) {
+        r->synced = bits_new();
+        r->open = bits_new();
+    }
+    atomic_fetch_add(&regions_live, 1);
+    return r;
 }
 
 static void region_free(struct sba_region *r) {
     hvf_region_free(r);
+    atomic_fetch_sub(&regions_live, 1);
     munmap(r->base - SBA_MAP_ENTRIES, SBA_MAP_ENTRIES + SBA_SPAN + SBA_CHUNK);
     if (r->alias)
         munmap(r->alias - SBA_GUARD, SBA_GUARD + SBA_SPAN + SBA_CHUNK + SBA_GUARD);
+    bits_free(r->synced);
+    bits_free(r->open);
 #ifdef __linux__
     if (r->fd >= 0)
         close(r->fd);
@@ -439,14 +605,112 @@ static void region_free(struct sba_region *r) {
     free(r);
 }
 
-// Unmapping a region's 64GB of address space takes long enough (more so
-// with the alias, protected a host page at a time) to show in every exit
-// and exec: a thread of its own does it.
+// --- the pool: regions whose address space died, scrubbed, for the next ---
+// Unmapping a region's 320GB of address space and reserving another's were
+// the biggest fixed costs of a fork, an exec and an exit (half the CPU of
+// a loop of them, 0.5ms a process). The pages a region ever got are known
+// (touched): a region put back is made as new there alone -- fresh zero
+// pages in the window, the alias closed, the bookkeeping cleared -- on the
+// reaper thread, and kept for the next address space. ISH_SBA_POOL=<n>
+// sets how many are kept (address space only, resident memory goes with
+// the scrub), 0 recycles none (every region is unmapped as before).
+#define POOL_DEFAULT 8
+#define POOL_MAX 64
+static unsigned pool_max(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("ISH_SBA_POOL");
+        long n = e ? atol(e) : POOL_DEFAULT;
+        v = n < 0 ? 0 : n > POOL_MAX ? POOL_MAX : (int) n;
+    }
+    return (unsigned) v;
+}
+
+// Regions a VM maps (kernel/hvf.c) or a memfd backs (Linux fastmem) are
+// unmapped as before: their pages are tied to more than the window. One
+// without an alias while fastmem is on (its reservation failed) too, so a
+// taker never gets less than a new region would be.
+static bool region_poolable(struct sba_region *r) {
+    if (hvf_on() || r->hvf_blk != NULL || r->fd >= 0 || r->filemap != NULL)
+        return false;
+    return r->alias != NULL || !fastmem_on();
+}
+
+static uint64_t now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t) t.tv_sec * 1000000000ull + (uint64_t) t.tv_nsec;
+}
+
+// A region with runs of touched blocks all over is unmapped whole instead:
+// a scrub costs a few map calls a run, the unmap pays for the pages once.
+#define SCRUB_MAX_RUNS 2048
+
+// The region as new where its marks say so: fresh zero pages in the window
+// (one chunk past each run too: a store that starts in the last page of a
+// mapping may reach the page after it, the window's chunk of slack
+// included), the alias fresh and closed, the synced/open bits and the
+// byte map cleared, the marks cleared. False when a map call failed or
+// there is too much to do: the caller unmaps the region then.
+static bool region_scrub(struct sba_region *r) {
+    uint64_t *t = r->touched;
+    unsigned runs = 0;
+    for (uint64_t w = 0; w < SBA_TOUCH_WORDS; w++) {
+        uint64_t v = t[w], below = w ? t[w - 1] >> 63 : 0;
+        runs += (unsigned) __builtin_popcountll(v & ~((v << 1) | below));   // bits that start a run
+    }
+    if (runs > SCRUB_MAX_RUNS)
+        return false;
+    uint64_t t0 = now_ns(), mb = 0;
+    uint8_t *map = (uint8_t *) (r->base - SBA_MAP_ENTRIES);
+    const uint64_t n = SBA_SPAN >> SBA_TOUCH_BITS;
+    for (uint64_t i = 0; i < n;) {
+        uint64_t w = i / 64, v = t[w] & ~((1ull << (i % 64)) - 1);
+        if (v == 0) {
+            i = (w + 1) * 64;
+            continue;
+        }
+        uint64_t lo = w * 64 + (uint64_t) __builtin_ctzll(v), hi = lo + 1;
+        while (hi < n) {
+            // whole words of marks at once
+            if (hi % 64 == 0 && t[hi / 64] == ~0ull) {
+                hi += 64;
+                continue;
+            }
+            if (!((t[hi / 64] >> (hi % 64)) & 1))
+                break;
+            hi++;
+        }
+        uint64_t a = lo << SBA_TOUCH_BITS, b = hi << SBA_TOUCH_BITS;   // b <= SBA_SPAN
+        if (mmap(r->base + a, b + SBA_CHUNK - a, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+            return false;
+        if (r->alias != NULL && !alias_fresh(r, a, b))
+            return false;
+        bits_set(r->synced, a, b, false);
+        bits_set(r->open, a, b, false);
+        memset(map + (a >> SBA_MAP_BITS), 0, (size_t) ((b - a) >> SBA_MAP_BITS));
+        mb += hi - lo;
+        i = hi;
+    }
+    memset(t, 0, sizeof(r->touched));
+    st_scrubs++;
+    st_scrub_runs += runs;
+    st_scrub_mb += mb;
+    st_scrub_ns += now_ns() - t0;
+    return true;
+}
+
+// Unmapping a region's address space takes long enough (more so with the
+// alias, protected a host page at a time) to show in every exit and exec,
+// and so does a scrub: a thread of its own does either.
 static pthread_mutex_t reap_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t reap_cond = PTHREAD_COND_INITIALIZER;
 static struct sba_region *reap_list[64];
 static unsigned reap_n;
 static bool reaper_started;
+static struct sba_region *pool[POOL_MAX];   // scrubbed, as new
+static unsigned pool_n;
 
 static void *reaper(void *arg) {
     (void) arg;
@@ -455,11 +719,73 @@ static void *reaper(void *arg) {
         while (reap_n == 0)
             pthread_cond_wait(&reap_cond, &reap_lock);
         struct sba_region *r = reap_list[--reap_n];
+        bool keep = pool_n < pool_max() && region_poolable(r);
         pthread_mutex_unlock(&reap_lock);
-        region_free(r);
+        if (keep && region_scrub(r)) {
+            pthread_mutex_lock(&reap_lock);
+            if (pool_n < pool_max()) {
+                pool[pool_n++] = r;
+                r = NULL;
+            } else {
+                st_pool_full++;
+            }
+            pthread_mutex_unlock(&reap_lock);
+        }
+        if (r != NULL)
+            region_free(r);
         pthread_mutex_lock(&reap_lock);
     }
     return NULL;
+}
+
+// A scrubbed region from the pool, or NULL.
+static struct sba_region *pool_take(void) {
+    if (pool_max() == 0)
+        return NULL;
+    pthread_mutex_lock(&reap_lock);
+    struct sba_region *r = pool_n > 0 ? pool[--pool_n] : NULL;
+    pthread_mutex_unlock(&reap_lock);
+    if (r != NULL) {
+        st_pool_hits++;
+        r->refs = 1;
+    } else {
+        st_pool_misses++;
+    }
+    return r;
+}
+
+void sba_init(struct mem *mem) {
+    mem->sba = NULL;
+    mem->sba_dying = false;
+    mem->sba_keep = false;
+    no_window(mem);
+    if (!sba_on())
+        return;
+#ifdef __linux__
+    if (sysconf(_SC_PAGESIZE) != (long) SBA_CHUNK)
+        return;   // a host page the size sba.h has in mind, or no window
+#endif
+    struct sba_region *r = pool_take();
+    if (r == NULL) {
+        if (atomic_load(&regions_live) >= regions_max()) {
+            // the budget (regions_max()): this process goes without, as if
+            // ISH_SBA=0, and gets a region when one is freed and it execs
+            st_budget_full++;
+            static atomic_flag said = ATOMIC_FLAG_INIT;
+            if (!atomic_flag_test_and_set(&said))
+                fprintf(stderr, "⚠️  SBA: %u regions hold the address space budget: processes past them take the TLB path (slowest) until some exit\n",
+                        regions_max());
+            return;
+        }
+        r = region_new();
+    }
+    if (r == NULL)
+        return;
+    mem->sba = r;
+    mem->mmu.sba_base = r->base;
+    mem->mmu.sba_map = (uint8_t *) (r->base - SBA_MAP_ENTRIES);
+    if (r->alias)
+        mem->mmu.sba_xbase = r->alias;
 }
 
 void sba_region_put(struct sba_region *r) {
@@ -490,12 +816,28 @@ void sba_destroy(struct mem *mem) {
     mem->sba = NULL;
 }
 
+// A run of whole chunks this long or shorter is zeroed in place and, when
+// it is unmapped, kept: the mmap calls of fresh pages (and of the alias
+// letting go of them) are worth more than writing or holding a few pages.
+// A process's small mappings come and go at the same few addresses (a
+// malloc arena, a thread's stack). ISH_SBA_SMALL=<KB> moves the limit, 0
+// turns it off.
+static uint64_t sba_small(void) {
+    static int64_t v = -1;
+    if (v < 0) {
+        const char *e = getenv("ISH_SBA_SMALL");
+        v = e ? atoll(e) << 10 : 64 << 10;
+    }
+    return (uint64_t) v;
+}
+
 // Fresh zero pages for the whole chunks of [a, b) (shadow offsets), zeroes
 // written into the partial ones.
 static void zero_range(struct sba_region *r, uint64_t a, uint64_t b) {
     char *base = r->base;
+    touch(r, a, b);
     uint64_t lo = (a + SBA_CHUNK - 1) & ~(SBA_CHUNK - 1), hi = b & ~(SBA_CHUNK - 1);
-    if (lo >= hi) {
+    if (lo >= hi || hi - lo <= sba_small()) {
         memset(base + a, 0, b - a);
     } else {
         memset(base + a, 0, lo - a);
@@ -556,8 +898,14 @@ void sba_release(struct mem *mem, page_t start, pages_t pages) {
         uint64_t busy = n == (page_t) (lim >> PAGE_BITS) ? lim :
                         ((uint64_t) n << PAGE_BITS) & ~(uint64_t) (SBA_CHUNK - 1);
         if (busy > c) {
-            base_fresh(mem->sba, c, busy - c);
-            unsync(mem->sba, c, busy);
+            if (busy - c <= sba_small()) {
+                // kept (zeroed when mapped again); the alias's pages were
+                // closed by sba_invalidate() and still are the window's
+                hvf_region_remap(mem->sba, c, busy);
+            } else {
+                base_fresh(mem->sba, c, busy - c);
+                unsync(mem->sba, c, busy);
+            }
         }
         c = busy + SBA_CHUNK;
     }
@@ -592,7 +940,10 @@ void sba_invalidate(struct mem *mem, page_t start, pages_t pages) {
     if (mem->sba->alias) {
         a &= ~(SBA_CHUNK - 1);
         b = (b + SBA_CHUNK - 1) & ~(SBA_CHUNK - 1);
-        alias_protect(mem->sba->alias + a, b - a, false, false);
+        if (!bits_on() || bits_any(mem->sba->open, a, b)) {
+            alias_protect(mem->sba->alias + a, b - a, false, false);
+            bits_set(mem->sba->open, a, b, false);
+        }
     }
 }
 
@@ -637,6 +988,7 @@ static void fork_copy(struct sba_fork *f) {
         return;
     char *s = f->src->sba->base + f->run_lo, *d = f->dst->sba->base + f->run_lo;
     size_t len = f->run_hi - f->run_lo;
+    touch(f->dst->sba, f->run_lo, f->run_hi);
 #ifdef __APPLE__
     // A copy-on-write mapping of the parent's pages. mach_vm_copy() copies
     // them outright when the alias (fastmem) shares them.
@@ -763,12 +1115,13 @@ void sba_fork_finish(struct sba_fork *f) {
 // read-locked.
 static uint8_t page_rights(struct mem *mem, page_t p) {
     struct pt_entry *e = mem_pt(mem, p);
-    if (e == NULL) {
+    struct data *d = pt_data(e);   // once: pt_unmap_fast() may be taking it out
+    if (d == NULL) {
         st_unmapped++;
         return 0;
     }
-    if (e->data->sba != mem->sba ||
-            (char *) e->data->data + e->offset != mem->mmu.sba_base + ((uint64_t) p << PAGE_BITS)) {
+    if (d->sba != mem->sba ||
+            (char *) d->data + e->offset != mem->mmu.sba_base + ((uint64_t) p << PAGE_BITS)) {
         st_foreign++;
         return 0;
     }
@@ -837,8 +1190,10 @@ void sba_open(struct mem *mem, page_t start, pages_t pages) {
         uint8_t v = c < b ? chunk_rights(mem, c) : 0xff;
         if (v == rv)
             continue;
-        if (rv)
+        if (rv) {
+            bits_set(r->open, run, c, true);   // before the protect: never open and unmarked
             alias_protect(r->alias + run, c - run, true, rv & SBA_W);
+        }
         run = c;
         rv = v;
     }
@@ -863,6 +1218,7 @@ int sba_fault(struct mem *mem, uint64_t addr, bool write) {
         lo -= SBA_CHUNK;
     for (int i = 0; i < FASTMEM_RUN && hi < SBA_SPAN && chunk_rights(mem, hi) == v; i++)
         hi += SBA_CHUNK;
+    bits_set(r->open, lo, hi, true);   // before the protect: never open and unmarked
 #ifdef __APPLE__
     vm_prot_t prot = v & SBA_W ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ;
     if (mach_vm_protect(mach_task_self(), (mach_vm_address_t) (r->alias + lo), hi - lo, FALSE, prot) != KERN_SUCCESS)

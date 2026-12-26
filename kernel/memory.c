@@ -295,13 +295,16 @@ static bool fm_eager(void) {
 
 static void mem_poke_readers(void *arg) {
     struct mmu *mmu = &((struct mem *) arg)->mmu;
-    lock(&mmu->tlbs_lock);
+    mmu_tlbs_lock(mmu);
     struct tlb *tlb;
     list_for_each_entry(&mmu->tlbs, tlb, tlbs_link) {
-        if (tlb->frame != NULL && tlb->frame->cpu.poked_ptr != NULL)
-            cpu_poke(&tlb->frame->cpu);
+        if (__atomic_load_n(&tlb->attached, __ATOMIC_ACQUIRE) == NULL)
+            continue;   // in a system call: holds no read lock
+        struct fiber_frame *frame = __atomic_load_n(&tlb->frame, __ATOMIC_ACQUIRE);   // once: tlb_refresh() frees it
+        if (frame != NULL && frame->cpu.poked_ptr != NULL)
+            cpu_poke(&frame->cpu);
     }
-    unlock(&mmu->tlbs_lock);
+    mmu_tlbs_unlock(mmu);
     // (threads in a hypervisor VM don't hold the lock while the guest runs)
 }
 
@@ -329,9 +332,16 @@ void mem_init(struct mem *mem) {
     }
 #endif
     lock_init(&mem->mmu.tlbs_lock);
+    mem->mmu.tlbs_spin = 0;
     list_init(&mem->mmu.tlbs);
     wrlock_init(&mem->lock);
     lock_init(&mem->cow_lock);
+    lock_init(&mem->map_lock);
+    mem->retired = NULL;
+    mem->retired_n = mem->retired_cap = 0;
+    mem->resident = mem->resident_peak = 0;
+    mem->hint_redirects = 0;
+    mem->resident_shared = 0;
 #if ISH_SBA
     sba_init(mem);
 #endif
@@ -344,11 +354,15 @@ void mem_init(struct mem *mem) {
     // stop and let go, and they wait for it before they take it again
     // (task_run_current): else it waits until it happens to find no reader,
     // which with a dozen threads can be never.
-    // (Apple hosts: the readers hold back by themselves, read_wrlock_behind_writer.)
-#if !defined(__APPLE__)
+    // Apple hosts used to leave this out: a thread in a native loop came
+    // back to the run loop by itself every 1024 cycles and held back there
+    // (read_wrlock_behind_writer). With fastmem the native code polls its
+    // poll page instead of counting (asbestos/guest-arm64/jit.c, poll_on),
+    // so a loop never comes back until something pokes it: Julia's threads
+    // spinning on a runtime mutex kept the lock from the mprotect of the
+    // thread that held that mutex, and all of them hung for good.
     mem->lock.writer_waits = mem_poke_readers;
     mem->lock.writer_waits_arg = mem;
-#endif
 }
 
 int pt_map_lazy(struct mem *mem, page_t start, pages_t pages, unsigned flags) {
@@ -358,10 +372,59 @@ int pt_map_lazy(struct mem *mem, page_t start, pages_t pages, unsigned flags) {
     res->start = start;
     res->pages = pages;
     res->flags = flags | P_ANONYMOUS;
+    res->data = NULL;
+    res->offset = 0;
     res->next = mem->reservations;
     mem->reservations = res;
     mem_changed_range(mem, start, pages);
     return 0;
+}
+
+int pt_map_lazy_data(struct mem *mem, page_t start, pages_t pages, unsigned flags, struct data *data, size_t offset) {
+    struct mem_reservation *res = malloc(sizeof(struct mem_reservation));
+    if (res == NULL)
+        return _ENOMEM;
+    // what was there goes, as pt_map would have had it (MAP_FIXED)
+    if (!pt_is_hole(mem, start, pages))
+        pt_unmap_always(mem, start, pages);
+    res->start = start;
+    res->pages = pages;
+    res->flags = flags & ~P_ANONYMOUS;
+    res->data = data;
+    res->offset = offset;
+    data->refcount++;
+    res->next = mem->reservations;
+    mem->reservations = res;
+    mem_changed_range(mem, start, pages);
+    return 0;
+}
+
+// Entries for a run of pages of a lazy file mapping around page: up to
+// LAZY_FILE_CLUSTER of them, aligned, within the reservation and up to the
+// first page that has one. mem->lock held for writing.
+static int reservation_file_materialize(struct mem *mem, struct mem_reservation *res, page_t page) {
+    page_t from = page & ~(page_t) (LAZY_FILE_CLUSTER - 1);
+    if (from < res->start)
+        from = res->start;
+    page_t to = from + LAZY_FILE_CLUSTER;
+    if (to > res->start + res->pages)
+        to = res->start + res->pages;
+    while (from < page && mem_pt(mem, from) != NULL)
+        from++;
+    page_t end = page + 1;
+    while (end < to && mem_pt(mem, end) == NULL)
+        end++;
+    return pt_map_data(mem, from, end - from, res->data, res->offset + ((size_t) (from - res->start) << PAGE_BITS), res->flags);
+}
+
+static void reservations_free(struct mem *mem) {
+    while (mem->reservations) {
+        struct mem_reservation *r = mem->reservations;
+        mem->reservations = r->next;
+        if (r->data != NULL)
+            data_release(r->data);
+        free(r);
+    }
 }
 
 // Recursively free page table nodes at given level
@@ -381,6 +444,8 @@ static void pt_node_free(void *node, int level) {
 }
 
 void mem_destroy(struct mem *mem) {
+    extern void aio_release_mem(struct mem *mem);
+    aio_release_mem(mem);
     // [T-ish-mm-diag] Entry state of the lock we are about to take, unlock
     // and destroy; val != 0 here means someone still holds it (see §10).
     if (ish_verbose_trace_enabled)
@@ -388,6 +453,8 @@ void mem_destroy(struct mem *mem) {
            current ? current->pid : -1, (void *) mem,
            (unsigned long long) MM_OF_MEM(mem)->seq, mem->lock.val, mem->lock.pid);
     write_wrlock(&mem->lock);
+    mem_retired_release(mem);
+    mem->dying = true;   // asbestos_free() drops every block at once (pt_unmap_always)
 #if ISH_SBA
     mem->sba_dying = true;   // no point giving pages of the shadow back one by one
 #endif
@@ -398,11 +465,7 @@ void mem_destroy(struct mem *mem) {
 #ifdef FASTMEM
     fm_destroying = false;
 #endif
-    while (mem->reservations) {
-        struct mem_reservation *r = mem->reservations;
-        mem->reservations = r->next;
-        free(r);
-    }
+    reservations_free(mem);
     // [T-ish-mm-double-destroy-crash] Null out after free so a racing
     // second cleanup path can't dereference a stale pointer.
     asbestos_free(mem->mmu.asbestos);
@@ -418,6 +481,12 @@ void mem_destroy(struct mem *mem) {
 #endif
     pt_node_free(mem->pgdir, 0);
     mem->pgdir = NULL;
+    free(mem->retired);
+    mem->retired = NULL;
+    mem->retired_n = mem->retired_cap = 0;
+    mem->resident = mem->resident_peak = 0;
+    mem->hint_redirects = 0;
+    mem->resident_shared = 0;
 #if ISH_HVF
     hvf_mm_destroy(mem);
 #endif
@@ -429,24 +498,34 @@ void mem_destroy(struct mem *mem) {
 }
 
 // Navigate 4-level page table to find L3 entry, creating intermediate nodes as needed
+// The page table is read by threads that hold the lock as readers (a TLB
+// miss, sba_populate) while a mapping of a hole may be made under the read
+// lock too (kernel/mmap.c mmap_fast): a node is linked, and an entry's data
+// set, after what they hold is written (release), and read before it
+// (acquire). Everything else that changes the table has the write lock.
 static struct pt_entry *mem_pt_new(struct mem *mem, page_t page) {
     struct pt_node *l0 = mem->pgdir;
     int i0 = PT_INDEX(page, 0);
     struct pt_node *l1 = l0->children[i0];
     if (l1 == NULL) {
-        l1 = l0->children[i0] = calloc(1, sizeof(struct pt_node));
+        l1 = calloc(1, sizeof(struct pt_node));
+        __atomic_store_n(&l0->children[i0], (void *) l1, __ATOMIC_RELEASE);
         mem->pgdir_used++;
     }
 
     int i1 = PT_INDEX(page, 1);
     struct pt_node *l2 = l1->children[i1];
-    if (l2 == NULL)
-        l2 = l1->children[i1] = calloc(1, sizeof(struct pt_node));
+    if (l2 == NULL) {
+        l2 = calloc(1, sizeof(struct pt_node));
+        __atomic_store_n(&l1->children[i1], (void *) l2, __ATOMIC_RELEASE);
+    }
 
     int i2 = PT_INDEX(page, 2);
     struct pt_entry *l3 = l2->children[i2];
-    if (l3 == NULL)
-        l3 = l2->children[i2] = calloc(PT_ENTRIES, sizeof(struct pt_entry));
+    if (l3 == NULL) {
+        l3 = calloc(PT_ENTRIES, sizeof(struct pt_entry));
+        __atomic_store_n(&l2->children[i2], (void *) l3, __ATOMIC_RELEASE);
+    }
 
     int i3 = PT_INDEX(page, 3);
     return &l3[i3];
@@ -456,24 +535,42 @@ struct pt_entry *mem_pt(struct mem *mem, page_t page) {
     struct pt_node *l0 = mem->pgdir;
     if (l0 == NULL) return NULL;
 
-    struct pt_node *l1 = l0->children[PT_INDEX(page, 0)];
+    struct pt_node *l1 = __atomic_load_n(&l0->children[PT_INDEX(page, 0)], __ATOMIC_ACQUIRE);
     if (l1 == NULL) return NULL;
 
-    struct pt_node *l2 = l1->children[PT_INDEX(page, 1)];
+    struct pt_node *l2 = __atomic_load_n(&l1->children[PT_INDEX(page, 1)], __ATOMIC_ACQUIRE);
     if (l2 == NULL) return NULL;
 
-    struct pt_entry *l3 = l2->children[PT_INDEX(page, 2)];
+    struct pt_entry *l3 = __atomic_load_n(&l2->children[PT_INDEX(page, 2)], __ATOMIC_ACQUIRE);
     if (l3 == NULL) return NULL;
 
     struct pt_entry *entry = &l3[PT_INDEX(page, 3)];
-    if (entry->data == NULL) return NULL;
+    if (__atomic_load_n(&entry->data, __ATOMIC_ACQUIRE) == NULL) return NULL;
     return entry;
+}
+
+// Every write that puts a page in a pt_entry or takes it out adjusts the L2
+// node's count for the L3 table (struct pt_node.used).
+static void pt_used_adjust(struct mem *mem, page_t page, int delta, unsigned flags) {
+    struct pt_node *l1 = mem->pgdir->children[PT_INDEX(page, 0)];
+    struct pt_node *l2 = l1->children[PT_INDEX(page, 1)];
+    l2->used[PT_INDEX(page, 2)] += delta;
+    // VmRSS / ru_maxrss (the mappers under the read lock are serialized by
+    // map_lock, the rest by the write lock; getrusage reads it from anywhere)
+    uint64_t now = __atomic_add_fetch(&mem->resident, (uint64_t) (int64_t) delta, __ATOMIC_RELAXED);
+    if (delta > 0 && now > __atomic_load_n(&mem->resident_peak, __ATOMIC_RELAXED))
+        __atomic_store_n(&mem->resident_peak, now, __ATOMIC_RELAXED);
+    if (flags & P_SHARED)
+        __atomic_add_fetch(&mem->resident_shared, (uint64_t) (int64_t) delta, __ATOMIC_RELAXED);
 }
 
 static void mem_pt_del(struct mem *mem, page_t page) {
     struct pt_entry *entry = mem_pt(mem, page);
-    if (entry != NULL)
-        entry->data = NULL;
+    if (entry != NULL) {
+        unsigned flags = entry->flags;
+        __atomic_store_n(&entry->data, NULL, __ATOMIC_RELEASE);
+        pt_used_adjust(mem, page, -1, flags);
+    }
 }
 
 // Skip over large unallocated regions efficiently by checking intermediate levels
@@ -524,20 +621,22 @@ static bool hole_overlaps_reservation(struct mem *mem, page_t start, pages_t siz
     return false;
 }
 
-static page_t pt_find_hole_from(struct mem *mem, pages_t size, page_t start) {
+// Scan downward from 'start' to 'floor' (exclusive), skipping unallocated
+// page table subtrees for efficiency (L0 covers 2^27 pages, L1 2^18, L2 2^9).
+static page_t pt_find_hole_between(struct mem *mem, pages_t size, page_t start, page_t floor) {
     struct pt_node *l0 = mem->pgdir;
     page_t hole_end = 0;
     bool in_hole = false;
 
     page_t page = start;
-    while (page > MMAP_HOLE_END) {
+    while (page > floor) {
         // Fast-skip unallocated L0 subtrees
         int i0 = PT_INDEX(page, 0);
         struct pt_node *l1 = l0 ? l0->children[i0] : NULL;
         if (l1 == NULL) {
             page_t l0_base = (page_t)i0 << (PT_BITS * 3);
             if (!in_hole) { in_hole = true; hole_end = page + 1; }
-            page_t effective_base = (l0_base > MMAP_HOLE_END) ? l0_base : MMAP_HOLE_END + 1;
+            page_t effective_base = (l0_base > floor) ? l0_base : floor + 1;
             if (in_hole && hole_end - effective_base >= size)
                 return hole_end - size;
             if (l0_base == 0) break;
@@ -551,7 +650,7 @@ static page_t pt_find_hole_from(struct mem *mem, pages_t size, page_t start) {
         if (l2 == NULL) {
             page_t l1_base = ((page_t)i0 << (PT_BITS * 3)) | ((page_t)i1 << (PT_BITS * 2));
             if (!in_hole) { in_hole = true; hole_end = page + 1; }
-            page_t effective_base = (l1_base > MMAP_HOLE_END) ? l1_base : MMAP_HOLE_END + 1;
+            page_t effective_base = (l1_base > floor) ? l1_base : floor + 1;
             if (in_hole && hole_end - effective_base >= size)
                 return hole_end - size;
             if (l1_base == 0) break;
@@ -565,7 +664,7 @@ static page_t pt_find_hole_from(struct mem *mem, pages_t size, page_t start) {
         if (l3 == NULL) {
             page_t l2_base = ((page_t)i0 << (PT_BITS * 3)) | ((page_t)i1 << (PT_BITS * 2)) | ((page_t)i2 << PT_BITS);
             if (!in_hole) { in_hole = true; hole_end = page + 1; }
-            page_t effective_base = (l2_base > MMAP_HOLE_END) ? l2_base : MMAP_HOLE_END + 1;
+            page_t effective_base = (l2_base > floor) ? l2_base : floor + 1;
             if (in_hole && hole_end - effective_base >= size)
                 return hole_end - size;
             if (l2_base == 0) break;
@@ -573,18 +672,37 @@ static page_t pt_find_hole_from(struct mem *mem, pages_t size, page_t start) {
             continue;
         }
 
-        // L3 exists — check individual pages
-        if (mem_pt(mem, page) != NULL) {
+        // L3 exists. Every entry in use (node's 4GB of small V8 mappings are
+        // mostly such tables, and mem_pt() on each page of them was 9% of its
+        // run): skip it whole.
+        if (l2->used[i2] >= PT_ENTRIES) {
+            page_t l2_base = ((page_t)i0 << (PT_BITS * 3)) | ((page_t)i1 << (PT_BITS * 2)) | ((page_t)i2 << PT_BITS);
             in_hole = false;
-        } else {
-            if (!in_hole) { in_hole = true; hole_end = page + 1; }
-            if (hole_end - page >= size)
-                return page;
+            if (l2_base == 0) break;
+            page = l2_base - 1;
+            continue;
         }
-        if (page == 0) break;
-        page--;
+        // Otherwise its entries, directly, down to its base or the floor.
+        int i3 = PT_INDEX(page, 3);
+        while (i3 >= 0 && page > floor) {
+            if (l3[i3].data != NULL) {
+                in_hole = false;
+            } else {
+                if (!in_hole) { in_hole = true; hole_end = page + 1; }
+                if (hole_end - page >= size)
+                    return page;
+            }
+            if (page == 0)
+                return BAD_PAGE;
+            page--;
+            i3--;
+        }
     }
     return BAD_PAGE;
+}
+
+static page_t pt_find_hole_from(struct mem *mem, pages_t size, page_t start) {
+    return pt_find_hole_between(mem, size, start, MMAP_HOLE_END);
 }
 
 // Scan upward in the high address space (above 4GB) for large allocations
@@ -621,6 +739,29 @@ static page_t pt_find_hole_high(struct mem *mem, pages_t size) {
                 return hole_start;
             page = subtree_end;
             continue;
+        }
+        // A subtree with page tables in it is not full. Look inside it, top
+        // down, at page granularity. Skipping it whole gave every mapping
+        // that arrived once the low 4GB were used up a 512GB subtree of its
+        // own: cc1 on a 3MB parser.c (a 4GB heap in 1MB mallocs) got 512 of
+        // them and then ENOMEM with the address space all but empty.
+        if (l1 != NULL) {
+            page_t floor = (l0_base > 0x100000 ? l0_base : 0x100000) - 1;
+            page_t from = subtree_end - 1;
+            for (int attempt = 0; attempt < 10 && from > floor; attempt++) {
+                page_t result = pt_find_hole_between(mem, size, from, floor);
+                if (result == BAD_PAGE)
+                    break;
+                struct mem_reservation *r;
+                for (r = mem->reservations; r; r = r->next)
+                    if (r->start < result + size && r->start + r->pages > result)
+                        break;
+                if (r == NULL)
+                    return result;
+                if (r->start <= floor + 1)
+                    break;
+                from = r->start - 1;
+            }
         }
         // Something is mapped/reserved here — reset the running hole and skip.
         hole_size = 0;
@@ -772,12 +913,15 @@ void mem_init(struct mem *mem) {
 }
 
 void mem_destroy(struct mem *mem) {
+    extern void aio_release_mem(struct mem *mem);
+    aio_release_mem(mem);
     // [T-ish-mm-diag] See the ARM64 variant above.
     if (ish_verbose_trace_enabled)
     printk("[iSH][MEM-DESTROY] pid=%d mem=%p seq=%llu rwlock_val=%d holder_pid=%d\n",
            current ? current->pid : -1, (void *) mem,
            (unsigned long long) MM_OF_MEM(mem)->seq, mem->lock.val, mem->lock.pid);
     write_wrlock(&mem->lock);
+    mem->dying = true;   // asbestos_free() drops every block at once (pt_unmap_always)
 #ifdef FASTMEM
     fm_destroying = true;   // px_fm_release empties the window at once
 #endif
@@ -794,11 +938,7 @@ void mem_destroy(struct mem *mem) {
     // turns the race into a safe no-op instead of a segfault.
     asbestos_free(mem->mmu.asbestos);
     mem->mmu.asbestos = NULL;
-    while (mem->reservations) {
-        struct mem_reservation *r = mem->reservations;
-        mem->reservations = r->next;
-        free(r);
-    }
+    reservations_free(mem);
     for (int i = 0; i < MEM_PGDIR_SIZE; i++) {
         if (mem->pgdir[i] != NULL)
             free(mem->pgdir[i]);
@@ -825,7 +965,7 @@ struct pt_entry *mem_pt(struct mem *mem, page_t page) {
     if (pgdir == NULL)
         return NULL;
     struct pt_entry *entry = &pgdir[PGDIR_BOTTOM(page)];
-    if (entry->data == NULL)
+    if (pt_data(entry) == NULL)   // acquire: pt_map_data() publishes the entry with its data last
         return NULL;
     return entry;
 }
@@ -920,6 +1060,8 @@ void mem_remove_reservations(struct mem *mem, page_t start, pages_t pages) {
         }
         if (r->start >= start && r_end <= u_end) {
             *pp = r->next;
+            if (r->data != NULL)
+                data_release(r->data);
             free(r);
             continue;
         }
@@ -929,6 +1071,10 @@ void mem_remove_reservations(struct mem *mem, page_t start, pages_t pages) {
                 tail->start = u_end;
                 tail->pages = r_end - u_end;
                 tail->flags = r->flags;
+                tail->data = r->data;
+                tail->offset = r->offset + ((size_t) (u_end - r->start) << PAGE_BITS);
+                if (tail->data != NULL)
+                    tail->data->refcount++;
                 tail->next = r->next;
                 r->pages = start - r->start;
                 r->next = tail;
@@ -939,6 +1085,7 @@ void mem_remove_reservations(struct mem *mem, page_t start, pages_t pages) {
         if (r->start < start) {
             r->pages = start - r->start;
         } else {
+            r->offset += (size_t) (u_end - r->start) << PAGE_BITS;
             r->start = u_end;
             r->pages = r_end - u_end;
         }
@@ -984,25 +1131,35 @@ int pt_map(struct mem *mem, page_t start, pages_t pages, void *memory, size_t of
 #if ISH_SBA
     assert((uintptr_t) memory % real_page_size == 0 || memory == vdso_data ||
            (mem->sba && (char *) memory >= mem->sba->base && (char *) memory < mem->sba->base + SBA_SPAN));
-    sba_invalidate(mem, start, pages);
 #else
     assert((uintptr_t) memory % real_page_size == 0 || memory == vdso_data);
 #endif
 
-    struct data *data = malloc(sizeof(struct data));
+    struct data *data = data_new(memory, pages * PAGE_SIZE + offset);
     if (data == NULL)
         return _ENOMEM;
+#if LEAK_DEBUG
+    data->pid = current ? current->pid : 0;
+    data->dest = start << PAGE_BITS;
+#endif
+    return pt_map_data(mem, start, pages, data, offset, flags);
+}
+
+struct data *data_new(void *memory, size_t size) {
+    struct data *data = malloc(sizeof(struct data));
+    if (data == NULL)
+        return NULL;
     *data = (struct data) {
         .data = memory,
-        .size = pages * PAGE_SIZE + offset,
-
-#if LEAK_DEBUG
-        .pid = current ? current->pid : 0,
-        .dest = start << PAGE_BITS,
-#endif
+        .size = size,
     };
+    return data;
+}
 
+int pt_map_data(struct mem *mem, page_t start, pages_t pages, struct data *data, size_t offset, unsigned flags) {
+    void *memory = data->data;
 #if ISH_SBA
+    sba_invalidate(mem, start, pages);
     mem->sba_keep = true;
 #endif
     pt_unmap_mapped(mem, start, pages);
@@ -1022,10 +1179,13 @@ int pt_map(struct mem *mem, page_t start, pages_t pages, void *memory, size_t of
     for (page_t page = start; page < start + pages; page++) {
         data->refcount++;
         struct pt_entry *pt = mem_pt_new(mem, page);
-        pt->data = data;
+        if (pt->data == NULL)
+            pt_used_adjust(mem, page, 1, flags);
+        else if ((pt->flags ^ flags) & P_SHARED)   // replaced in place with the other kind
+            __atomic_add_fetch(&mem->resident_shared, (flags & P_SHARED) ? 1 : (uint64_t) -1, __ATOMIC_RELAXED);
         pt->offset = ((page - start) << PAGE_BITS) + offset;
         pt->flags = flags;
-
+        __atomic_store_n(&pt->data, data, __ATOMIC_RELEASE);   // last: the entry is in use from here (mem_pt)
     }
 #if ISH_SBA
     mem->sba_keep = false;
@@ -1044,6 +1204,50 @@ int pt_unmap(struct mem *mem, page_t start, pages_t pages) {
         if (mem_pt(mem, page) == NULL)
             return -1;
     return pt_unmap_always(mem, start, pages);
+}
+
+static bool data_frees_host(struct data *data) {
+#if ISH_SBA
+    if (data->sba)
+        return false;
+#endif
+#ifdef FASTMEM
+    return data->data != vdso_data && !data->window;
+#else
+    return data->data != vdso_data;
+#endif
+}
+
+// Frees the data object and what it holds (its last reference is gone).
+static void data_free(struct data *data) {
+#if ISH_HVF
+    hvf_data_free(data);
+#endif
+    // vdso wasn't allocated with mmap, it's just in our data segment
+#if ISH_SBA
+    if (data->sba) {
+        sba_region_put(data->sba);   // its pages: sba_release() in pt_unmap_always
+    } else
+#endif
+    if (data_frees_host(data)) {
+#ifdef FASTMEM
+        px_vm_forget_host(data->data, data->size);   // a VM may have it mapped
+#endif
+        munmap(data->data, data->size);
+    }
+    if (data->fd != NULL)
+        fd_close(data->fd);
+#ifdef FASTMEM
+    if (data->lazy_fd != NULL)
+        fd_close(data->lazy_fd);
+#endif
+    free(data);
+}
+
+void data_release(struct data *data) {
+    if (--data->refcount != 0)
+        return;
+    data_free(data);
 }
 
 int pt_unmap_always(struct mem *mem, page_t start, pages_t pages) {
@@ -1082,14 +1286,19 @@ int pt_unmap_always(struct mem *mem, page_t start, pages_t pages) {
         if (pt == NULL)
             continue;
 
+        // The address space is going away (mem_destroy): asbestos_free()
+        // drops every block in one sweep, pulling each out of its lists here
+        // first was a fifth of a short-lived process's time.
+        if (!mem->dying) {
 #if ISH_OPT && defined(GUEST_ARM64)
-        // Only pages blocks were compiled from are P_CODE, and every such
-        // page is. Looking at the others walked a page-hash bucket holding
-        // the blocks of every page congruent to it: node's 128MB munmaps
-        // spent 9% of its startup there.
-        if (pt->flags & P_CODE)
+            // Only pages blocks were compiled from are P_CODE, and every such
+            // page is. Looking at the others walked a page-hash bucket holding
+            // the blocks of every page congruent to it: node's 128MB munmaps
+            // spent 9% of its startup there.
+            if (pt->flags & P_CODE)
 #endif
-        asbestos_invalidate_page(mem->mmu.asbestos, page);
+            asbestos_invalidate_page(mem->mmu.asbestos, page);
+        }
         struct data *data = pt->data;
 #ifdef FASTMEM
         // (a page kept elsewhere may have a read-only copy in the window, for
@@ -1132,34 +1341,9 @@ int pt_unmap_always(struct mem *mem, page_t start, pages_t pages) {
 #endif
         mem_pt_del(mem, page);
         unmapped++;
-        if (--data->refcount == 0) {
-#if ISH_HVF
-            hvf_data_free(data);
-#endif
-            // vdso wasn't allocated with mmap, it's just in our data segment
-#if ISH_SBA
-            if (data->sba) {
-                sba_region_put(data->sba);   // its pages: sba_release() below
-            } else
-#endif
-#ifdef FASTMEM
-            if (data->data != vdso_data && !data->window) {
-                px_vm_forget_host(data->data, data->size);   // a VM may have it mapped
-#else
-            if (data->data != vdso_data) {
-#endif
-                munmap(data->data, data->size);
-                host_frees++;
-            }
-            if (data->fd != NULL) {
-                fd_close(data->fd);
-            }
-#ifdef FASTMEM
-            if (data->lazy_fd != NULL)
-                fd_close(data->lazy_fd);
-#endif
-            free(data);
-        }
+        if (data->refcount == 1 && data_frees_host(data))
+            host_frees++;
+        data_release(data);
     }
     ish_diag_add(DIAG_UNMAP_PAGES, unmapped);
     ish_diag_add(DIAG_UNMAP_HOST_FREES, host_frees);
@@ -1179,6 +1363,87 @@ int pt_unmap_always(struct mem *mem, page_t start, pages_t pages) {
     mem_changed_range(mem, start, pages);
     return 0;
 }
+
+void mem_retired_release(struct mem *mem) {
+    for (unsigned i = 0; i < mem->retired_n; i++)
+        data_free(mem->retired[i]);   // pt_unmap_fast() took the last reference
+    mem->retired_n = 0;
+}
+
+#if ISH_SBA
+#define MEM_RETIRED_MAX 4096
+// [T-ish-mmap-no-stop] Unmaps private anonymous pages of the shadow without
+// stopping the threads that run guest code (pt_unmap_always, under the write
+// lock, is the way for everything else; see kernel/mmap.c mmap_fast). Called
+// with the read lock and map_lock. What such a thread holds is made to miss:
+// its TLB is marked stale (the inline lookups miss from then on), the shadow
+// map cleared and the alias closed (sba_invalidate); one that looked an entry
+// up just before finds its data object where it was, as those go to
+// mem->retired until the next change under the write lock frees them
+// (mem_retired_release). The shadow's host pages stay where they are (fresh
+// zeros at most, sba_release), so a thread still using one, which only a
+// program that uses memory it unmapped does, finds memory there.
+// 1 when it is not for this path: anything in the range that is not such a
+// page, a reservation there, compiled code, pages shared with a fork.
+int pt_unmap_fast(struct mem *mem, page_t start, pages_t pages) {
+    if (mem->sba == NULL || mem->dying || mem->sba_dying || pages == 0 || pages > 0x1000 ||
+            mem->retired_n + pages > MEM_RETIRED_MAX)
+        return 1;
+#if ISH_HVF
+    if (mem->hvf != NULL)   // a hypervisor VM's page tables (kernel/hvf.c)
+        return 1;
+#endif
+    if (((uint64_t) start + pages) << PAGE_BITS > SBA_SPAN)
+        return 1;
+    // (P_CODE: mmu_mark_code_page() sets it under map_lock as well, so a
+    // page a block is being compiled from is seen here or finds no page)
+    for (page_t page = start; page < start + pages; page++) {
+        struct pt_entry *pt = mem_pt(mem, page);
+        if (pt == NULL || !(pt->flags & P_ANONYMOUS) || (pt->flags & (P_SHARED | P_COW | P_CODE)) ||
+                pt->data->sba != mem->sba || pt->data->fd != NULL ||
+                (char *) pt->data->data + pt->offset != mem->sba->base + ((uint64_t) page << PAGE_BITS))
+            return 1;
+    }
+    if (reservations_overlap(mem, start, pages))
+        return 1;
+    if (mem->retired_cap < mem->retired_n + pages) {
+        unsigned cap = mem->retired_cap ? mem->retired_cap * 2 : 64;
+        while (cap < mem->retired_n + pages)
+            cap *= 2;
+        struct data **r = realloc(mem->retired, cap * sizeof(*r));
+        if (r == NULL)
+            return 1;
+        mem->retired = r;
+        mem->retired_cap = cap;
+    }
+    if (start + pages - 1 > mem->mmap_hint)
+        mem->mmap_hint = start + pages - 1;
+    for (page_t page = start; page < start + pages; page++) {
+        struct pt_entry *pt = mem_pt(mem, page);
+        struct data *data = pt->data;
+#if ANON_MMAP_LIMIT_PAGES > 0
+        if (anon_page_is_charged(pt->flags))
+            atomic_fetch_sub(&anon_page_count, 1);
+#endif
+        mem_pt_del(mem, page);
+        if (atomic_fetch_sub(&data->refcount, 1) == 1)
+            mem->retired[mem->retired_n++] = data;   // the last reference: freed by mem_retired_release()
+    }
+    // the change count before the map: sba_populate() takes back what it
+    // set if the count moved while it looked
+    mem_changed_range(mem, start, pages);
+    sba_invalidate(mem, start, pages);
+    sba_release(mem, start, pages);
+    ish_diag_add(DIAG_UNMAP_CALLS, 1);
+    ish_diag_add(DIAG_UNMAP_PAGES, pages);
+    return 0;
+}
+#else
+int pt_unmap_fast(struct mem *mem, page_t start, pages_t pages) {
+    (void) mem; (void) start; (void) pages;
+    return 1;
+}
+#endif
 
 // [T-ish-cluster-hitrate] Every anonymous host allocation, and the guest pages
 // it backs, regardless of which path asked for it. Without this the cluster
@@ -1450,22 +1715,23 @@ enum discard_kind { DISCARD_NONE, DISCARD_SBA, DISCARD_WINDOW, DISCARD_HOST };
 static enum discard_kind discard_kind(struct mem *mem, struct pt_entry *pt) {
     // private anonymous memory only; a page with compiled code takes the
     // memset way, whose store invalidates its blocks
-    if (pt == NULL || pt->data == NULL || !(pt->flags & P_ANONYMOUS) ||
+    struct data *data = pt_data(pt);
+    if (pt == NULL || data == NULL || !(pt->flags & P_ANONYMOUS) ||
             (pt->flags & (P_SHARED | P_COW | P_CODE)) || !(pt->flags & P_RWX))
         return DISCARD_NONE;
 #if ISH_SBA
-    if (pt->data->sba != NULL)
-        return pt->data->sba == mem->sba ? DISCARD_SBA : DISCARD_NONE;
+    if (data->sba != NULL)
+        return data->sba == mem->sba ? DISCARD_SBA : DISCARD_NONE;
 #endif
 #ifdef FASTMEM
-    if (pt->data->window)
+    if (data->window)
         return DISCARD_WINDOW;
 #endif
     (void) mem;
 #ifdef _WIN32
     return DISCARD_NONE;   // px mmap can't put fresh pages inside an allocation
 #else
-    return pt->data->data == vdso_data ? DISCARD_NONE : DISCARD_HOST;
+    return data->data == vdso_data ? DISCARD_NONE : DISCARD_HOST;
 #endif
 }
 
@@ -1550,9 +1816,9 @@ int pt_map_nothing(struct mem *mem, page_t start, pages_t pages, unsigned flags)
     struct sba_region *sba = NULL;
     void *memory = host_prot != PROT_NONE ? sba_anon(mem, start, pages, &sba) : NULL;
     if (memory == NULL)
-        memory = mmap(NULL, map_size, host_prot, MAP_PRIVATE | MAP_ANONYMOUS, 0, 0);
+        memory = sba_host_anon(map_size, host_prot);
 #else
-    void *memory = mmap(NULL, map_size, host_prot, MAP_PRIVATE | MAP_ANONYMOUS, 0, 0);
+    void *memory = sba_host_anon(map_size, host_prot);
 #endif
     if (memory == MAP_FAILED)
         return _ENOMEM;
@@ -1753,6 +2019,48 @@ _Atomic uint64_t st_wx_clears = 0;
 // need to invalidate its blocks on the first store.
 #define P_META_FLAGS (P_ANONYMOUS | P_GROWSDOWN | P_COW | P_SHARED | P_CODE | P_LAZY)
 
+// Splits the lazy file reservation holding page, if any, so that one starts
+// at page (mem->lock held for writing).
+static void reservation_split_at(struct mem *mem, page_t page) {
+    struct mem_reservation *r = mem_find_reservation(mem, page);
+    if (r == NULL || r->data == NULL || r->start == page)
+        return;
+    struct mem_reservation *tail = malloc(sizeof(struct mem_reservation));
+    if (tail == NULL)
+        return;
+    *tail = *r;
+    tail->start = page;
+    tail->pages = r->start + r->pages - page;
+    tail->offset = r->offset + ((size_t) (page - r->start) << PAGE_BITS);
+    tail->data->refcount++;
+    r->pages = page - r->start;
+    tail->next = r->next;
+    r->next = tail;
+}
+
+// mprotect over lazy file reservations: their pages stay lazy, the flags
+// their entries will get change. The host mapping's protection follows,
+// as pt_set_flags does for a page (and fails as Linux does, EACCES, for
+// writing to a file opened to read).
+static int reservations_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
+    reservation_split_at(mem, start);
+    reservation_split_at(mem, start + pages);
+    for (struct mem_reservation *r = mem->reservations; r != NULL; r = r->next) {
+        if (r->data == NULL || r->start < start || r->start + r->pages > start + pages)
+            continue;
+        if ((flags & ~r->flags) & (P_READ | P_WRITE)) {
+            uintptr_t at = (uintptr_t) r->data->data + r->offset;
+            uintptr_t from = at & ~(uintptr_t) (real_page_size - 1);
+            size_t len = (size_t) r->pages * PAGE_SIZE + (at - from);
+            if (mprotect((void *) from, len, PROT_READ | (flags & P_WRITE ? PROT_WRITE : 0)) < 0)
+                return errno_map();
+        }
+        r->flags = (flags & P_RWX) | (r->flags & P_META_FLAGS);
+    }
+    return 0;
+}
+
+
 #if ISH_SBA
 // Shadow window (kernel/sba.h): private anonymous pages that mprotect makes
 // accessible move into the shadow, contents and all. V8 reserves its heap
@@ -1813,6 +2121,9 @@ static int pt_set_flags_(struct mem *mem, page_t start, pages_t pages, int flags
 #else
 int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
 #endif
+    int rerr = reservations_set_flags(mem, start, pages, flags);
+    if (rerr < 0)
+        return rerr;
 #if ISH_HOST_VM
     // a hypervisor VM's page tables above the window (asbestos/guest-x86_64/vm.c)
     extern void vm_pages_changed(struct mmu *mmu, page_t start, pages_t pages);
@@ -1829,6 +2140,9 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
     for (page_t page = start; page < start + pages; page++) {
         struct pt_entry *entry = mem_pt(mem, page);
         if (entry == NULL) {
+            struct mem_reservation *lazy = mem_find_reservation(mem, page);
+            if (lazy != NULL && lazy->data != NULL)
+                continue;   // a lazy file mapping: reservations_set_flags did it
 #ifdef GUEST_64BIT
             // Page is reservation-only (V8 heap cage chunk reserved
             // PROT_NONE, guest now mprotect'ing RW). Materialise it
@@ -1848,7 +2162,8 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
                 page_t run_start = page;
                 pages_t run_len = 1;
                 while (page + 1 < start + pages &&
-                       mem_pt(mem, page + 1) == NULL) {
+                       mem_pt(mem, page + 1) == NULL &&
+                       mem_find_reservation(mem, page + 1) == lazy) {
                     page++;
                     run_len++;
                 }
@@ -2187,6 +2502,8 @@ int pt_copy_on_write(struct mem *src, struct mem *dst, page_t start, page_t page
         if (copy != NULL) {
             copy->refcount++;
             struct pt_entry *dst_entry = mem_pt_new(dst, page);
+            if (dst_entry->data == NULL)
+                pt_used_adjust(dst, page, 1, entry->flags);
             dst_entry->data = copy;
             dst_entry->offset = entry->offset;
             dst_entry->flags = entry->flags & ~P_CODE;
@@ -2211,6 +2528,8 @@ int pt_copy_on_write(struct mem *src, struct mem *dst, page_t start, page_t page
 #endif
         entry->data->refcount++;
         struct pt_entry *dst_entry = mem_pt_new(dst, page);
+        if (dst_entry->data == NULL)
+            pt_used_adjust(dst, page, 1, entry->flags);
         dst_entry->data = entry->data;
         dst_entry->offset = entry->offset;
         // Don't inherit P_CODE: the child's asbestos has no blocks for this
@@ -2238,6 +2557,8 @@ int pt_copy_on_write(struct mem *src, struct mem *dst, page_t start, page_t page
         struct mem_reservation *copy = malloc(sizeof(struct mem_reservation));
         if (copy) {
             *copy = *r;
+            if (copy->data != NULL)
+                copy->data->refcount++;
             copy->next = dst->reservations;
             dst->reservations = copy;
         }
@@ -2300,7 +2621,10 @@ static void *mem_ptr_nofault(struct mem *mem, addr_t addr, int type) {
         return NULL;   // not read in yet: mem_ptr does it
     if (type == MEM_WRITE && !P_WRITABLE(entry->flags))
         return NULL;
-    return entry->data->data + entry->offset + PGOFFSET(addr);
+    struct data *data = pt_data(entry);
+    if (data == NULL)
+        return NULL;   // unmapped since the lookup (pt_unmap_fast): a fault, as for a page never there
+    return data->data + entry->offset + PGOFFSET(addr);
 }
 
 void *mem_ptr(struct mem *mem, addr_t addr, int type) {
@@ -2333,7 +2657,8 @@ void *mem_ptr(struct mem *mem, addr_t addr, int type) {
             mem_next_page(mem, &p);
         if (p >= MEM_PAGES)
             goto check_reservation;
-        if (!(mem_pt(mem, p)->flags & P_GROWSDOWN))
+        struct pt_entry *next = mem_pt(mem, p);
+        if (next == NULL || !(next->flags & P_GROWSDOWN))   // (NULL: unmapped since the loop looked)
             goto check_reservation;
 
         // Enforce RLIMIT_STACK: don't grow stack beyond the limit.
@@ -2505,7 +2830,10 @@ check_reservation: ;
         // acquire spins instead of blocking.
         write_wrlock(&mem->lock);
         entry = mem_pt(mem, page);
-        if (entry == NULL) {
+        if (entry == NULL && res->data != NULL) {
+            // a lazy file mapping: entries for a run of its pages
+            reservation_file_materialize(mem, res, page);
+        } else if (entry == NULL) {
             // [T-ish-anon-cap-dynamic] This lazy commit-on-fault is the path
             // large NORESERVE reservations actually materialize through, one
             // page per TLB miss — during the 2026-08-25 jsonnet compile it
@@ -2581,16 +2909,17 @@ have_entry:
         entry = mem_pt(mem, page);
     }
 #endif
-#ifdef GUEST_X86_64
     // A page with no access must fault on a read as well. The JVM puts its
     // heap after a PROT_NONE page and loads from it as an implicit null
     // check, expecting the SIGSEGV; given the host pointer instead, the read
     // hit the host's no-access page and killed ish on Windows (and read zeros
-    // elsewhere). x86 has no write- or execute-only pages, so either of those
-    // makes the page readable.
+    // elsewhere). Julia's GC stops every thread by making the safepoint page
+    // they all load from PROT_NONE: reads that went through left it waiting
+    // for ever (every guest: this was x86_64 only). Neither arm64 nor x86 has
+    // write- or execute-only pages, so either of those makes the page
+    // readable.
     if (entry != NULL && type == MEM_READ && !(entry->flags & (P_READ | P_WRITE | P_EXEC)))
         return NULL;
-#endif
     // Diagnostic write watchpoint: host-side write acquisitions (user_write,
     // madvise zeroing, CoW) bypass the guest store gadgets — record them too.
     if (type == MEM_WRITE || type == MEM_WRITE_PTRACE) {
@@ -2684,7 +3013,7 @@ have_entry:
     // `remapped` covers all three paths that drop mem->lock (growsdown,
     // reservation, CoW); each installs new page-table state on purpose, so a
     // changed pointer there is correct behavior, not a bug.
-    assert(remapped || old_ptr == NULL || old_ptr == ptr || type == MEM_WRITE_PTRACE);
+    assert(remapped || old_ptr == NULL || ptr == NULL || old_ptr == ptr || type == MEM_WRITE_PTRACE);
 #endif
     return ptr;
 }
@@ -2694,9 +3023,10 @@ uint32_t mem_watch_peek32_mem(struct mem *mem, uint64_t addr) {
     if (mem == NULL)
         return 0xdead0001;
     struct pt_entry *entry = mem_pt(mem, PAGE(addr));
-    if (entry == NULL || entry->data == NULL)
+    struct data *data = pt_data(entry);
+    if (data == NULL)
         return 0xdead0002;
-    return *(uint32_t *)((char *)entry->data->data + entry->offset + PGOFFSET(addr));
+    return *(uint32_t *)((char *)data->data + entry->offset + PGOFFSET(addr));
 }
 uint32_t mem_watch_peek32(uint64_t addr) {
     if (current == NULL)
@@ -2710,8 +3040,7 @@ uint32_t mem_watch_peek32(uint64_t addr) {
 // writable TLB entry for the page goes stale and the next store faults into
 // mem_ptr (which invalidates the page's blocks and unprotects it). Returns 0
 // if already marked, -1 if the page isn't mapped.
-int mmu_mark_code_page(struct mmu *mmu, page_t page) {
-    struct mem *mem = container_of(mmu, struct mem, mmu);
+static int mmu_mark_code_page_locked(struct mem *mem, page_t page) {
     struct pt_entry *entry = mem_pt(mem, page);
     if (entry == NULL)
         return -1;
@@ -2735,6 +3064,25 @@ int mmu_mark_code_page(struct mmu *mmu, page_t page) {
 #endif
     mem_changed_range(mem, page, 1);
     return 1;
+}
+
+int mmu_mark_code_page(struct mmu *mmu, page_t page) {
+    struct mem *mem = container_of(mmu, struct mem, mmu);
+#ifdef GUEST_64BIT
+    // Serialized with the mappers that work under the read lock (map_lock).
+    // pt_unmap_fast() leaves pages with code to the write-locked path, the
+    // one that invalidates their blocks: its look at P_CODE and this mark
+    // must not interleave, or a block compiled from a page unmapped right
+    // then would stay for when the page is mapped again. And mmap_fast()
+    // opens the alias of a chunk by the rights its pages have at that
+    // moment, which this closes (sba_invalidate).
+    lock(&mem->map_lock);
+#endif
+    int r = mmu_mark_code_page_locked(mem, page);
+#ifdef GUEST_64BIT
+    unlock(&mem->map_lock);
+#endif
+    return r;
 }
 
 __thread int mem_no_fill;

@@ -21,6 +21,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <sys/mman.h>
 #include "emu/mmu.h"
 
 #define SBA_BITS 35          // the window: guest addresses below 32GB
@@ -37,10 +38,40 @@
 // into the TLB path. Address space only.
 #define SBA_GUARD_BITS 37
 #define SBA_GUARD (1ull << SBA_GUARD_BITS)
+// macOS: where the regions and other big host mappings go (kernel/sba.c
+// reserve(), kernel/memory.c): the kernel takes the lowest hole at or above
+// a hint, and anywhere when nothing fits there. libmalloc's xzone (macOS
+// 15+) keeps a large segment's address in 31 bits of pages, 32TB, and traps
+// on one above that: the lowest fit gives it one once a hundred regions of
+// 320GB have filled the space below. So the low half of the address space
+// is left to it.
+#define SBA_HIGH_HINT (1ull << 46)
+// Anonymous host memory for a guest mapping that is not in the window: big
+// ones (a V8 cage, a Go arena, a sandbox reserve gigabytes of address space
+// each, and every process has its own) go up there with the regions on
+// macOS, the rest where the kernel puts them.
+static inline void *sba_host_anon(size_t size, int prot) {
+#ifdef __APPLE__
+    if (size >= (256u << 20)) {
+        void *p = mmap((void *) SBA_HIGH_HINT, size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED)
+            return p;
+    }
+#endif
+    return mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
 #define SBA_MAP_BITS 12      // map granularity: a guest page
 #define SBA_MAP_ENTRIES (SBA_SPAN >> SBA_MAP_BITS)   // the map sits right below the window
 #define SBA_R 1
 #define SBA_W 2
+// Recycling (sba.c: the pool): a bit per SBA_TOUCH of the window that ever
+// got pages, in the window or shown by the alias. Address space only
+// otherwise, so a region whose address space died is scrubbed there alone
+// and handed to the next one (sba_init()) instead of being unmapped and
+// reserved again, 320GB at a time.
+#define SBA_TOUCH_BITS 20
+#define SBA_TOUCH (1ull << SBA_TOUCH_BITS)
+#define SBA_TOUCH_WORDS ((SBA_SPAN >> SBA_TOUCH_BITS) / 64)
 
 struct mem;
 
@@ -62,10 +93,23 @@ struct sba_region {
     // makes them writable or puts other memory there first gives them back
     // to the memfd.
     uint64_t *filemap;
+    // fastmem bookkeeping, a bit a host page (SBA_CHUNK) of the window:
+    // synced: the alias shows the window's page (resync() done since it was
+    // last replaced or let go); open: the alias page may be accessible
+    // (sba_open()/sba_fault() opened it since it was last closed). Both
+    // conservative, so a redundant remap or close is the worst miss: without
+    // them every anonymous mmap remapped its alias range and every munmap
+    // closed it, mach calls that were a twentieth of a python start.
+    _Atomic uint64_t *synced, *open;
     _Atomic int refs;
     // Where the Hypervisor.framework VM sees each 2MB of the window
     // (kernel/hvf.c): its block of guest physical addresses, 0 if none.
     uint32_t *hvf_blk;
+    // What the scrub of a recycled region has to do (SBA_TOUCH_BITS): set
+    // by whatever puts pages in the window or remaps the alias, by shadow
+    // offset, while the region is in use; cleared only by the scrub, once
+    // nothing refers to it.
+    uint64_t touched[SBA_TOUCH_WORDS];
 };
 
 bool sba_on(void);

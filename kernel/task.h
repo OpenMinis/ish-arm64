@@ -196,6 +196,11 @@ struct task {
     // `thread` is this task's: until its thread runs, it is a copy of the
     // parent's
     _Atomic bool thread_running;
+
+    // /proc/<pid>/io (fs/proc/pid.c): calls to and bytes through the read
+    // and write syscalls (kernel/fs.c, the fast paths in kernel/calls.c),
+    // counted by the task's own thread; a reader may see a torn sum.
+    uint64_t io_rchar, io_wchar, io_syscr, io_syscw;
 };
 
 // current will always give the process that is currently executing

@@ -398,9 +398,16 @@ void handle_interrupt(int interrupt) {
                 uint64_t _a0=cpu->regs[0],_a1=cpu->regs[1],_a2=cpu->regs[2],
                          _a3=cpu->regs[3],_a4=cpu->regs[4],_a5=cpu->regs[5];
                 struct timespec _t0; if(systrace) clock_gettime(CLOCK_MONOTONIC, &_t0);
+                // ISH_SYSCALL_TIMES: wall and CPU per syscall number, as on x86_64
+                struct sct_mark _sct;
+                bool sct = sctimes_enabled();
+                if (sct)
+                    sctimes_begin(&_sct);
                 int64_t result = syscall_table[syscall_num](
                     cpu->regs[0], cpu->regs[1], cpu->regs[2],
                     cpu->regs[3], cpu->regs[4], cpu->regs[5]);
+                if (sct)
+                    sctimes_end(&_sct, syscall_num);
                 STRACE(" = 0x%llx\n", (unsigned long long)result);
                 // Single atomic fprintf so multi-thread output does not
                 // interleave the args line with another thread's return value.
@@ -445,8 +452,9 @@ void handle_interrupt(int interrupt) {
                 // signal frame. Do NOT touch regs[0] — it was already restored
                 // by restore_sigcontext. Any post-processing could corrupt the
                 // restored x0 value (e.g., errno sign-extension).
-                if (syscall_num == 139 /* rt_sigreturn */ ||
-                    syscall_num == 119 /* sigreturn */) {
+                // (139 only: arm64 has no sigreturn, 119 is sched_setscheduler
+                // there, whose caller then got its own first argument back)
+                if (syscall_num == 139 /* rt_sigreturn */) {
                     // x0 already set by restore_sigcontext, skip writeback
                 } else {
                     // ARM64 Linux ABI: return value in x0. Errors are negative
@@ -624,7 +632,8 @@ void handle_interrupt(int interrupt) {
             bool in_v8_cage = false;
 #ifdef GUEST_ARM64
             read_wrlock(&current->mem->lock);
-            if (mem_find_reservation(current->mem, PAGE(cpu->segfault_addr)) != NULL)
+            struct mem_reservation *cage = mem_find_reservation(current->mem, PAGE(cpu->segfault_addr));
+            if (cage != NULL && cage->data == NULL)   // a lazy file mapping is not one
                 in_v8_cage = true;
             read_wrunlock(&current->mem->lock);
             if (!in_v8_cage &&
@@ -666,7 +675,8 @@ void handle_interrupt(int interrupt) {
                 in_explicit_cage = false;
                 {
                     read_wrlock(&current->mem->lock);
-                    if (mem_find_reservation(current->mem, fault_page) != NULL)
+                    struct mem_reservation *cage = mem_find_reservation(current->mem, fault_page);
+                    if (cage != NULL && cage->data == NULL)
                         in_explicit_cage = true;
                     read_wrunlock(&current->mem->lock);
                 }
@@ -1253,7 +1263,25 @@ void handle_interrupt(int interrupt) {
             // mapped) but crash in iSH (because we have unmapped gaps).
             // Rate-limited to prevent infinite loops on true null-pointer derefs.
 #ifdef GUEST_ARM64
-            if (!cpu->segfault_was_write && cpu->segfault_addr >= NULL_GUARD_END) {
+            // Only for a gap in the mapping: a page the program itself made
+            // inaccessible (mmap or mprotect PROT_NONE: a guard page, Julia's
+            // GC safepoint page, which every thread loads from so that the
+            // collector can stop them all by protecting it) faults natively,
+            // and the program counts on the signal. Zeroing the load instead
+            // left Julia's GC waiting for threads that never stopped.
+            bool noaccess_page = false;
+            {
+                read_wrlock(&current->mem->lock);
+                struct pt_entry *pe = mem_pt(current->mem, PAGE(cpu->segfault_addr));
+                if (pe != NULL) {
+                    noaccess_page = !(pe->flags & (P_READ | P_WRITE | P_EXEC));
+                } else {
+                    struct mem_reservation *r = mem_find_reservation(current->mem, PAGE(cpu->segfault_addr));
+                    noaccess_page = r != NULL && !(r->flags & (P_READ | P_WRITE | P_EXEC));
+                }
+                read_wrunlock(&current->mem->lock);
+            }
+            if (!cpu->segfault_was_write && !noaccess_page && cpu->segfault_addr >= NULL_GUARD_END) {
                 static _Thread_local int read_recovery_count = 0;
                 static _Thread_local addr_t last_recovery_addr = 0;
                 // Reset counter when faulting address changes (scanner moving through memory)
@@ -1542,11 +1570,17 @@ void handle_interrupt(int interrupt) {
     }
 
     receive_signals();
+    // The lock only when stopped: taken at every system call by every
+    // thread of the process, it was the one lock a dozen typst workers
+    // still queued on. A stop that lands after this read is seen at the
+    // next interrupt, as one landing after the lock was.
     struct tgroup *group = current->group;
-    lock(&group->lock);
-    while (group->stopped)
-        wait_for_ignore_signals(&group->stopped_cond, &group->lock, NULL);
-    unlock(&group->lock);
+    if (__atomic_load_n(&group->stopped, __ATOMIC_ACQUIRE)) {
+        lock(&group->lock);
+        while (group->stopped)
+            wait_for_ignore_signals(&group->stopped_cond, &group->lock, NULL);
+        unlock(&group->lock);
+    }
 }
 
 void dump_maps(void) {
@@ -1627,7 +1661,9 @@ static inline int fast_fstat64(struct cpu_state *cpu) {
         return -1;  // Fall back to slow path
 
     // Fast path condition: fd is realfs (not adhoc, not procfs, etc.)
-    if (fd->ops != &realfs_fdops)
+    // a FIFO (fs/fifo.c: its ops know the ends) or an adhoc descriptor (a
+    // pipe: its stat is fd->stat, inode included): the slow path
+    if (fd->ops != &realfs_fdops || fd->fifo != NULL || is_adhoc_fd(fd))
         return -1;  // Fall back to slow path
 
     // Direct host fstat call (bypass generic layers)
@@ -1701,7 +1737,7 @@ static inline int fast_read(struct cpu_state *cpu) {
         return -1;
 
     struct fd *fd = f_get(fd_no);
-    if (fd == NULL || fd->ops != &realfs_fdops)
+    if (fd == NULL || fd->ops != &realfs_fdops || fd->fifo != NULL)
         return -1;
 
     // Direct host read (EINTR retried unless a guest signal is pending)
@@ -1717,6 +1753,8 @@ static inline int fast_read(struct cpu_state *cpu) {
 
     if (res < 0)
         return errno_map();
+    current->io_syscr++;
+    current->io_rchar += res;
 
     // Copy to guest memory
     if (res > 0 && user_write(buf_addr, buf, res))
@@ -1736,7 +1774,7 @@ static inline int fast_write(struct cpu_state *cpu) {
         return -1;
 
     struct fd *fd = f_get(fd_no);
-    if (fd == NULL || fd->ops != &realfs_fdops)
+    if (fd == NULL || fd->ops != &realfs_fdops || fd->fifo != NULL)
         return -1;
 
     // Copy from guest memory
@@ -1754,6 +1792,8 @@ static inline int fast_write(struct cpu_state *cpu) {
 
     if (res < 0)
         return errno_map();
+    current->io_syscw++;
+    current->io_wchar += res;
 
     inotify_note_write(fd, res);
     return res;

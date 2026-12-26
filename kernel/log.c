@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/uio.h>
 #include <syslog.h>
@@ -181,7 +182,14 @@ int ish_netdiag(void) {
 #if LOG_HANDLER_DPRINTF && defined(_WIN32)
     return px_log_netdiag();
 #else
-    return 2;
+    // ISH_NETDIAG=0..2 in ish's own environment (0 quiet, 1 connect
+    // failures, 2 everything); 2 when unset, as before.
+    static int level = -1;
+    if (level < 0) {
+        const char *e = getenv("ISH_NETDIAG");
+        level = e != NULL && *e != '\0' ? atoi(e) : 2;
+    }
+    return level;
 #endif
 }
 

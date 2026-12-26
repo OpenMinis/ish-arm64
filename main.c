@@ -9,6 +9,7 @@
 #endif
 #include "util/signpost.h"
 #include "kernel/pmu.h"
+#include "kernel/diag.h"
 #include <termios.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -145,9 +146,13 @@ static void crash_report_timeout(int sig) {
 }
 
 static void crash_handler(int sig, siginfo_t *info, void *ctx) {
+    if (sig == SIGSEGV || sig == SIGBUS)
+        ish_diag_add(DIAG_HOST_FAULTS, 1);
 #if defined(__aarch64__) && defined(GUEST_ARM64) && defined(ISH_JIT) && ISH_SBA
-    if ((sig == SIGSEGV || sig == SIGBUS) && jit_fastmem_fault(ctx))
+    if ((sig == SIGSEGV || sig == SIGBUS) && jit_fastmem_fault(ctx)) {
+        ish_diag_add(DIAG_HOST_FAULTS_FM, 1);
         return;
+    }
 #endif
 // The recovery and register dump read Darwin's mcontext layout.
 #if defined(__aarch64__) && defined(GUEST_ARM64) && defined(__APPLE__)
@@ -620,6 +625,7 @@ static void ish_cli_memory_governor_start(void) {
     // during exec of init, long before a 250ms tick would land, and until the
     // feed exists the kernel is still on the legacy ledger.
     ish_cli_memory_governor_tick();
+    ish_mem_refresh_hook = ish_cli_memory_governor_tick;
     pthread_t t;
     if (pthread_create(&t, NULL, ish_cli_memory_governor_thread, NULL) == 0)
         pthread_detach(t);

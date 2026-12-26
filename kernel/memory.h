@@ -19,6 +19,12 @@ struct mem_reservation {
     pages_t pages;
     unsigned flags;
     struct mem_reservation *next;
+    // A shared file mapping too big for an entry per page (LMDB maps 2 TiB
+    // and more; an entry per 4K page of that is 28 GB): the host mapping its
+    // pages come from, and where `start` is in it. NULL: anonymous, pages
+    // come from nothing (zeros). The reservation holds a reference.
+    struct data *data;
+    size_t offset;
 };
 
 #ifdef GUEST_64BIT
@@ -35,6 +41,9 @@ struct mem_reservation {
 // Page table intermediate node (L0, L1, L2)
 struct pt_node {
     void *children[PT_ENTRIES]; // pt_node* for L0-L2, pt_entry* array for L3
+    // L2 nodes: entries in use in each L3 table (pt_used_adjust); a full table is
+    // skipped in one step by pt_find_hole_between.
+    uint16_t used[PT_ENTRIES];
 };
 
 struct mem {
@@ -54,12 +63,27 @@ struct mem {
     wrlock_t lock;
     lock_t cow_lock;
 
+    bool dying;               // mem_destroy(): the address space goes as a whole (no block invalidation page by page)
 #if ISH_OPT
     struct sba_region *sba;   // kernel/sba.h, NULL when off
     bool sba_dying;           // mem_destroy(): the shadow goes as a whole
     bool sba_keep;            // pt_map() replacing pages: the shadow holds the new ones
     struct hvf_mm *hvf;       // kernel/hvf.c, NULL until guest code runs in the VM
 #endif
+    // Serializes the mappers that work under the read lock (kernel/mmap.c
+    // mmap_fast, pt_unmap_fast) among themselves; those under the write lock
+    // need no more.
+    lock_t map_lock;
+    // Data objects whose pages pt_unmap_fast() unmapped under the read lock:
+    // released at the next change under the write lock (mem_retired_release),
+    // when no thread can be looking at them any more.
+    struct data **retired;
+    unsigned retired_n, retired_cap;
+    // Pages that have an entry (VmRSS), and the most there were at once
+    // (VmHWM, ru_maxrss): kept by pt_used_adjust.
+    uint64_t resident, resident_peak;
+    unsigned hint_redirects;   // mmap hints above the shadow window sent into it so far (kernel/mmap.c)
+    uint64_t resident_shared;  // of resident, the P_SHARED pages (statm's shared column); kept by pt_used_adjust
 };
 
 // Address space layout for ARM64 guest.
@@ -75,13 +99,20 @@ struct mem {
 // only if nothing less accessible shares its host page.
 #define STACK_TOP_PAGE    0xffffcULL        // guard page at 0xffffc000
 #define STACK_INIT_PAGE   0xffffbULL        // initial stack page (growsdown)
-#define STACK_INIT_PAGES  4                 // mapped from the start: one host page
 #define STACK_TOP_ADDR    0xffffc000ULL     // SP starts here
 #else
 #define STACK_TOP_PAGE    0xffffeULL        // guard page at 0xffffe000
 #define STACK_INIT_PAGE   0xffffdULL        // initial stack page (growsdown)
 #define STACK_TOP_ADDR    0xffffe000ULL     // SP starts here
 #endif
+// Mapped from the start (the rest grows on faults): 128 KB past the first
+// page, as Linux's setup_arg_pages() extends the stack vma by (stack_expand).
+// musl's pthread_getattr_np() measures the main thread's stack by probing the
+// mapped pages below the auxv with mremap(), and what it finds is the stack
+// size programs believe they have: with 16 KB, starship's stacker-guarded
+// parser gave up ("stack limit reached") where it has 132 KB on Linux.
+// Pages are only reserved here, not backed, until touched.
+#define STACK_INIT_PAGES  (1 + (128 << 10) / PAGE_SIZE)
 // mmap search starts here. Not 0xefffd like x86: the software TLB is direct
 // mapped (TLB_INDEX), and with the stack at 0xffffd the top stack pages and
 // the top mmap pages -- the executable, ld.so and the first heap, all hot --
@@ -117,8 +148,14 @@ struct mem {
 
     wrlock_t lock;
     lock_t cow_lock;
+    uint64_t resident, resident_peak;   // not kept on this variant
 };
 #endif
+
+// ru_maxrss: the most pages the address space had at once, in kilobytes
+static inline uint64_t mem_maxrss_kb(struct mem *mem) {
+    return __atomic_load_n(&mem->resident_peak, __ATOMIC_RELAXED) * (PAGE_SIZE / 1024);
+}
 
 #include "platform/host.h"
 #if ISH_HOST_WINDOW
@@ -209,6 +246,14 @@ struct pt_entry {
     unsigned flags;
     struct list blocks[2];
 };
+// The entry's data object, read once. A mapper working under the read lock
+// (pt_unmap_fast) takes it out from under the other readers, so one of them
+// must not look at entry->data twice. Retired data objects stay allocated
+// until the next write-locked change (mem_retired_release): one that was
+// seen is good for as long as the read lock is held.
+static inline struct data *pt_data(struct pt_entry *pt) {
+    return pt == NULL ? NULL : __atomic_load_n(&pt->data, __ATOMIC_ACQUIRE);
+}
 // page flags
 // P_READ and P_EXEC are ignored for now
 #define P_READ (1 << 0)
@@ -250,6 +295,19 @@ void mem_remove_reservations(struct mem *mem, page_t start, pages_t pages);
 
 #ifdef GUEST_64BIT
 int pt_map_lazy(struct mem *mem, page_t start, pages_t pages, unsigned flags);
+// A lazy mapping of a host mapping (data->data, offset bytes in for start):
+// entries are made as pages are used, LAZY_FILE_CLUSTER at a time. Takes a
+// reference on data for the reservation.
+int pt_map_lazy_data(struct mem *mem, page_t start, pages_t pages, unsigned flags, struct data *data, size_t offset);
+// A shared file mapping of this many pages and more is mapped lazily.
+#define LAZY_FILE_PAGES 0x10000
+#define LAZY_FILE_CLUSTER 64
+// A data for a host mapping, refcount 0: for pt_map_data / pt_map_lazy_data.
+struct data *data_new(void *memory, size_t size);
+// Drops a reference; the host mapping goes with the last one.
+void data_release(struct data *data);
+// pt_map, with an existing data (one reference per page is taken).
+int pt_map_data(struct mem *mem, page_t start, pages_t pages, struct data *data, size_t offset, unsigned flags);
 // Find a hole for a V8-style large reservation. Prefers addresses
 // above 4GB so heap pointers are non-canonical in low 32 bits.
 page_t pt_find_hole_for_reservation(struct mem *mem, pages_t size);
@@ -263,6 +321,11 @@ int pt_map(struct mem *mem, page_t start, pages_t pages, void *memory, size_t of
 int pt_map_nothing(struct mem *mem, page_t page, pages_t pages, unsigned flags);
 // Unmap fake memory, return -1 if any part of the range isn't mapped and 0 otherwise
 int pt_unmap(struct mem *mem, page_t start, pages_t pages);
+// Unmaps private anonymous shadow pages under the read lock (and map_lock),
+// 1 if the range is not all such pages; see kernel/mmap.c mmap_fast.
+int pt_unmap_fast(struct mem *mem, page_t start, pages_t pages);
+// Releases what pt_unmap_fast() retired. mem write-locked.
+void mem_retired_release(struct mem *mem);
 // like pt_unmap but doesn't care if part of the range isn't mapped
 int pt_unmap_always(struct mem *mem, page_t start, pages_t pages);
 

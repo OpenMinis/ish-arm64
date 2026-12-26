@@ -8,6 +8,8 @@
 #include <pthread.h>
 #include "debug.h"
 #include <time.h>
+#include <assert.h>
+#include <string.h>
 #include <signal.h>
 #include <sched.h>
 #include <sys/time.h>
@@ -506,6 +508,74 @@ dword_t sys_times(addr_t tbuf) {
     return ((uint64_t) now.tv_sec * 100 + now.tv_nsec / 10000000) & 0x7fffffff;
 }
 
+// adjtimex/clock_adjtime: the clock's state, read only. There is no time
+// daemon in here and the host's clock is not ours to adjust, so a request
+// to change anything is refused (EPERM, as for a process without
+// CAP_SYS_TIME), and a read gets a free-running clock's answer: the
+// constants a kernel starts with, STA_UNSYNC, and TIME_ERROR back, which is
+// what a kernel nobody synchronizes says (node_exporter's timex collector,
+// ntpstat and chrony's checks read it so).
+#ifdef GUEST_64BIT
+#define TIMEX_LONG int64_t
+#define TIMEX_PAD(name) int32_t name;
+#else
+#define TIMEX_LONG int32_t
+#define TIMEX_PAD(name)
+#endif
+struct timex_ {
+    uint32_t modes;
+    TIMEX_PAD(pad0)
+    TIMEX_LONG offset, freq, maxerror, esterror;
+    int32_t status;
+    TIMEX_PAD(pad1)
+    TIMEX_LONG constant, precision, tolerance;
+    struct timeval_ time;
+    TIMEX_LONG tick, ppsfreq, jitter;
+    int32_t shift;
+    TIMEX_PAD(pad2)
+    TIMEX_LONG stabil, jitcnt, calcnt, errcnt, stbcnt;
+    int32_t tai;
+    int32_t pad3[11];
+};
+#ifdef GUEST_64BIT
+static_assert(sizeof(struct timex_) == 208, "struct timex is 208 bytes on 64-bit Linux");
+#else
+static_assert(sizeof(struct timex_) == 128, "struct timex is 128 bytes on 32-bit Linux");
+#endif
+#define ADJ_OFFSET_SS_READ_ 0xa001
+#define STA_UNSYNC_ 0x40
+#define TIME_ERROR_ 5
+
+dword_t sys_adjtimex(addr_t buf_addr) {
+    STRACE("adjtimex(%#x)", buf_addr);
+    struct timex_ tx;
+    if (user_get(buf_addr, tx))
+        return _EFAULT;
+    if (tx.modes != 0 && tx.modes != ADJ_OFFSET_SS_READ_)
+        return _EPERM;
+    memset(&tx, 0, sizeof(tx));
+    tx.maxerror = tx.esterror = 16000000;
+    tx.status = STA_UNSYNC_;
+    tx.constant = 2;
+    tx.precision = 1;
+    tx.tolerance = 32768000;
+    tx.tick = 10000;
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    tx.time.sec = now.tv_sec;
+    tx.time.usec = now.tv_nsec / 1000;
+    if (user_put(buf_addr, tx))
+        return _EFAULT;
+    return TIME_ERROR_;
+}
+
+dword_t sys_clock_adjtime(dword_t clock, addr_t buf_addr) {
+    STRACE("clock_adjtime(%d, %#x)", clock, buf_addr);
+    if (clock != CLOCK_REALTIME_)
+        return _EINVAL;
+    return sys_adjtimex(buf_addr);
+}
+
 dword_t sys_gettimeofday(addr_t tv, addr_t tz) {
     STRACE("gettimeofday(0x%x, 0x%x)", tv, tz);
     struct timeval timeval;
@@ -905,6 +975,7 @@ static int timerfd_close(struct fd *fd) {
 }
 
 static struct fd_ops timerfd_ops = {
+    .kind = "timerfd",
     .read = timerfd_read,
     .poll = timerfd_poll,
     .close = timerfd_close,

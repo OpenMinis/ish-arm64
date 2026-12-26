@@ -1,6 +1,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -177,6 +178,7 @@ noreturn void do_exit(int status) {
     // we cannot reach the destroy until it is done; a reader that comes after
     // sees NULL and returns ESRCH-ish. Never destroy under general_lock —
     // mem_destroy closes fds and may take other locks.
+    clock_t_ exit_maxrss = current->mem != NULL ? mem_maxrss_kb(current->mem) : 0;   // ru_maxrss, before it goes
     if (current->mm != NULL) {
         lock(&current->general_lock);
         struct mm *mm = current->mm;
@@ -216,6 +218,7 @@ noreturn void do_exit(int status) {
     current->exiting = true;
     // together with `exiting`, or rusage_get_group() counts this thread twice
     struct rusage_ rusage = rusage_get_current();
+    rusage.maxrss = exit_maxrss;
     lock(&current->group->lock);
     rusage_add(&current->group->rusage, &rusage);
     struct rusage_ group_rusage = current->group->rusage;
@@ -426,7 +429,7 @@ noreturn void do_exit_group(int status) {
 #if ISH_MAC_OPT
     /* ISH_PMU: hardware counters of the thread that ran guest pid 1. */
     { static int pmu_dumped = 0;
-      if (!pmu_dumped && current && current->pid == 1) { pmu_dumped = 1; pmu_report(); } }
+      if (current && (getenv("ISH_PMU_ALL") || (!pmu_dumped && current->pid == 1))) { pmu_dumped = 1; pmu_report(current->pid, current->comm); } }
 #endif
 #ifdef ISH_JIT
     { static int jit_reported = 0;
@@ -775,8 +778,8 @@ static void halt_system(int status) {
         fprintf(stderr, "[path] components: %llu hits, %llu misses; whole paths: %llu hits, %llu misses\n",
                 (unsigned long long) dc[0], (unsigned long long) dc[1], (unsigned long long) pc[0],
                 (unsigned long long) (pc[1] + pc[2] + pc[3] + pc[4]));
-        extern void meta_cache_stats(uint64_t out[4]);
-        uint64_t mc[4];
+        extern void meta_cache_stats(uint64_t out[5]);
+        uint64_t mc[5];
         meta_cache_stats(mc);
         fprintf(stderr, "[meta] %llu hits, %llu misses; %llu writes, made stale %llu times by others\n",
                 (unsigned long long) mc[0], (unsigned long long) mc[1], (unsigned long long) mc[2],
@@ -839,12 +842,14 @@ static bool reap_if_zombie(struct task *task, struct siginfo_ *info_out, struct 
         exit_code = task->group->group_exit_code;
     info_out->child.status = exit_code;
 
+    // As on Linux, the usage reported for the child includes what it reaped
+    // from its own children (wait_task_zombie reads RUSAGE_BOTH): `time sh -c
+    // "node ..."` showed user 0.00 sys 0.00 for everything sh had waited for.
     struct rusage_ rusage = task->group->rusage;
+    rusage_add(&rusage, &task->group->children_rusage);
     if (!(options & WNOWAIT_)) {
         lock(&current->group->lock);
-        // the child's own reaped children count too
         rusage_add(&current->group->children_rusage, &rusage);
-        rusage_add(&current->group->children_rusage, &task->group->children_rusage);
         unlock(&current->group->lock);
     }
     if (rusage_out != NULL)

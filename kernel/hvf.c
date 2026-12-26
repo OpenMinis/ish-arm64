@@ -936,16 +936,14 @@ static bool emulate_mrs(struct hvf_thread *t, uint32_t insn, uint64_t *pstate) {
     unsigned key = (insn >> 5) & 0x7fff;   // op0:op1:CRn:CRm:op2
     unsigned rt = insn & 0x1f;
 #define SYSREG(op0, op1, crn, crm, op2) (((op0 & 1) << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2)
+    // MIDR_EL1 and the ID_AA64* registers: the table the gadgets use
+    extern bool guest_arm64_id_register(uint32_t key, uint64_t *value);
+    uint64_t id_value;
+    if (guest_arm64_id_register(key, &id_value)) {
+        set_reg(t, rt, id_value);
+        return true;
+    }
     switch (key) {
-        case SYSREG(3, 0, 0, 4, 0):   // ID_AA64PFR0_EL1: EL0 and EL1 AArch64
-            set_reg(t, rt, 0x11);
-            return true;
-        case SYSREG(3, 0, 0, 4, 1):   // ID_AA64PFR1_EL1
-        case SYSREG(3, 0, 0, 4, 4):   // ID_AA64ZFR0_EL1
-        case SYSREG(3, 0, 0, 6, 0):   // ID_AA64ISAR0_EL1
-        case SYSREG(3, 0, 0, 6, 1):   // ID_AA64ISAR1_EL1
-            set_reg(t, rt, 0);
-            return true;
         case SYSREG(3, 3, 2, 4, 0):   // RNDR, RNDRRS: none, Z set
         case SYSREG(3, 3, 2, 4, 1):
             set_reg(t, rt, 0);

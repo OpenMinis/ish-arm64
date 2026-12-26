@@ -87,7 +87,13 @@ static int eventfd_poll(struct fd *fd) {
 }
 
 static struct fd_ops eventfd_ops = {
+    .kind = "eventfd",
     .read = eventfd_read,
     .write = eventfd_write,
     .poll = eventfd_poll,
 };
+
+bool fd_is_eventfd(struct fd *fd) {
+    return fd->ops == &eventfd_ops;
+}
+

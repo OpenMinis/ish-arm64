@@ -1800,6 +1800,7 @@ if get_option('kernel') == 'ish'
         'kernel/exit.c',
         'kernel/time.c',
         'kernel/mmap.c',
+        'kernel/shm.c',
         'kernel/uname.c',
         'kernel/tls.c',
         'kernel/futex.c',
@@ -1813,6 +1814,7 @@ if get_option('kernel') == 'ish'
         'kernel/random.c',
         'kernel/misc.c',
         'kernel/eventfd.c',
+        'kernel/aio.c',
         'kernel/pidfd.c',
         'kernel/inotify.c',
         'kernel/signalfd.c',
@@ -1850,6 +1852,7 @@ if get_option('kernel') == 'ish'
         'fs/xnet.c',
         'fs/netpolicy.c',
         'fs/pipe.c',
+        'fs/fifo.c',
         'fs/sockrestart.c',
         'fs/lock.c',
 

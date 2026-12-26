@@ -146,6 +146,7 @@ static ssize_t signalfd_read(struct fd *fd, void *buf, size_t bufsize) {
 }
 
 static struct fd_ops signalfd_ops = {
+    .kind = "signalfd",
     .read = signalfd_read,
     .poll = signalfd_poll,
     .close = signalfd_close,

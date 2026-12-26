@@ -100,6 +100,7 @@ void pidfd_notify_exit(pid_t_ pid) {
 }
 
 static struct fd_ops pidfd_ops = {
+    .kind = "pidfd",
     .poll = pidfd_poll,
     .close = pidfd_close,
 };

@@ -22,6 +22,34 @@
 #include "kernel/native_offload.h"
 #include "kernel/hvf.h"
 #include "kernel/sba.h"
+#ifdef ISH_JIT
+#include "asbestos/guest-arm64/jit.h"   // jit_enabled(): the node flag set differs
+
+// The regexp interpreter (--regexp-interpret-all) was for the gadget engine,
+// where the code V8 compiles a regexp to ran slowly through gadgets. With the
+// JIT it runs like any other translated code and beats interpreting (dayjs
+// parse+format loop -22%), so regexps tier up to compiled code after N runs
+// (V8's own default is 1); the one-off ones of a CLI stay interpreted and add
+// no translated code. ISH_NODE_REGEXP_TICKS=N in ish's own environment sets
+// N; 0 keeps the interpreter (A/B runs).
+static const char *node_regexp_flag(void) {
+    static const char *flag;
+    const char *f = __atomic_load_n(&flag, __ATOMIC_ACQUIRE);
+    if (f != NULL)
+        return f;
+    const char *e = getenv("ISH_NODE_REGEXP_TICKS");
+    int n = e != NULL ? atoi(e) : 0;   // default: interpreter. Suite A/B (11 node tools): tier-up at 100 was 9% slower overall (bruno 1.7x) despite +12% on a regexp micro-loop
+    if (n <= 0) {
+        f = "--regexp-interpret-all";
+    } else {
+        static char buf[48];   // (two first callers write the same bytes)
+        snprintf(buf, sizeof buf, "--regexp-tier-up-ticks=%d", n);
+        f = buf;
+    }
+    __atomic_store_n(&flag, f, __ATOMIC_RELEASE);
+    return f;
+}
+#endif
 #include "tools/ptraceomatic-config.h"
 
 #ifdef GUEST_ARM64
@@ -101,8 +129,12 @@ static int load_entry(exec_prg_header ph, addr_t bias, struct fd *fd) {
     addr_t memsize = ph.memsize;
     addr_t filesize = ph.filesize;
 
+    // The segment's own rights, as /proc/<pid>/maps and mprotect see them;
+    // the executable's text used to show as r--p (nothing here withholds
+    // execution from a readable page, so it ran all the same).
     int flags = P_READ;
     if (ph.flags & PH_W) flags |= P_WRITE;
+    if (ph.flags & PH_X) flags |= P_EXEC;
 
     // [T-netfs-host-call] A filesystem may offer no mmap (netfs). The main
     // binary is stopped earlier by its missing x bit, but an ELF interpreter
@@ -244,9 +276,14 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
         return _ENOMEM;
     lock(&current->general_lock);
     struct mm *old_mm = current->mm;
+    clock_t_ old_maxrss = mem_maxrss_kb(&old_mm->mem);   // ru_maxrss outlives the address space
     task_set_mm(current, new_mm);
     mm_release_from(old_mm, "exec");
     unlock(&current->general_lock);
+    lock(&current->group->lock);
+    if (current->group->rusage.maxrss < old_maxrss)
+        current->group->rusage.maxrss = old_maxrss;
+    unlock(&current->group->lock);
     write_wrlock(&current->mem->lock);
 
     current->mm->exefile = fd_retain(fd);
@@ -368,14 +405,9 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
 
 #ifdef GUEST_64BIT
     // ARM64: stack near top of 48-bit address space
-#if ISH_MAC_OPT
     if ((err = pt_map_nothing(current->mem, STACK_INIT_PAGE + 1 - STACK_INIT_PAGES, STACK_INIT_PAGES,
                               P_WRITE | P_GROWSDOWN)) < 0)
         goto beyond_hope;
-#else
-    if ((err = pt_map_nothing(current->mem, STACK_INIT_PAGE, 1, P_WRITE | P_GROWSDOWN)) < 0)
-        goto beyond_hope;
-#endif
     if ((err = pt_map_nothing(current->mem, STACK_TOP_PAGE, 1, P_READ)) < 0)
         goto beyond_hope;
     write_wrunlock(&current->mem->lock);
@@ -1113,7 +1145,6 @@ static dword_t do_execve_user(const char *filename, addr_t argv_addr, addr_t env
             static const char *inject_args_jitless[] = {
                 "--jitless",
                 "--no-lazy",
-                "--max-old-space-size=512",
                 // Force single-threaded V8: in jitless mode the worker pool
                 // has no JIT to do, but V8 still creates the threads and
                 // they spend ~3s/startup blocked on futex/epoll waiting for
@@ -1155,7 +1186,6 @@ static dword_t do_execve_user(const char *filename, addr_t argv_addr, addr_t env
                 "--no-sparkplug",
                 "--no-maglev",
                 "--regexp-interpret-all",
-                "--max-old-space-size=512",
                 "--no-concurrent-marking",
                 "--no-concurrent-recompilation",
                 "--no-lazy-compile-dispatcher",
@@ -1167,10 +1197,22 @@ static dword_t do_execve_user(const char *filename, addr_t argv_addr, addr_t env
             // caller that passes --jitless / --no-expose-wasm itself. Both of those flags take
             // WebAssembly away, and Node's own undici calls WebAssembly.compile() when it loads,
             // so they need the jitless set with wasm-polyfill.js.
+            // ISH_NODE_FLAGS="--x --y" in the new program's environment replaces the
+            // default set (an A/B aid: every flag above is a tradeoff).
             bool jitless = false;
+            const char *flags_env = NULL;
+            // The default set stays with the host-native JIT too. V8's tiers do beat the
+            // interpreter there (2026-12-25, Mac, node 24: a CPU-bound JS mix 10.5 s -> 2.3 s
+            // inside the script, `npm --version` 0.28 -> 0.6 s CPU for the compiles it never
+            // earns back), but their code is translated too and does not fit the 120 MB code
+            // region (asbestos/guest-arm64/jit.c REGION_SIZE): a webpack build flushed the
+            // region 13 times and took 221 s instead of 65 s. ISH_NODE_FLAGS="" (empty)
+            // injects nothing but the heap size, for measuring again once the region grows.
             for (const char *e = envp; *e != '\0'; e += strlen(e) + 1) {
                 if (strcmp(e, "ISH_NODE_MODE=jitless") == 0)
                     jitless = true;
+                else if (strncmp(e, "ISH_NODE_FLAGS=", 15) == 0)
+                    flags_env = e + 15;
             }
             // node's own options come before the script; what follows it belongs to the script
             for (const char *a = argv + strlen(argv) + 1; *a != '\0'; a += strlen(a) + 1) {
@@ -1188,12 +1230,37 @@ static dword_t do_execve_user(const char *filename, addr_t argv_addr, addr_t env
             };
             const char *inject_args[16]; // base args + optional requires
             size_t inject_count = 0;
+            char flags_buf[512];         // ISH_NODE_FLAGS tokens live here
+            // V8 sizes its heap from the machine's RAM, and the guest's RAM is
+            // what the host allows (ish_guest_ram_bytes): a quarter of that,
+            // between the 512MB a 2GB iPhone allowance had before and V8's own
+            // 4GB ceiling. A caller's own --max-old-space-size comes later in
+            // argv and wins.
+            char heap_flag[48];
+            {
+                uint64_t mb = ish_guest_ram_bytes() / 4 >> 20;
+                if (mb < 512) mb = 512;
+                if (mb > 4096) mb = 4096;
+                snprintf(heap_flag, sizeof(heap_flag), "--max-old-space-size=%llu", (unsigned long long) mb);
+            }
+            inject_args[inject_count++] = heap_flag;
             if (jitless) {
                 for (size_t i = 0; i < sizeof(inject_args_jitless)/sizeof(inject_args_jitless[0]); i++)
                     inject_args[inject_count++] = inject_args_jitless[i];
+            } else if (flags_env != NULL) {
+                strlcpy(flags_buf, flags_env, sizeof(flags_buf));
+                char *save = NULL;
+                for (char *tok = strtok_r(flags_buf, " ", &save); tok != NULL && inject_count < 13; tok = strtok_r(NULL, " ", &save))
+                    inject_args[inject_count++] = tok;
             } else {
-                for (size_t i = 0; i < sizeof(inject_args_default)/sizeof(inject_args_default[0]); i++)
-                    inject_args[inject_count++] = inject_args_default[i];
+                for (size_t i = 0; i < sizeof(inject_args_default)/sizeof(inject_args_default[0]); i++) {
+                    const char *a = inject_args_default[i];
+#ifdef ISH_JIT
+                    if (jit_enabled() && strcmp(a, "--regexp-interpret-all") == 0)
+                        a = node_regexp_flag();   // (see above)
+#endif
+                    inject_args[inject_count++] = a;
+                }
             }
             for (size_t i = jitless ? 0 : 1; i < sizeof(optional_requires)/sizeof(optional_requires[0]); i++) {
                 // Extract path after "--require="
@@ -1202,6 +1269,18 @@ static dword_t do_execve_user(const char *filename, addr_t argv_addr, addr_t env
                 if (!IS_ERR(fd)) {
                     fd_close(fd);
                     inject_args[inject_count++] = optional_requires[i];
+                }
+            }
+            // The V8 flags are process-wide once V8 has them, but node keeps them in
+            // process.execArgv too, which a Worker inherits and refuses
+            // (ERR_WORKER_INVALID_EXEC_ARGV): yarn, vitest, nx. The preload takes them
+            // out of execArgv (fs/proc/ish.c); there when /proc is mounted.
+            {
+                static const char prelude[] = "--require=/proc/ish/node-prelude.js";
+                struct fd *fd = generic_open(prelude + 10, O_RDONLY_, 0);
+                if (!IS_ERR(fd)) {
+                    fd_close(fd);
+                    inject_args[inject_count++] = prelude;
                 }
             }
             for (size_t ai = 0; ai < inject_count; ai++) {

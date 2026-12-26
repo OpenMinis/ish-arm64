@@ -118,6 +118,7 @@ bool mount_param_flag(const char *info, const char *flag);
 #define O_TRUNC_ (1 << 9)
 #define O_APPEND_ (1 << 10)
 #define O_NONBLOCK_ (1 << 11)
+#define O_ASYNC_ (1 << 13)
 /* arm64 overrides the asm-generic values for the three flags below
  * (arch/arm64/include/uapi/asm/fcntl.h, for AArch32 compat). O_DIRECTORY_ used
  * to carry the x86 value 1<<16, which no aarch64 guest ever sets — so the
@@ -145,6 +146,7 @@ bool mount_param_flag(const char *info, const char *flag);
 #define FIONBIO_ 0x5421
 #define FIONCLEX_ 0x5450
 #define FIOCLEX_ 0x5451
+#define FIOASYNC_ 0x5452
 
 // All operations are optional unless otherwise specified
 struct fs_ops {
@@ -198,6 +200,7 @@ struct mount *find_mount_and_trim_path(char *path);
 
 // adhoc fs
 struct fd *adhoc_fd_create(const struct fd_ops *ops);
+unsigned long adhoc_inode_next(void);   // fs/adhoc.c: a fresh inode number for a path-less descriptor
 // this is for the "wtf is apple smoking" section
 bool is_adhoc_fd(struct fd *fd);
 

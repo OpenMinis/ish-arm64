@@ -964,9 +964,11 @@ void signal_delivery_stop(int sig, struct siginfo_ *info) {
     current->ptrace.signal = sig;
     current->ptrace.info = *info;
     unlock(&current->ptrace.lock);
-    notify(&current->parent->group->child_exit);
-    // TODO add siginfo
-    send_signal(current->parent, current->group->leader->exit_signal, SIGINFO_NIL);
+    if (current->parent != NULL) {
+        notify(&current->parent->group->child_exit);
+        // TODO add siginfo
+        send_signal(current->parent, current->group->leader->exit_signal, SIGINFO_NIL);
+    }
 
     unlock(&current->sighand->lock);
     lock(&current->ptrace.lock);
@@ -986,13 +988,22 @@ void signal_delivery_stop(int sig, struct siginfo_ *info) {
 }
 
 void receive_signals() {
-    lock(&current->group->lock);
-    bool was_stopped = current->group->stopped;
-    unlock(&current->group->lock);
-
     struct sighand *sighand = current->sighand;
     if (sighand == NULL)
         return;
+    // Usually there is nothing to do. This runs at every syscall return,
+    // and taking the sighand lock, shared by the threads of a process, at
+    // that rate had the 12 threads of a typst compile waiting on it (15% of
+    // the emulator's mutex waits). pending is set under that lock and the
+    // sender then pokes the thread (deliver_signal_unlocked), so a signal
+    // this unlocked read misses is received at the interrupt the poke causes.
+    if (__atomic_load_n(&current->pending, __ATOMIC_ACQUIRE) == 0 && !current->has_saved_mask &&
+            !__atomic_load_n(&current->group->stopped, __ATOMIC_ACQUIRE))
+        return;
+
+    lock(&current->group->lock);
+    bool was_stopped = current->group->stopped;
+    unlock(&current->group->lock);
     lock(&sighand->lock);
 
     // A saved mask means that the last system call was a call like sigsuspend
@@ -1060,9 +1071,12 @@ void receive_signals() {
         unlock(&current->group->lock);
         if (now_stopped) {
             lock(&pids_lock);
-            notify(&current->parent->group->child_exit);
-            // TODO add siginfo
-            send_signal(current->parent, current->group->leader->exit_signal, SIGINFO_NIL);
+            // init has no parent to tell (`kill -STOP 1` faulted here)
+            if (current->parent != NULL) {
+                notify(&current->parent->group->child_exit);
+                // TODO add siginfo
+                send_signal(current->parent, current->group->leader->exit_signal, SIGINFO_NIL);
+            }
             unlock(&pids_lock);
         }
     }

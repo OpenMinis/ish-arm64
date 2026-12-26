@@ -58,6 +58,12 @@ addr_t sys_brk(addr_t new_brk);
 #define MMAP_ANONYMOUS 0x20
 #define MMAP_NORESERVE 0x4000
 addr_t sys_mmap(addr_t args_addr);
+// kernel/aio.c
+int_t sys_io_setup(dword_t nr_events, addr_t ctxp);
+int_t sys_io_destroy(addr_t id);
+int_t sys_io_submit(addr_t id, sdword_t nr, addr_t iocbpp);
+int_t sys_io_cancel(addr_t id, addr_t iocb_addr, addr_t result_addr);
+int_t sys_io_getevents(addr_t id, sdword_t min_nr, sdword_t nr, addr_t events_addr, addr_t timeout_addr);
 addr_t sys_mmap2(addr_t addr, dword_t len, dword_t prot, dword_t flags, fd_t fd_no, dword_t offset);
 #if defined(GUEST_64BIT)
 addr_t sys_mmap64(addr_t addr, addr_t len, dword_t prot, dword_t flags, fd_t fd_no, qword_t offset);
@@ -70,6 +76,12 @@ dword_t sys_mbind(addr_t addr, dword_t len, int_t mode, addr_t nodemask, dword_t
 int_t sys_mlock(addr_t addr, dword_t len);
 int_t sys_msync(addr_t addr, addr_t len, int_t flags);
 int_t sys_membarrier(int_t cmd, uint_t flags, int_t cpu_id);
+
+// System V shared memory (kernel/shm.c)
+int_t sys_shmget(int_t key, addr_t size, int_t flags);
+addr_t sys_shmat(int_t id, addr_t addr, int_t flags);
+int_t sys_shmdt(addr_t addr);
+int_t sys_shmctl(int_t id, int_t cmd, addr_t buf);
 dword_t sys_mincore(addr_t addr, addr_t length, addr_t vec_addr);
 
 #ifdef GUEST_64BIT
@@ -262,6 +274,8 @@ dword_t sys_setresuid(uid_t_ ruid, uid_t_ euid, uid_t_ suid);
 dword_t sys_setresgid(uid_t_ rgid, uid_t_ egid, uid_t_ sgid);
 int_t sys_setreuid(uid_t_ ruid, uid_t_ euid);
 int_t sys_setregid(uid_t_ rgid, uid_t_ egid);
+uid_t_ sys_setfsuid(uid_t_ uid);
+uid_t_ sys_setfsgid(uid_t_ gid);
 int_t sys_getresuid(addr_t ruid_addr, addr_t euid_addr, addr_t suid_addr);
 int_t sys_getresgid(addr_t rgid_addr, addr_t egid_addr, addr_t sgid_addr);
 int_t sys_getgroups(dword_t size, addr_t list);

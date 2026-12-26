@@ -209,6 +209,10 @@ struct rusage_ rusage_get_current() {
     rusage.stime.sec = info.system_time.seconds;
     rusage.stime.usec = info.system_time.microseconds;
 #endif
+    // the address space's high-water mark (do_exit fills it in after it let
+    // the address space go)
+    if (current != NULL && current->mem != NULL)
+        rusage.maxrss = mem_maxrss_kb(current->mem);
     return rusage;
 }
 
@@ -224,6 +228,8 @@ static void timeval_add(struct timeval_ *dst, struct timeval_ *src) {
 void rusage_add(struct rusage_ *dst, struct rusage_ *src) {
     timeval_add(&dst->utime, &src->utime);
     timeval_add(&dst->stime, &src->stime);
+    if (src->maxrss > dst->maxrss)   // the largest, as Linux keeps it
+        dst->maxrss = src->maxrss;
 }
 
 // CPU time of another live guest thread, which is a host thread
@@ -263,6 +269,13 @@ struct rusage_ rusage_get_group(struct tgroup *group) {
             continue;
         struct rusage_ one = task == current ? rusage_get_current() : rusage_get_task(task);
         rusage_add(&rusage, &one);
+    }
+    // group->rusage.maxrss has the address spaces that are gone (exec, exit);
+    // the live one is read only for our own group (another's may be going)
+    if (group == current->group && current->mem != NULL) {
+        clock_t_ live = mem_maxrss_kb(current->mem);
+        if (live > rusage.maxrss)
+            rusage.maxrss = live;
     }
     return rusage;
 }

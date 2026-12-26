@@ -6,7 +6,7 @@
 #if ISH_MAC_OPT
 void pmu_start(void);        // main, before guest code runs
 void pmu_thread_init(void);  // every guest task's host thread
-void pmu_report(void);       // guest pid 1 exits: print its thread's counts
+void pmu_report(int pid, const char *comm);   // a guest task exits: print its thread's counts
 #endif
 
 #endif

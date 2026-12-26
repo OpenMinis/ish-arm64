@@ -15,6 +15,8 @@ dword_t sys_stime(addr_t time);
 dword_t sys_clock_gettime(dword_t clock, addr_t tp);
 dword_t sys_clock_settime(dword_t clock, addr_t tp);
 dword_t sys_clock_getres(dword_t clock, addr_t res_addr);
+dword_t sys_adjtimex(addr_t buf_addr);
+dword_t sys_clock_adjtime(dword_t clock, addr_t buf_addr);
 
 #ifdef GUEST_64BIT
 struct timeval_ {

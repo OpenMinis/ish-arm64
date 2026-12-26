@@ -78,6 +78,8 @@ static const char *const counter_names[DIAG_COUNTER_COUNT] = {
     [DIAG_TIMER_STRUCT_BAD] = "timer_struct_bad",
     [DIAG_TIMER_INHERITED_OPS] = "timer_inherited_ops",
     [DIAG_GROUP_LATE_WRITE] = "group_late_write",
+    [DIAG_HOST_FAULTS] = "host_faults",
+    [DIAG_HOST_FAULTS_FM] = "host_faults_fm",
 };
 
 static const char *const event_names[] = {

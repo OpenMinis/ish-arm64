@@ -37,6 +37,9 @@ static int select_event_callback(void *context, int types, union poll_fd_info in
 static dword_t select_common(fd_t nfds, addr_t readfds_addr, addr_t writefds_addr, addr_t exceptfds_addr, struct timespec *timeout_addr, const char *name) {
     if (nfds < 0)
         return _EINVAL;
+    if (nfds == 0 && readfds_addr == 0 && writefds_addr == 0 && exceptfds_addr == 0 &&
+            timeout_addr != NULL && timeout_addr->tv_sec == 0 && timeout_addr->tv_nsec == 0)
+        return 0;
     // Like Linux, look no further than the fd table goes, and copy whole
     // guest longs: the bits above nfds in the last one are written back as 0.
     lock(&current->files->lock);
@@ -164,6 +167,8 @@ static int poll_event_callback(void *context, int types, union poll_fd_info info
 static dword_t poll_common(addr_t fds, dword_t nfds, struct timespec *timeout) {
     STRACE("poll(0x%x, %d, %ld.%09ld)", fds, nfds, timeout ? (long) timeout->tv_sec : -1L,
            timeout ? (long) timeout->tv_nsec : 0L);
+    if (nfds == 0 && timeout != NULL && timeout->tv_sec == 0 && timeout->tv_nsec == 0)
+        return 0;
     struct pollfd_ polls[nfds];
     if (fds != 0 || nfds != 0)
         if (user_read(fds, polls, sizeof(struct pollfd_) * nfds))

@@ -57,8 +57,9 @@ struct tlb {
     struct fiber_frame *frame;
 
 #ifdef GUEST_64BIT
-    struct mmu *attached;      // whose tlbs list this is on, while running guest code
+    struct mmu *attached;      // the mmu whose guest code this thread is running, else NULL
     struct list tlbs_link;
+    struct mmu *listed;        // whose tlbs list this is on (tlb_attach); holds a reference on its mm
 #endif
 #ifdef GUEST_X86_64
     // The x86_64 translator's memory access sites (modulo the size): the

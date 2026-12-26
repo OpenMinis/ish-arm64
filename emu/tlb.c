@@ -45,8 +45,18 @@ void tlb_refresh(struct tlb *tlb, struct mmu *mmu) {
         memset(tlb->block_cache, 0, sizeof(tlb->block_cache));
         tlb->block_cache_gen = 0;
         if (tlb->frame != NULL) {
-            free(tlb->frame);
-            tlb->frame = NULL;
+            // Pokers (mem_poke_readers, world_poke) read tlb->frame under the
+            // tlbs lock of the mmu this TLB is listed on: take it out, let one
+            // that saw it finish, then free it.
+            struct fiber_frame *frame = tlb->frame;
+            __atomic_store_n(&tlb->frame, (struct fiber_frame *) NULL, __ATOMIC_RELEASE);
+#ifdef GUEST_64BIT
+            if (tlb->listed != NULL) {
+                mmu_tlbs_lock(tlb->listed);
+                mmu_tlbs_unlock(tlb->listed);
+            }
+#endif
+            free(frame);
         }
     }
     tlb->mmu = mmu;
@@ -61,36 +71,59 @@ void tlb_refresh(struct tlb *tlb, struct mmu *mmu) {
 }
 
 #ifdef GUEST_64BIT
+// A TLB is on its mmu's list from the first quantum it runs in that address
+// space until it runs in another (execve) or is freed. Putting it on and
+// off at every quantum had the twelve threads of a typst compile spinning
+// on the list's lock, 8% of their time. The users of the list tell the
+// threads running guest code by `attached`: mem_poke_readers() pokes those;
+// mmu_tlbs_stale() marks every listed TLB, which costs a thread in a system
+// call nothing it would not pay anyway (tlb_attach clears the mark, and the
+// caller's tlb_refresh() compares the generations). The listing holds a
+// reference on the mm, so an mmu is never freed with a TLB on its list.
+static struct mm *mmu_mm(struct mmu *mmu) {
+    return MM_OF_MEM((struct mem *) ((char *) mmu - offsetof(struct mem, mmu)));
+}
+
+static void tlb_unlist(struct tlb *tlb) {
+    struct mmu *old = tlb->listed;
+    if (old == NULL)
+        return;
+    mmu_tlbs_lock(old);
+    list_remove(&tlb->tlbs_link);
+    mmu_tlbs_unlock(old);
+    tlb->listed = NULL;
+    mm_release(mmu_mm(old));
+}
+
 void tlb_attach(struct tlb *tlb, struct mmu *mmu) {
-    lock(&mmu->tlbs_lock);
-    list_add(&mmu->tlbs, &tlb->tlbs_link);
-    unlock(&mmu->tlbs_lock);
-    tlb->attached = mmu;
+    if (tlb->listed != mmu) {
+        tlb_unlist(tlb);
+        mm_retain(mmu_mm(mmu));
+        mmu_tlbs_lock(mmu);
+        list_add(&mmu->tlbs, &tlb->tlbs_link);
+        mmu_tlbs_unlock(mmu);
+        tlb->listed = mmu;
+    }
+    __atomic_store_n(&tlb->attached, mmu, __ATOMIC_SEQ_CST);
     // Cleared before the caller compares mmu->changes (tlb_refresh()): a
-    // change that compare misses comes after the list_add, so it marks this
-    // TLB stale again.
+    // change that compare misses comes after this, so it marks this TLB
+    // stale again.
     __atomic_store_n(&tlb->stale, 0, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
 void tlb_detach(struct tlb *tlb) {
-    struct mmu *mmu = tlb->attached;
-    if (mmu == NULL)
-        return;
-    lock(&mmu->tlbs_lock);
-    list_remove(&tlb->tlbs_link);
-    unlock(&mmu->tlbs_lock);
-    tlb->attached = NULL;
+    __atomic_store_n(&tlb->attached, (struct mmu *) NULL, __ATOMIC_SEQ_CST);
 }
 
 // After mmu->changes moved: the threads running in this address space may
 // hold entries for the old mappings.
 void mmu_tlbs_stale(struct mmu *mmu) {
-    lock(&mmu->tlbs_lock);
+    mmu_tlbs_lock(mmu);
     struct tlb *tlb;
     list_for_each_entry(&mmu->tlbs, tlb, tlbs_link)
         __atomic_store_n(&tlb->stale, TLB_STALE, __ATOMIC_SEQ_CST);
-    unlock(&mmu->tlbs_lock);
+    mmu_tlbs_unlock(mmu);
 }
 #endif
 
@@ -134,7 +167,14 @@ void tlb_sync(struct tlb *tlb, uint64_t target) {
                 goto flush;   // not written yet, or overwritten by a later change
             uint64_t start = c->start, pages = c->pages;
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (__atomic_load_n(&c->gen, __ATOMIC_RELAXED) != g || pages > 64 || (total += pages) > 256)
+            // ISH_TLB_SYNC_PAGES (default 4096): a change of more pages, or more in
+            // all, flushes the whole TLB instead of being replayed page by page.
+            static uint64_t sync_pages;
+            if (sync_pages == 0) {
+                const char *e = getenv("ISH_TLB_SYNC_PAGES");
+                sync_pages = e != NULL && atoi(e) > 0 ? (uint64_t) atoi(e) : 4096;
+            }
+            if (__atomic_load_n(&c->gen, __ATOMIC_RELAXED) != g || pages > sync_pages || (total += pages) > 2 * sync_pages)
                 goto flush;
             for (uint64_t p = start; p < start + pages; p++) {
                 addr_t addr = (addr_t) p << PAGE_BITS;
@@ -155,6 +195,9 @@ flush:
 #endif
 
 void tlb_free(struct tlb *tlb) {
+#ifdef GUEST_64BIT
+    tlb_unlist(tlb);
+#endif
     if (tlb->frame != NULL)
         free(tlb->frame);
     free(tlb);

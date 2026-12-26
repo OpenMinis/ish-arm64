@@ -87,6 +87,14 @@ void ish_set_memory_status(uint64_t limit_bytes, uint64_t avail_bytes, bool pres
 }
 
 void (*ish_mem_braked_hook)(void) = NULL;
+void (*ish_mem_refresh_hook)(void) = NULL;
+
+uint64_t ish_mem_limit_bytes(void) {
+    return ish_footprint_mode() ? atomic_load(&ish_mem_limit_v) : 0;
+}
+uint64_t ish_mem_avail_bytes(void) {
+    return ish_footprint_mode() ? atomic_load(&ish_mem_avail_v) : 0;
+}
 
 bool ish_mem_commit_ok(uint64_t bytes) {
     uint64_t stamp = atomic_load(&ish_mem_stamp_ms);
@@ -98,8 +106,18 @@ bool ish_mem_commit_ok(uint64_t bytes) {
     // instead of admitting it and killing the process mid-memset later.
     if (limit != 0 && bytes > limit)
         return false;
-    if (ish_monotonic_ms() - stamp > ISH_MEM_STALE_MS)
-        return false;  // dead sampler fails closed
+    if (ish_monotonic_ms() - stamp > ISH_MEM_STALE_MS) {
+        // The sampler thread can be starved for seconds on a loaded host
+        // (uv building twelve sdists at once: cc1 died of ENOMEM after
+        // 200KB). Take the reading here when the host left us a way to;
+        // only a feed that still cannot be refreshed fails closed.
+        if (ish_mem_refresh_hook != NULL) {
+            ish_mem_refresh_hook();
+            stamp = atomic_load(&ish_mem_stamp_ms);
+        }
+        if (ish_monotonic_ms() - stamp > ISH_MEM_STALE_MS)
+            return false;  // dead sampler fails closed
+    }
     if (atomic_load(&ish_mem_state_v) == ISH_MEM_OK)
         return true;
     if (ish_mem_braked_hook != NULL)
@@ -301,6 +319,10 @@ void mm_retain(struct mm *mm) {
     mm->refcount++;
 }
 
+#if ISH_MAC_OPT
+static void mm_destroy_enqueue(struct mm *mm);
+#endif
+
 // [T-ish-mm-diag] Same as mm_release, but names the release path so the
 // log can tell do_exit / exec / cleanup_handler apart when two of them race
 // on one mm (the mem_destroy brk #1 investigation, analysis §10).
@@ -329,12 +351,13 @@ void mm_release_from(struct mm *mm, const char *caller) {
                (unsigned long long) seq, caller);
         if (mm->exefile != NULL)
             fd_close(mm->exefile);
+#if ISH_MAC_OPT
+        mm_destroy_enqueue(mm);
+#else
         mem_destroy(&mm->mem);
-        // Poison the identity before handing the memory back to malloc: if
-        // anything releases this object again, its seq reads 0 rather than a
-        // plausible live value.
         mm->seq = 0;
         free(mm);
+#endif
     }
 }
 
@@ -342,6 +365,7 @@ void mm_release(struct mm *mm) {
     mm_release_from(mm, "unknown");
 }
 
+#define MMAP_HINT_REDIRECT_BUDGET 512   // > Go's 128 arena hints, < tcmalloc's 1000 attempts
 static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd_t fd_no, qword_t offset) {
     int err;
     pages_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -395,12 +419,20 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
         // path (36% of the samples in native code of go's compiler, which
         // ran 12x native). A hint not honored is one Go gives back and tries
         // the next of; when none is, it takes what mmap(NULL) gives, which
-        // is where this puts it anyway.
+        // is where this puts it anyway. Go gives up after its 128 arena
+        // hints; tcmalloc (MongoDB, Envoy, Abseil-based servers) never does:
+        // MmapAligned() tries 1000 random hints and aborts the process when
+        // none comes back as asked ("unable to allocate with tag"). So the
+        // redirection has a budget per address space: past it, a free hint
+        // is honoured even out of the window (slower, TLB path, but correct).
         if (addr != 0 && !(flags & MMAP_FIXED) &&
-                page >= 0x100000 && ((uint64_t) page + pages) << PAGE_BITS > SBA_SPAN) {
+                page >= 0x100000 && ((uint64_t) page + pages) << PAGE_BITS > SBA_SPAN &&
+                current->mem->hint_redirects < MMAP_HINT_REDIRECT_BUDGET) {
             page_t in_window = sba_find_hole(current->mem, pages);
-            if (in_window != BAD_PAGE)
+            if (in_window != BAD_PAGE) {
                 page = in_window;
+                current->mem->hint_redirects++;
+            }
         }
 #endif
     }
@@ -518,11 +550,84 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
             return _ENODEV;
         if ((err = fd->ops->mmap(fd, current->mem, page, pages, offset, prot, flags)) < 0)
             return err;
-        mem_pt(current->mem, page)->data->fd = fd_retain(fd);
-        mem_pt(current->mem, page)->data->file_offset = offset;
+        struct pt_entry *first = mem_pt(current->mem, page);
+        if (first != NULL) {   // a lazy file mapping (realfs_mmap) set its own
+            first->data->fd = fd_retain(fd);
+            first->data->file_offset = offset;
+        }
     }
     return page << PAGE_BITS;
 }
+
+#if ISH_SBA && defined(GUEST_ARM64)
+#define MMAP_FAST 1
+// [T-ish-mmap-no-stop] A private anonymous mapping of a hole, and the
+// unmapping of such a mapping (pt_unmap_fast), are done without stopping the
+// threads that run guest code. Nothing such a thread caches (TLB entries,
+// the shadow map and alias pages, compiled code) refers to pages that were
+// not mapped, the page table is published to its readers in order (mem_pt),
+// and what an unmapping takes from them is made to miss: so they go under
+// the read lock, serialized among themselves by map_lock, and everything
+// else (replacing, protecting, files, pages of a fork) takes the write lock
+// as before. musl's allocator maps and unmaps tens of thousands of times a
+// second under load, and each stop cost every other thread of the process
+// tens of microseconds (mmstorm: 312 us a mapping with 11 threads, which
+// ran at a tenth of their speed meanwhile; typst's 12 workers were stopped
+// most of the time). ISH_MMAP_FAST=0 turns it off.
+#define MMAP_FAST_NO 1   // not taken: the write lock's way
+static bool mmap_fast_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ISH_MMAP_FAST");
+        on = e == NULL || e[0] != '0';
+    }
+    return on;
+}
+static addr_t mmap_fast(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd_t fd_no) {
+    if (!mmap_fast_on() || addr != 0 || fd_no != -1 || prot != (P_READ | P_WRITE) ||
+            (flags & (MMAP_SHARED | MMAP_PRIVATE | MMAP_FIXED | MMAP_ANONYMOUS)) != (MMAP_PRIVATE | MMAP_ANONYMOUS))
+        return MMAP_FAST_NO;
+    pages_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (pages == 0 || pages > 0x1000)   // 16 MB: do_mmap has a say about larger ones
+        return MMAP_FAST_NO;
+    struct mem *mem = current->mem;
+    if (mem->sba == NULL)
+        return MMAP_FAST_NO;
+#if ISH_HVF
+    if (mem->hvf != NULL)   // a hypervisor VM's page tables (kernel/hvf.c)
+        return MMAP_FAST_NO;
+#endif
+    addr_t res = MMAP_FAST_NO;
+    read_wrlock_behind_writer(&mem->lock);
+    lock(&mem->map_lock);
+    page_t page = pt_find_hole(mem, pages);
+    if (page != BAD_PAGE && ((uint64_t) page + pages) << PAGE_BITS <= SBA_SPAN) {
+#if ANON_MMAP_LIMIT_PAGES > 0
+        if (!anon_pages_reserve((long) pages)) {
+            anon_limit_report("mmap", (long) pages);
+            res = _ENOMEM;
+        } else
+#endif
+        {
+            // shadow memory (sba_anon), as the range is eligible
+            int err = pt_map_nothing(mem, page, pages, prot);
+            if (err < 0) {
+#if ANON_MMAP_LIMIT_PAGES > 0
+                anon_pages_unreserve((long) pages);
+#endif
+                res = err;
+            } else {
+                res = page << PAGE_BITS;
+            }
+        }
+    }
+    unlock(&mem->map_lock);
+    read_wrunlock(&mem->lock);
+    return res;
+}
+#else
+#define MMAP_FAST 0
+#endif
 
 static addr_t mmap_common(addr_t addr, dword_t len, dword_t prot, dword_t flags, fd_t fd_no, qword_t offset) {
     STRACE("mmap(0x%x, 0x%x, 0x%x, 0x%x, %d, %lld)", addr, len, prot, flags, fd_no, (long long) offset);
@@ -533,7 +638,13 @@ static addr_t mmap_common(addr_t addr, dword_t len, dword_t prot, dword_t flags,
     if ((flags & MMAP_PRIVATE) && (flags & MMAP_SHARED))
         return _EINVAL;
 
+#if MMAP_FAST
+    addr_t fast = mmap_fast(addr, len, prot, flags, fd_no);
+    if (fast != MMAP_FAST_NO)
+        return fast;
+#endif
     write_wrlock(&current->mem->lock);
+    mem_retired_release(current->mem);
     addr_t res = do_mmap(addr, len, prot, flags, fd_no, offset);
     write_wrunlock(&current->mem->lock);
     return res;
@@ -558,7 +669,13 @@ addr_t sys_mmap64(addr_t addr, addr_t len, dword_t prot, dword_t flags, fd_t fd_
     if (PGOFFSET(offset) != 0)
         return _EINVAL;
 
+#if MMAP_FAST
+    addr_t fast = mmap_fast(addr, len, prot, flags, fd_no);
+    if (fast != MMAP_FAST_NO)
+        return fast;
+#endif
     write_wrlock(&current->mem->lock);
+    mem_retired_release(current->mem);
     addr_t res = do_mmap(addr, len, prot, flags, fd_no, offset);
     write_wrunlock(&current->mem->lock);
     return res;
@@ -595,8 +712,8 @@ static int vma_trace_hits_file(addr_t addr, addr_t len) {
     read_wrlock(&current->mem->lock);
     for (addr_t p = addr; p < end && !found; p += PAGE_SIZE) {
         struct pt_entry *pt = mem_pt(current->mem, PAGE(p));
-        if (pt != NULL && !(pt->flags & P_ANONYMOUS) &&
-                pt->data != NULL && pt->data->fd != NULL)
+        struct data *d = pt_data(pt);
+        if (pt != NULL && !(pt->flags & P_ANONYMOUS) && d != NULL && d->fd != NULL)
             found = 1;
     }
     read_wrunlock(&current->mem->lock);
@@ -620,7 +737,20 @@ int_t sys_munmap(addr_t addr, addr_t len) {
         return _EINVAL;
     if (len == 0)
         return _EINVAL;
+#if MMAP_FAST
+    if (mmap_fast_on() && pages <= 0x1000) {
+        struct mem *mem = current->mem;
+        read_wrlock_behind_writer(&mem->lock);
+        lock(&mem->map_lock);
+        int fast = pt_unmap_fast(mem, PAGE(addr), pages);
+        unlock(&mem->map_lock);
+        read_wrunlock(&mem->lock);
+        if (fast == 0)
+            return 0;
+    }
+#endif
     write_wrlock(&current->mem->lock);
+    mem_retired_release(current->mem);
     int err = pt_unmap_always(current->mem, PAGE(addr), pages);
     write_wrunlock(&current->mem->lock);
     if (err < 0)
@@ -924,9 +1054,8 @@ dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice) {
                 read_wrlock(&current->mem->lock);   // it changed: the page the slow way
             }
             struct pt_entry *pt = mem_pt(current->mem, PAGE(p));
-            bool skip = pt == NULL ||
-                        (!(pt->flags & P_ANONYMOUS) &&
-                         pt->data != NULL && pt->data->fd != NULL);
+            struct data *d = pt_data(pt);
+            bool skip = pt == NULL || (!(pt->flags & P_ANONYMOUS) && d != NULL && d->fd != NULL);
             if (skip) {
                 read_wrunlock(&current->mem->lock);
                 continue;
@@ -1077,3 +1206,57 @@ out:;
     write_wrunlock(&mm->mem.lock);
     return brk;
 }
+
+// --- Async mm destroy (ps87: move mem_destroy off the exec critical path) ---
+#if ISH_MAC_OPT
+#include <pthread.h>
+
+#define MM_DESTROY_QUEUE_MAX 64
+static struct mm *mm_destroy_queue[MM_DESTROY_QUEUE_MAX];
+static int mm_destroy_queue_n;
+static pthread_mutex_t mm_destroy_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mm_destroy_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t mm_destroy_thread;
+static bool mm_destroy_thread_on;
+
+static void *mm_destroy_worker(void *arg) {
+    (void) arg;
+    pthread_setname_np("ish:mm-destroy");
+    struct mm *batch[MM_DESTROY_QUEUE_MAX];
+    int n;
+    for (;;) {
+        pthread_mutex_lock(&mm_destroy_lock);
+        while (mm_destroy_queue_n == 0)
+            pthread_cond_wait(&mm_destroy_cond, &mm_destroy_lock);
+        n = mm_destroy_queue_n;
+        memcpy(batch, mm_destroy_queue, n * sizeof(struct mm *));
+        mm_destroy_queue_n = 0;
+        pthread_mutex_unlock(&mm_destroy_lock);
+        for (int i = 0; i < n; i++) {
+            mem_destroy(&batch[i]->mem);
+            batch[i]->seq = 0;
+            free(batch[i]);
+        }
+    }
+    return NULL;
+}
+
+static void mm_destroy_enqueue(struct mm *mm) {
+    pthread_mutex_lock(&mm_destroy_lock);
+    if (!mm_destroy_thread_on) {
+        mm_destroy_thread_on = true;
+        pthread_create(&mm_destroy_thread, NULL, mm_destroy_worker, NULL);
+        pthread_detach(mm_destroy_thread);
+    }
+    if (mm_destroy_queue_n < MM_DESTROY_QUEUE_MAX) {
+        mm_destroy_queue[mm_destroy_queue_n++] = mm;
+        pthread_cond_signal(&mm_destroy_cond);
+        pthread_mutex_unlock(&mm_destroy_lock);
+    } else {
+        pthread_mutex_unlock(&mm_destroy_lock);
+        mem_destroy(&mm->mem);
+        mm->seq = 0;
+        free(mm);
+    }
+}
+#endif // ISH_MAC_OPT

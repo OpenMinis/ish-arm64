@@ -8,6 +8,7 @@
 #include <setjmp.h>
 #include <errno.h>
 #include <time.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include "misc.h"
 #include "debug.h"
@@ -232,7 +233,43 @@ typedef struct {
     atomic_int writers_waiting;
     void (*writer_waits)(void *);
     void *writer_waits_arg;
+    // The hand-over to a writer: the last reader out signals here, and the
+    // readers held back behind a writer wait here for it to have the lock.
+    // Sleeping blind in between was most of the cost of a mapping change
+    // to a program with threads running guest code (nanosleep of a
+    // microsecond takes a hundred on macOS, of twenty takes forty-five).
+    sync_mutex_t wait_m;
+    sync_cond_t wait_c;
 } wrlock_t;
+// (wait_m held) wait for a signal, at most ns nanoseconds; true on timeout
+static inline bool wrlock_wait_timed(wrlock_t *lock, long ns) {
+#ifdef _WIN32
+    const unsigned long error_timeout = 1460;
+    return !SleepConditionVariableSRW(&lock->wait_c, &lock->wait_m, (unsigned long) ((ns + 999999) / 1000000), 0) &&
+        GetLastError() == error_timeout;
+#elif defined(__APPLE__)
+    struct timespec ts = {0, ns};
+    return pthread_cond_timedwait_relative_np(&lock->wait_c, &lock->wait_m, &ts) == ETIMEDOUT;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += ns;
+    if (ts.tv_nsec >= 1000000000) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000;
+    }
+    return pthread_cond_timedwait(&lock->wait_c, &lock->wait_m, &ts) == ETIMEDOUT;
+#endif
+}
+static inline void wrlock_wait_wake(wrlock_t *lock) {
+    sync_mutex_lock(&lock->wait_m);
+#ifdef _WIN32
+    WakeAllConditionVariable(&lock->wait_c);
+#else
+    pthread_cond_broadcast(&lock->wait_c);
+#endif
+    sync_mutex_unlock(&lock->wait_m);
+}
 static inline void wrlock_init(wrlock_t *lock) {
     pthread_rwlockattr_t *pattr = NULL;
 #if defined(__GLIBC__)
@@ -251,11 +288,21 @@ static inline void wrlock_init(wrlock_t *lock) {
     lock->writers_waiting = 0;
     lock->writer_waits = NULL;
     lock->writer_waits_arg = NULL;
+    sync_mutex_init(&lock->wait_m);
+#ifdef _WIN32
+    InitializeConditionVariable(&lock->wait_c);
+#else
+    pthread_cond_init(&lock->wait_c, NULL);
+#endif
 }
 
 extern int current_pid(void);
 static inline void wrlock_destroy(wrlock_t *lock) {
     if (sync_rwlock_destroy(&lock->l) != 0) __builtin_trap();
+#ifndef _WIN32
+    pthread_cond_destroy(&lock->wait_c);
+    pthread_mutex_destroy(&lock->wait_m);
+#endif
 }
 static inline void read_wrlock(wrlock_t *lock) {
     if (sync_rwlock_rdlock(&lock->l) != 0) __builtin_trap();
@@ -264,18 +311,39 @@ static inline void read_wrlock(wrlock_t *lock) {
 }
 static inline void read_wrunlock(wrlock_t *lock) {
     assert(lock->val > 0);
-    lock->val--;
+    int left = atomic_fetch_sub(&lock->val, 1) - 1;
     if (sync_rwlock_rdunlock(&lock->l) != 0) __builtin_trap();
+    // the last reader out wakes the writer waiting for that (__write_wrlock)
+    if (left == 0 && atomic_load_explicit(&lock->writers_waiting, memory_order_acquire) > 0)
+        wrlock_wait_wake(lock);
 }
 // Take the read lock again between JIT quanta, first giving a writer that
 // is trying for the lock the chance to get it: wait while one is, but at most
 // about a millisecond, so a writer that cannot win (one waiting for this very
 // thread to reach a GC safepoint, say) never holds this thread up for long -
 // a writer-preferring lock that blocked here deadlocked bun and claude.
+static inline void wrlock_spin_hint(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("isb" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
+}
+static inline bool wrlock_writer_about(wrlock_t *lock) {
+    return atomic_load_explicit(&lock->writers, memory_order_relaxed) > 0 ||
+        atomic_load_explicit(&lock->val, memory_order_relaxed) < 0;
+}
 static inline void read_wrlock_behind_writer(wrlock_t *lock) {
-    struct timespec ts = {0, 20000};
-    for (int i = 0; i < 50 && atomic_load_explicit(&lock->writers, memory_order_relaxed); i++)
-        nanosleep(&ts, NULL);
+    if (wrlock_writer_about(lock)) {
+        // A writer has the lock a few microseconds after the last reader is
+        // out, and lets go of it a few later. Short sleeps, about a
+        // millisecond in all: a busy wait here took the cores the writer's
+        // work needed, and a shared condition variable had the dozen
+        // readers waking each other (both measured slower).
+        struct timespec ts = {0, 20000};
+        for (int i = 0; i < 50 && atomic_load_explicit(&lock->writers, memory_order_relaxed); i++)
+            nanosleep(&ts, NULL);
+    }
     read_wrlock(lock);
 }
 static inline void __write_wrlock(wrlock_t *lock, const char *file, int line) {
@@ -317,26 +385,31 @@ static inline void __write_wrlock(wrlock_t *lock, const char *file, int line) {
     // sat in munmap kept officecli stalled for up to a minute). So the
     // writer announces itself in `writers`, and a JIT thread about to take
     // the lock again holds back for a moment (read_wrlock_behind_writer).
-    struct timespec _ts = {0, 1000}; // 1us initial backoff, grows to a steady sleep
+    //
+    // The wait itself is a hand-over, not a sleep: the last reader out
+    // signals wait_c (read_wrunlock), and the writer, once it has the lock,
+    // signals the readers held back behind it (read_wrlock_behind_writer).
+    // The timeouts are for a reader that went on running guest code since
+    // the poke: it is poked again.
     atomic_fetch_add(&lock->writers, 1);
     if (sync_rwlock_trywrlock(&lock->l) != 0) {
         // contended: the wait is a span of ISH_SYSCALL_TIMES (kernel/sctimes.c)
         struct sct_mark _m;
         bool _on = sctimes_enabled();
         if (_on) sctimes_begin(&_m);
-        bool _got = false;
         atomic_fetch_add(&lock->writers_waiting, 1);
         if (lock->writer_waits != NULL)
             lock->writer_waits(lock->writer_waits_arg);
-        while (!_got) {
-            nanosleep(&_ts, NULL);
-            if (_ts.tv_nsec < 100000) // ramp up to a 100us steady sleep (yields CPU)
-                _ts.tv_nsec *= 2;
-            _got = sync_rwlock_trywrlock(&lock->l) == 0;
-            // readers that went on running guest code since: again
-            if (!_got && _ts.tv_nsec >= 100000 && lock->writer_waits != NULL)
+        // (This was a nanosleep from 1 us doubling to 100 us: on macOS a
+        // 1 us nanosleep takes 100 us with the cores busy, so every write
+        // lock cost the readers that much; mmap storms ran 40x slower than
+        // native.)
+        sync_mutex_lock(&lock->wait_m);
+        while (sync_rwlock_trywrlock(&lock->l) != 0) {
+            if (wrlock_wait_timed(lock, 100000) && lock->writer_waits != NULL)
                 lock->writer_waits(lock->writer_waits_arg);
         }
+        sync_mutex_unlock(&lock->wait_m);
         atomic_fetch_sub(&lock->writers_waiting, 1);
         if (_on) sctimes_end(&_m, SCT_MEM_WRLOCK);
     }

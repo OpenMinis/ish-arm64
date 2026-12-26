@@ -211,6 +211,7 @@ static int epoll_poll(struct fd *fd) {
 }
 
 struct fd_ops epoll_ops = {
+    .kind = "eventpoll",
     .poll = epoll_poll,
     .close = epoll_close,
 };

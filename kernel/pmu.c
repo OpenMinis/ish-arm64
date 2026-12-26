@@ -123,7 +123,7 @@ void pmu_thread_init(void) {
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 
-void pmu_report(void) {
+void pmu_report(int pid, const char *comm) {
     if (!pmu_active)
         return;
     uint64_t buf[KPC_MAX_COUNTERS] = {0};
@@ -131,9 +131,20 @@ void pmu_report(void) {
         fprintf(stderr, "PMU: read failed\n");
         return;
     }
-    fprintf(stderr, "📟 PMU (guest pid 1 thread):\n");
-    for (int i = 0; i < n_events; i++)
-        fprintf(stderr, "   %-34s %16llu\n", event_names[i], (unsigned long long) buf[counter_map[i]]);
+    // one line per thread, ratios per 1000 instructions where the first two
+    // events are FIXED_CYCLES and FIXED_INSTRUCTIONS
+    fprintf(stderr, "📟 PMU pid %d %s:", pid, comm ? comm : "");
+    uint64_t insns = n_events > 1 && !strcmp(event_names[1], "FIXED_INSTRUCTIONS") ? buf[counter_map[1]] : 0;
+    for (int i = 0; i < n_events; i++) {
+        uint64_t v = buf[counter_map[i]];
+        if (i >= 2 && insns)
+            fprintf(stderr, " %s=%llu(%.2f/k)", event_names[i], (unsigned long long) v, 1000.0 * (double) v / (double) insns);
+        else
+            fprintf(stderr, " %s=%llu", event_names[i], (unsigned long long) v);
+    }
+    if (insns && n_events > 0)
+        fprintf(stderr, " IPC=%.2f", (double) insns / (double) buf[counter_map[0]]);
+    fprintf(stderr, "\n");
 }
 
 #endif
