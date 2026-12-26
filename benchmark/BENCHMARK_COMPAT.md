@@ -1,6 +1,6 @@
 # iSH Compatibility: x86 vs ARM64
 
-> **Generated:** 2026-07-11 09:06:37 | **Tests:** 227 | **Host:** macOS 26.5.1
+> **Generated:** 2026-12-27 00:39:25 | **Tests:** 326 | **Host:** macOS 27.0.1
 >
 > Both architectures use **fakefs** mode with virtual device nodes.
 > x86 rootfs = Alpine x86 minirootfs (busybox only)
@@ -12,8 +12,8 @@
 
 | Architecture | Pass | Fail | Rate |
 |:---:|:---:|:---:|:---:|
-| **x86** (Jitter) | 212 | 15 | **93%** |
-| **ARM64** (Asbestos JIT) | 227 | 0 | **100%** |
+| **x86** (Jitter) | 0 | 0 | **0%** |
+| **ARM64** (Asbestos JIT) | 317 | 9 | **97%** |
 
 ---
 
@@ -21,368 +21,481 @@
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| ls | PASS | PASS |
-| cat | PASS | PASS |
-| echo | PASS | PASS |
-| grep | PASS | PASS |
-| sed | PASS | PASS |
-| awk | PASS | PASS |
-| wc | PASS | PASS |
-| sort | PASS | PASS |
-| uniq | PASS | PASS |
-| head | PASS | PASS |
-| tail | PASS | PASS |
-| cut | PASS | PASS |
-| tr | PASS | PASS |
-| tee | PASS | PASS |
-| xargs | PASS | PASS |
-| find | PASS | PASS |
-| which | PASS | PASS |
-| whoami | PASS | PASS |
-| pwd | PASS | PASS |
-| basename | PASS | PASS |
-| dirname | PASS | PASS |
-| date | PASS | PASS |
-| sleep | PASS | PASS |
-| yes | PASS | PASS |
-| seq | PASS | PASS |
-| expr | PASS | PASS |
-| env | PASS | PASS |
-| printenv | PASS | PASS |
+| ls | SKIP | PASS |
+| cat | SKIP | PASS |
+| echo | SKIP | PASS |
+| grep | SKIP | PASS |
+| sed | SKIP | PASS |
+| awk | SKIP | PASS |
+| wc | SKIP | PASS |
+| sort | SKIP | PASS |
+| uniq | SKIP | PASS |
+| head | SKIP | PASS |
+| tail | SKIP | PASS |
+| cut | SKIP | PASS |
+| tr | SKIP | PASS |
+| tee | SKIP | PASS |
+| xargs | SKIP | PASS |
+| find | SKIP | PASS |
+| which | SKIP | PASS |
+| whoami | SKIP | PASS |
+| pwd | SKIP | PASS |
+| basename | SKIP | PASS |
+| dirname | SKIP | PASS |
+| date | SKIP | PASS |
+| sleep | SKIP | PASS |
+| yes | SKIP | PASS |
+| seq | SKIP | PASS |
+| expr | SKIP | PASS |
+| env | SKIP | PASS |
+| printenv | SKIP | PASS |
 
-> x86: 28/28 — ARM64: 28/28
+> x86: 0/28 — ARM64: 28/28
 
 ### FileOps (22 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| cp | PASS | PASS |
-| mv | PASS | PASS |
-| rm | PASS | PASS |
-| mkdir | PASS | PASS |
-| touch | PASS | PASS |
-| chmod | PASS | PASS |
-| ln -s | PASS | PASS |
-| readlink | PASS | PASS |
-| stat | PASS | PASS |
-| file | PASS | PASS |
-| du | PASS | PASS |
-| df | PASS | PASS |
-| dd | PASS | PASS |
-| truncate | PASS | PASS |
-| split | PASS | PASS |
-| tar | PASS | PASS |
-| gzip | PASS | PASS |
-| bzip2 | PASS | PASS |
-| xz | PASS | PASS |
-| zstd | PASS | PASS |
-| sync | PASS | PASS |
-| rsync | PASS | PASS |
+| cp | SKIP | PASS |
+| mv | SKIP | PASS |
+| rm | SKIP | PASS |
+| mkdir | SKIP | PASS |
+| touch | SKIP | PASS |
+| chmod | SKIP | PASS |
+| ln -s | SKIP | PASS |
+| readlink | SKIP | PASS |
+| stat | SKIP | PASS |
+| file | SKIP | PASS |
+| du | SKIP | PASS |
+| df | SKIP | PASS |
+| dd | SKIP | PASS |
+| truncate | SKIP | PASS |
+| split | SKIP | PASS |
+| tar | SKIP | PASS |
+| gzip | SKIP | PASS |
+| bzip2 | SKIP | PASS |
+| xz | SKIP | PASS |
+| zstd | SKIP | PASS |
+| sync | SKIP | PASS |
+| rsync | SKIP | PASS |
 
-> x86: 22/22 — ARM64: 22/22
+> x86: 0/22 — ARM64: 22/22
 
 ### TextProc (16 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| diff | PASS | PASS |
-| fold | PASS | PASS |
-| nl | PASS | PASS |
-| rev | PASS | PASS |
-| strings | PASS | PASS |
-| hexdump | PASS | PASS |
-| od | PASS | PASS |
-| base64 | PASS | PASS |
-| iconv | PASS | PASS |
-| fmt | PASS | PASS |
-| column | PASS | PASS |
-| numfmt | PASS | PASS |
-| comm | PASS | PASS |
-| shuf | PASS | PASS |
-| jq | PASS | PASS |
-| bc | PASS | PASS |
+| diff | SKIP | PASS |
+| fold | SKIP | PASS |
+| nl | SKIP | PASS |
+| rev | SKIP | PASS |
+| strings | SKIP | PASS |
+| hexdump | SKIP | PASS |
+| od | SKIP | PASS |
+| base64 | SKIP | PASS |
+| iconv | SKIP | PASS |
+| fmt | SKIP | PASS |
+| column | SKIP | PASS |
+| numfmt | SKIP | PASS |
+| comm | SKIP | PASS |
+| shuf | SKIP | PASS |
+| jq | SKIP | PASS |
+| bc | SKIP | PASS |
 
-> x86: 16/16 — ARM64: 16/16
+> x86: 0/16 — ARM64: 16/16
 
 ### Build (18 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| gcc | PASS | PASS |
-| g++ | PASS | PASS |
-| cc | PASS | PASS |
-| make | PASS | PASS |
-| cmake | PASS | PASS |
-| ld | PASS | PASS |
-| as | PASS | PASS |
-| ar | PASS | PASS |
-| nm | PASS | PASS |
-| objdump | PASS | PASS |
-| strip | PASS | PASS |
-| readelf | PASS | PASS |
-| pkg-config | PASS | PASS |
-| autoconf | PASS | PASS |
-| automake | FAIL | PASS |
-| bison | PASS | PASS |
-| flex | PASS | PASS |
-| m4 | PASS | PASS |
+| gcc | SKIP | PASS |
+| g++ | SKIP | PASS |
+| cc | SKIP | PASS |
+| make | SKIP | PASS |
+| cmake | SKIP | PASS |
+| ld | SKIP | PASS |
+| as | SKIP | PASS |
+| ar | SKIP | PASS |
+| nm | SKIP | PASS |
+| objdump | SKIP | PASS |
+| strip | SKIP | PASS |
+| readelf | SKIP | PASS |
+| pkg-config | SKIP | PASS |
+| autoconf | SKIP | PASS |
+| automake | SKIP | PASS |
+| bison | SKIP | PASS |
+| flex | SKIP | PASS |
+| m4 | SKIP | PASS |
 
-> x86: 17/18 — ARM64: 18/18
+> x86: 0/18 — ARM64: 18/18
 
 ### Python (20 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| python3 | PASS | PASS |
-| pip3 | PASS | PASS |
-| pip list | PASS | PASS |
-| import os | PASS | PASS |
-| import json | PASS | PASS |
-| import re | PASS | PASS |
-| import math | PASS | PASS |
-| import sqlite3 | PASS | PASS |
-| import hashlib | PASS | PASS |
-| import socket | PASS | PASS |
-| import datetime | PASS | PASS |
-| import venv | PASS | PASS |
-| import csv | PASS | PASS |
-| import subprocess | PASS | PASS |
-| import pathlib | PASS | PASS |
-| import tempfile | PASS | PASS |
-| import argparse | PASS | PASS |
-| async/await | PASS | PASS |
-| dataclass | PASS | PASS |
-| http.server | PASS | PASS |
+| python3 | SKIP | PASS |
+| pip3 | SKIP | PASS |
+| pip list | SKIP | PASS |
+| import os | SKIP | PASS |
+| import json | SKIP | PASS |
+| import re | SKIP | PASS |
+| import math | SKIP | PASS |
+| import sqlite3 | SKIP | PASS |
+| import hashlib | SKIP | PASS |
+| import socket | SKIP | PASS |
+| import datetime | SKIP | PASS |
+| import venv | SKIP | PASS |
+| import csv | SKIP | PASS |
+| import subprocess | SKIP | PASS |
+| import pathlib | SKIP | PASS |
+| import tempfile | SKIP | PASS |
+| import argparse | SKIP | PASS |
+| async/await | SKIP | PASS |
+| dataclass | SKIP | PASS |
+| http.server | SKIP | PASS |
 
-> x86: 20/20 — ARM64: 20/20
+> x86: 0/20 — ARM64: 20/20
 
 ### Node.js (18 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| node | PASS | PASS |
-| npm | PASS | PASS |
-| console.log | PASS | PASS |
-| require fs | PASS | PASS |
-| require path | PASS | PASS |
-| require os | PASS | PASS |
-| require crypto | PASS | PASS |
-| require http | PASS | PASS |
-| require url | PASS | PASS |
-| require zlib | PASS | PASS |
-| require stream | PASS | PASS |
-| require events | PASS | PASS |
-| Promise | PASS | PASS |
-| async/await | PASS | PASS |
-| Buffer | PASS | PASS |
-| JSON parse | PASS | PASS |
-| Map/Set | PASS | PASS |
-| RegExp | PASS | PASS |
+| node | SKIP | PASS |
+| npm | SKIP | PASS |
+| console.log | SKIP | PASS |
+| require fs | SKIP | PASS |
+| require path | SKIP | PASS |
+| require os | SKIP | PASS |
+| require crypto | SKIP | PASS |
+| require http | SKIP | PASS |
+| require url | SKIP | PASS |
+| require zlib | SKIP | PASS |
+| require stream | SKIP | PASS |
+| require events | SKIP | PASS |
+| Promise | SKIP | PASS |
+| async/await | SKIP | PASS |
+| Buffer | SKIP | PASS |
+| JSON parse | SKIP | PASS |
+| Map/Set | SKIP | PASS |
+| RegExp | SKIP | PASS |
 
-> x86: 18/18 — ARM64: 18/18
+> x86: 0/18 — ARM64: 18/18
 
 ### Lang (10 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| perl | FAIL | PASS |
-| ruby | PASS | PASS |
-| php | PASS | PASS |
-| lua | PASS | PASS |
-| bash | PASS | PASS |
-| ash | PASS | PASS |
-| go version | PASS | PASS |
-| go env | PASS | PASS |
-| go compile | FAIL | PASS |
-| clang | PASS | PASS |
+| perl | SKIP | PASS |
+| ruby | SKIP | PASS |
+| php | SKIP | PASS |
+| lua | SKIP | PASS |
+| bash | SKIP | PASS |
+| ash | SKIP | PASS |
+| go version | SKIP | PASS |
+| go env | SKIP | PASS |
+| go compile | SKIP | PASS |
+| clang | SKIP | FAIL |
 
-> x86: 8/10 — ARM64: 10/10
+> x86: 0/10 — ARM64: 9/10
 
-### Network (17 tests)
-
-| Test | x86 | ARM64 |
-|------|:---:|:---:|
-| curl | PASS | PASS |
-| wget | PASS | PASS |
-| ssh | PASS | PASS |
-| scp | PASS | PASS |
-| ping localhost | PASS | PASS |
-| ping 4-pkt | PASS | PASS |
-| netstat | PASS | PASS |
-| ss | PASS | PASS |
-| nslookup localhost | FAIL | PASS |
-| nslookup 8.8.8.8 | FAIL | PASS |
-| dig | PASS | PASS |
-| nc -l + nc->127.0.0.1 | PASS | PASS |
-| nc port-scan | PASS | PASS |
-| socat | PASS | PASS |
-| ip | PASS | PASS |
-| ifconfig | PASS | PASS |
-| openssl | PASS | PASS |
-
-> x86: 15/17 — ARM64: 17/17
-
-### VCS (5 tests)
+### Network (25 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| git | PASS | PASS |
-| git init | PASS | PASS |
-| hg | PASS | PASS |
-| svn | PASS | PASS |
-| git config | PASS | PASS |
+| curl | SKIP | PASS |
+| wget | SKIP | PASS |
+| ssh | SKIP | PASS |
+| scp | SKIP | PASS |
+| ping localhost | SKIP | PASS |
+| ping 4-pkt | SKIP | PASS |
+| netstat | SKIP | PASS |
+| ss | SKIP | PASS |
+| nslookup localhost | SKIP | PASS |
+| nslookup 8.8.8.8 | SKIP | PASS |
+| dig | SKIP | PASS |
+| nc -l + nc->127.0.0.1 | SKIP | PASS |
+| nc port-scan | SKIP | PASS |
+| socat | SKIP | PASS |
+| ip | SKIP | PASS |
+| ifconfig | SKIP | PASS |
+| ip addr (real, no hang) | SKIP | PASS |
+| ip link (real, no hang) | SKIP | PASS |
+| ip -4 addr has 127.0.0.1 | SKIP | PASS |
+| ip route (real, no hang) | SKIP | PASS |
+| ip refused, error text | SKIP | PASS |
+| ip addr, then fallback | SKIP | PASS |
+| ip refused, then fallback | SKIP | PASS |
+| /proc/net/dev has lo | SKIP | PASS |
+| openssl | SKIP | PASS |
 
-> x86: 5/5 — ARM64: 5/5
+> x86: 0/25 — ARM64: 25/25
+
+### VCS (10 tests)
+
+| Test | x86 | ARM64 |
+|------|:---:|:---:|
+| git | SKIP | PASS |
+| git init | SKIP | PASS |
+| hg | SKIP | PASS |
+| svn | SKIP | PASS |
+| git config | SKIP | PASS |
+| gh --version | SKIP | PASS |
+| gh help | SKIP | PASS |
+| gh completion | SKIP | PASS |
+| gh config | SKIP | PASS |
+| gh api (no-auth) | SKIP | PASS |
+
+> x86: 0/10 — ARM64: 10/10
 
 ### Editor (6 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| vi | PASS | PASS |
-| vim | PASS | PASS |
-| nano | PASS | PASS |
-| ed | PASS | PASS |
-| sed -i | PASS | PASS |
-| awk script | PASS | PASS |
+| vi | SKIP | PASS |
+| vim | SKIP | PASS |
+| nano | SKIP | PASS |
+| ed | SKIP | PASS |
+| sed -i | SKIP | PASS |
+| awk script | SKIP | PASS |
 
-> x86: 6/6 — ARM64: 6/6
+> x86: 0/6 — ARM64: 6/6
 
 ### Shell (6 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| bash | PASS | PASS |
-| ash | PASS | PASS |
-| screen | PASS | PASS |
-| tmux | PASS | PASS |
-| timeout | PASS | PASS |
-| time | PASS | PASS |
+| bash | SKIP | PASS |
+| ash | SKIP | PASS |
+| screen | SKIP | PASS |
+| tmux | SKIP | PASS |
+| timeout | SKIP | PASS |
+| time | SKIP | PASS |
 
-> x86: 6/6 — ARM64: 6/6
+> x86: 0/6 — ARM64: 6/6
 
 ### DB (5 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| sqlite3 | PASS | PASS |
-| sqlite3 query | PASS | PASS |
-| redis-cli | PASS | PASS |
-| psql | PASS | PASS |
-| mariadb | PASS | PASS |
+| sqlite3 | SKIP | PASS |
+| sqlite3 query | SKIP | PASS |
+| redis-cli | SKIP | PASS |
+| psql | SKIP | PASS |
+| mariadb | SKIP | PASS |
 
-> x86: 5/5 — ARM64: 5/5
+> x86: 0/5 — ARM64: 5/5
 
 ### Media (6 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| ffmpeg | PASS | PASS |
-| ffprobe | PASS | PASS |
-| convert | PASS | PASS |
-| identify | PASS | PASS |
-| sox | PASS | PASS |
-| gm | PASS | PASS |
+| ffmpeg | SKIP | PASS |
+| ffprobe | SKIP | PASS |
+| convert | SKIP | PASS |
+| identify | SKIP | PASS |
+| sox | SKIP | FAIL |
+| gm | SKIP | FAIL |
 
-> x86: 6/6 — ARM64: 6/6
+> x86: 0/6 — ARM64: 4/6
 
 ### Crypto (8 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| openssl enc | PASS | PASS |
-| sha256sum | PASS | PASS |
-| sha512sum | PASS | PASS |
-| md5sum | PASS | PASS |
-| gpg | PASS | PASS |
-| ssh-keygen | PASS | PASS |
-| base64 enc | PASS | PASS |
-| /dev/urandom | PASS | PASS |
+| openssl enc | SKIP | PASS |
+| sha256sum | SKIP | PASS |
+| sha512sum | SKIP | PASS |
+| md5sum | SKIP | PASS |
+| gpg | SKIP | PASS |
+| ssh-keygen | SKIP | PASS |
+| base64 enc | SKIP | PASS |
+| /dev/urandom | SKIP | PASS |
 
-> x86: 8/8 — ARM64: 8/8
+> x86: 0/8 — ARM64: 8/8
 
 ### SysMon (8 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| ps | PASS | PASS |
-| free | PASS | PASS |
-| uptime | PASS | PASS |
-| /proc/meminfo | PASS | PASS |
-| /proc/cpuinfo | PASS | PASS |
-| /proc/version | PASS | PASS |
-| /dev/null | PASS | PASS |
-| /dev/zero | PASS | PASS |
+| ps | SKIP | PASS |
+| free | SKIP | PASS |
+| uptime | SKIP | PASS |
+| /proc/meminfo | SKIP | PASS |
+| /proc/cpuinfo | SKIP | PASS |
+| /proc/version | SKIP | PASS |
+| /dev/null | SKIP | PASS |
+| /dev/zero | SKIP | PASS |
 
-> x86: 8/8 — ARM64: 8/8
+> x86: 0/8 — ARM64: 8/8
 
 ### Debug (8 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| strace | PASS | PASS |
-| ldd | PASS | PASS |
-| gdb | PASS | PASS |
-| lsof | PASS | PASS |
-| objdump | PASS | PASS |
-| valgrind | PASS | PASS |
-| ltrace | PASS | PASS |
-| perf | PASS | PASS |
+| strace | SKIP | PASS |
+| ldd | SKIP | PASS |
+| gdb | SKIP | PASS |
+| lsof | SKIP | PASS |
+| objdump | SKIP | PASS |
+| valgrind | SKIP | PASS |
+| ltrace | SKIP | PASS |
+| perf | SKIP | PASS |
 
-> x86: 8/8 — ARM64: 8/8
+> x86: 0/8 — ARM64: 8/8
 
 ### PkgMgr (3 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| apk | PASS | PASS |
-| pip3 | PASS | PASS |
-| npm | PASS | PASS |
+| apk | SKIP | PASS |
+| pip3 | SKIP | PASS |
+| npm | SKIP | PASS |
 
-> x86: 3/3 — ARM64: 3/3
+> x86: 0/3 — ARM64: 3/3
 
 ### Signal (4 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| trap | PASS | PASS |
-| kill | PASS | PASS |
-| wait | PASS | PASS |
-| bg job | PASS | PASS |
+| trap | SKIP | PASS |
+| kill | SKIP | PASS |
+| wait | SKIP | PASS |
+| bg job | SKIP | PASS |
 
-> x86: 4/4 — ARM64: 4/4
+> x86: 0/4 — ARM64: 4/4
 
 ### Skill (15 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| yt-dlp (youtube-watcher 287★) | FAIL | PASS |
-| ffmpeg (video-frames 115★) | PASS | PASS |
-| jq (trello 140★) | PASS | PASS |
-| ImageMagick convert (imagemagick) | PASS | PASS |
-| ImageMagick magick (imagemagick) | PASS | PASS |
-| ImageMagick smoke (vision/image-resize) | PASS | PASS |
-| matplotlib (chart-mpl/python-dataviz) | FAIL | PASS |
-| pandas (pandas-skill) | FAIL | PASS |
-| numpy (numpy) | FAIL | PASS |
-| akshare (akshare-stock 76★) | FAIL | PASS |
-| khal (caldav-calendar 216★) | PASS | PASS |
-| vdirsyncer (caldav-calendar 216★) | PASS | PASS |
-| mcporter (mcporter 184★) | PASS | PASS |
-| meitu-cli (meitu-skills 119★) | PASS | PASS |
-| node-edge-tts (edge-tts 29★) | FAIL | PASS |
+| yt-dlp (youtube-watcher 287★) | SKIP | PASS |
+| ffmpeg (video-frames 115★) | SKIP | PASS |
+| jq (trello 140★) | SKIP | PASS |
+| ImageMagick convert (imagemagick) | SKIP | PASS |
+| ImageMagick magick (imagemagick) | SKIP | PASS |
+| ImageMagick smoke (vision/image-resize) | SKIP | PASS |
+| matplotlib (chart-mpl/python-dataviz) | SKIP | PASS |
+| pandas (pandas-skill) | SKIP | PASS |
+| numpy (numpy) | SKIP | PASS |
+| akshare (akshare-stock 76★) | SKIP | PASS |
+| khal (caldav-calendar 216★) | SKIP | FAIL |
+| vdirsyncer (caldav-calendar 216★) | SKIP | FAIL |
+| mcporter (mcporter 184★) | SKIP | FAIL |
+| meitu-cli (meitu-skills 119★) | SKIP | FAIL |
+| node-edge-tts (edge-tts 29★) | SKIP | FAIL |
 
-> x86: 9/15 — ARM64: 15/15
+> x86: 0/15 — ARM64: 10/15
 
 ### AICLIs (4 tests)
 
 | Test | x86 | ARM64 |
 |------|:---:|:---:|
-| bun lang+stdlib | FAIL | PASS |
-| claude --version | FAIL | PASS |
-| claude -p (no-auth) | FAIL | PASS |
-| codex --version | FAIL | PASS |
+| bun lang+stdlib | SKIP | FAIL |
+| claude --version | SKIP | PASS |
+| claude -p (no-auth) | SKIP | PASS |
+| codex --version | SKIP | PASS |
 
-> x86: 0/4 — ARM64: 4/4
+> x86: 0/4 — ARM64: 3/4
+
+### Regress (17 tests)
+
+| Test | x86 | ARM64 |
+|------|:---:|:---:|
+| chromium headless shot | SKIP | PASS |
+| chromium --dump-dom | SKIP | PASS |
+| firefox headless shot | SKIP | PASS |
+| asyncio subprocess | SKIP | PASS |
+| 30 piped children | SKIP | PASS |
+| pty.fork + tty | SKIP | PASS |
+| tmux send/capture | SKIP | PASS |
+| setitimer SIGALRM | SKIP | PASS |
+| kill bg job, wait 143 | SKIP | PASS |
+| node worker_threads | SKIP | PASS |
+| py threads + futex | SKIP | PASS |
+| /proc fd scan vs exits | SKIP | PASS |
+| /proc/self/fd of a pipe | SKIP | PASS |
+| SCM_RIGHTS fd passing | SKIP | PASS |
+| AF_UNIX path socket | SKIP | PASS |
+| sqlite3 WAL file db | SKIP | PASS |
+| git commit + clone | SKIP | PASS |
+
+> x86: 0/17 — ARM64: 17/17
+
+### History (69 tests)
+
+| Test | x86 | ARM64 |
+|------|:---:|:---:|
+| epoll_nested | SKIP | PASS |
+| recv_short_read_keeps_tail | SKIP | PASS |
+| epoll_edge_batch | SKIP | PASS |
+| epoll_oneshot_rearm | SKIP | PASS |
+| epoll_add_during_wait | SKIP | PASS |
+| poll_regular_file | SKIP | PASS |
+| poll_pipe_hangup | SKIP | PASS |
+| poll_while_closing | SKIP | PASS |
+| short_timeouts | SKIP | PASS |
+| accepted_socket_blocks | SKIP | PASS |
+| signal_restarts_read | SKIP | PASS |
+| signal_to_waiting_thread | SKIP | PASS |
+| kill_gone_group | SKIP | PASS |
+| segv_status | SKIP | PASS |
+| sigchld_storm | SKIP | PASS |
+| exit_with_stuck_threads | SKIP | PASS |
+| exec_from_thread | SKIP | PASS |
+| cpu_time_accounting | SKIP | PASS |
+| multiprocessing_pool | SKIP | PASS |
+| condition_timeout | SKIP | PASS |
+| idle_longer_than_a_minute | SKIP | PASS |
+| unix_first_bytes | SKIP | PASS |
+| listen_twice | SKIP | PASS |
+| refused_then_connected | SKIP | PASS |
+| ipv6_socket_takes_ipv4 | SKIP | PASS |
+| sendfile_slow_reader | SKIP | PASS |
+| tcp_echo_many | SKIP | PASS |
+| touch_keeps_other_time | SKIP | PASS |
+| rename_onto_hard_link | SKIP | PASS |
+| deleted_open_file | SKIP | PASS |
+| append_from_processes | SKIP | PASS |
+| locks_between_processes | SKIP | PASS |
+| fifo_opened_as_directory | SKIP | PASS |
+| path_only_descriptor | SKIP | PASS |
+| errno_of_removals | SKIP | PASS |
+| offsets_past_4_gb | SKIP | PASS |
+| relative_paths | SKIP | PASS |
+| names_not_ascii | SKIP | PASS |
+| delete_while_listing | SKIP | PASS |
+| replace_under_readers | SKIP | PASS |
+| tar_keeps_links_and_modes | SKIP | PASS |
+| shared_and_private_maps | SKIP | PASS |
+| file_map_grows | SKIP | PASS |
+| dontneed_reads_zero | SKIP | PASS |
+| huge_reservation | SKIP | PASS |
+| rewritten_code | SKIP | PASS |
+| pidfd_of_an_ended_child | SKIP | PASS |
+| ps_while_processes_start | SKIP | PASS |
+| proc_lists_processes | SKIP | PASS |
+| proc_self_files | SKIP | PASS |
+| uptime_runs_at_one_second | SKIP | PASS |
+| pty_line_and_interrupt | SKIP | PASS |
+| pty_big_output | SKIP | PASS |
+| node 8 thread-pool jobs | SKIP | PASS |
+| node child_process | SKIP | PASS |
+| node http keep-alive | SKIP | PASS |
+| node fs.watch | SKIP | PASS |
+| bash <(...) and >(...) | SKIP | PASS |
+| su to another user | SKIP | PASS |
+| lscpu and nproc agree | SKIP | PASS |
+| gcc builds, program runs | SKIP | PASS |
+| make -j4 | SKIP | PASS |
+| python venv runs | SKIP | PASS |
+| curl from http.server | SKIP | PASS |
+| sqlite3, two writers | SKIP | PASS |
+| rsync a tree | SKIP | PASS |
+| timeout ends a process | SKIP | PASS |
+| flock(1) serializes | SKIP | PASS |
+| pipe reader leaves early | SKIP | PASS |
+
+> x86: 0/69 — ARM64: 69/69
 
 ---
 
@@ -390,21 +503,7 @@
 
 ### x86 only
 
-- `automake` (Build)
-- `perl` (Lang)
-- `go compile` (Lang)
-- `nslookup localhost` (Network)
-- `nslookup 8.8.8.8` (Network)
-- `yt-dlp (youtube-watcher 287★)` (Skill)
-- `matplotlib (chart-mpl/python-dataviz)` (Skill)
-- `pandas (pandas-skill)` (Skill)
-- `numpy (numpy)` (Skill)
-- `akshare (akshare-stock 76★)` (Skill)
-- `node-edge-tts (edge-tts 29★)` (Skill)
-- `bun lang+stdlib` (AICLIs)
-- `claude --version` (AICLIs)
-- `claude -p (no-auth)` (AICLIs)
-- `codex --version` (AICLIs)
+_None_
 
 ### ARM64 only
 

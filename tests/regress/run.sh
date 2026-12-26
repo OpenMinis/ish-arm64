@@ -138,6 +138,54 @@ else
         status=1
     fi
 
+    # A shared file mapping longer than the file: pages the file is grown to
+    # and written through a descriptor show in the mapping (bbolt / etcd).
+    echo
+    echo "########## shared mapping past the end of the file ##########"
+    if "$CC_GUEST" -static -O0 -Wall -o "$GUEST_ROOT/tmp/regress_mmap_shared_grow" \
+            tests/regress/regress_mmap_shared_grow.c; then
+        out=$("$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_mmap_shared_grow 2>/dev/null)
+        echo "$out"
+        echo "$out" | grep -Eq '^[0-9]+ passed, 0 failed$' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_mmap_shared_grow"
+    else
+        echo "failed to build regress_mmap_shared_grow" >&2
+        status=1
+    fi
+
+    # Thousands of 1MB anonymous mappings beyond the low 4GB: the high
+    # address space is handed out at page granularity, not a 512GB subtree
+    # per mapping (cc1 on a big parser.c got ENOMEM after 512 of them).
+    echo
+    echo "########## many small mappings above 4GB ##########"
+    if "$CC_GUEST" -static -O0 -Wall -o "$GUEST_ROOT/tmp/regress_mmap_many" \
+            tests/regress/regress_mmap_many.c; then
+        out=$("$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_mmap_many 2>/dev/null)
+        echo "$out"
+        echo "$out" | grep -Eq '^[0-9]+ passed, 0 failed$' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_mmap_many"
+    else
+        echo "failed to build regress_mmap_many" >&2
+        status=1
+    fi
+
+    # Directory listings: getdents with buffers too small for an entry, the
+    # d_off cookies, telldir/seekdir, rewinddir and lseek on a directory fd.
+    # getdents keeps an entry that did not fit for the next call instead of
+    # seeking the host directory back (telldir an entry twice).
+    echo
+    echo "########## directory listing semantics ##########"
+    if "$CC_GUEST" -static -O0 -Wall -o "$GUEST_ROOT/tmp/regress_dirents" \
+            tests/regress/regress_dirents.c; then
+        out=$("$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_dirents 2>/dev/null)
+        echo "$out"
+        echo "$out" | grep -q '^PASSED: 0 failures$' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_dirents"
+    else
+        echo "failed to build regress_dirents" >&2
+        status=1
+    fi
+
     # A process exiting while its other threads wait in epoll_wait must leave
     # the kernel able to fork. On a fast idle host the safety valve rarely
     # leaks anything, so this passing here is necessary, not sufficient; the
@@ -201,6 +249,30 @@ else
         rm -f "$GUEST_ROOT/tmp/regress_poll_set_change"
     else
         echo "failed to build regress_poll_set_change" >&2
+        status=1
+    fi
+
+    # System V shared memory (kernel/shm.c): PostgreSQL's postmaster interlock.
+    echo
+    echo "########## fifo: poll sees data and hangup, open waits, ENXIO/EPIPE ##########"
+    if "$CC_GUEST" -static -O1 -Wall -o "$GUEST_ROOT/tmp/regress_fifo" tests/regress/regress_fifo.c; then
+        out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_fifo 2>&1; echo "rc=$?")
+        echo "$out" | grep -v '^rc='
+        echo "$out" | grep -q '^fifo ok' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+        rm -f "$GUEST_ROOT/tmp/regress_fifo"
+    else
+        echo "failed to build regress_fifo" >&2
+        status=1
+    fi
+
+    echo "########## sysv shm: shmget/shmat/shmdt/shmctl ##########"
+    if "$CC_GUEST" -static -O1 -Wall -o "$GUEST_ROOT/tmp/regress_shm" tests/regress/regress_shm.c; then
+        out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_shm 2>&1; echo "rc=$?")
+        echo "$out" | grep -v '^rc='
+        echo "$out" | grep -q '^shm ok' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+        rm -f "$GUEST_ROOT/tmp/regress_shm"
+    else
+        echo "failed to build regress_shm" >&2
         status=1
     fi
 

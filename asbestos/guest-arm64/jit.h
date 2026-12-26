@@ -83,6 +83,11 @@ bool jit_edge_taken_biased(addr_t br_pc);
 bool jit_cont_enabled(void);
 void jit_step_end(struct jit_units *units, const struct jit_step *step,
                   const struct gen_state *state, bool more, struct tlb *tlb);
+// A copy of the block an earlier process made of the same code at ip (its
+// units in *units), or NULL: decode it. After compiling, keep the block's
+// stream for the next process (before jit_block() writes into it).
+struct fiber_block *jit_stream_get(addr_t ip, struct tlb *tlb, struct jit_units *units);
+void jit_stream_put(const struct fiber_block *block, const struct jit_units *units, unsigned words, unsigned patch);
 void jit_block(struct fiber_block *block, struct jit_units *units);
 // A block whose translation waits for it to get hot (jit_block() kept its
 // units, block->jit_pending) runs as gadgets and is not chained, so every
@@ -99,6 +104,7 @@ void jit_block_init(struct fiber_block *block);
 // into its translation, made while the owner was the successor, always finds
 // the owner there.
 void jit_block_free(struct fiber_block *block);
+void jit_block_drop(struct fiber_block *block);   // asbestos_free(): the contexts go with the address space
 struct asbestos;
 // The address space is going away: release its module contexts.
 void jit_asbestos_free(struct asbestos *asbestos);

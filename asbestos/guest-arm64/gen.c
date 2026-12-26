@@ -790,6 +790,8 @@ extern void gadget_rbit(void);
 #define SYSREG_ID_ID_AA64ZFR0_EL1 11
 #define SYSREG_ID_CNTVCT_EL0    12  // Virtual counter timer
 #define SYSREG_ID_CNTFRQ_EL0    13  // Counter frequency
+#define SYSREG_ID_CONST         14  // the next code word (the ID registers, crypto_helpers.c)
+bool guest_arm64_id_register(uint32_t key, uint64_t *value);   // crypto_helpers.c
 
 // Memory gadgets
 extern void gadget_load64(void);
@@ -915,7 +917,8 @@ static void gen(struct gen_state *state, uintptr_t thing) {
         return;
     if (state->size >= state->capacity) {
         unsigned new_capacity = state->capacity * 2;
-        struct fiber_block *new_block = realloc(state->block,
+        struct fiber_block *new_block = fiber_block_realloc(state->block,
+                sizeof(*new_block) + state->capacity * sizeof(uintptr_t),
                 sizeof(*new_block) + new_capacity * sizeof(uintptr_t));
         if (new_block == NULL) {
             // Aborting here killed the entire app -- every guest thread, plus
@@ -1014,7 +1017,8 @@ bool gen_start(addr_t addr, struct gen_state *state) {
     }
     state->block_patch_ip = 0;
 
-    struct fiber_block *block = malloc(sizeof(struct fiber_block) + state->capacity * sizeof(uintptr_t));
+    struct fiber_block *block = fiber_block_alloc(fiber_block_arena,
+            sizeof(struct fiber_block) + state->capacity * sizeof(uintptr_t));
     if (block == NULL)
         return false;
     state->block = block;
@@ -2730,6 +2734,16 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
 
             int sysreg_id = -1;
 
+            // The CPU identification registers (MIDR_EL1, ID_AA64*: zig reads
+            // MIDR_EL1 to pick its native CPU): one table with the HVF backend.
+            uint64_t id_value;
+            if (guest_arm64_id_register((insn >> 5) & 0x7fff, &id_value)) {
+                gen(state, (uintptr_t) gadget_mrs_sysreg);
+                gen(state, rt);
+                gen(state, SYSREG_ID_CONST);
+                gen(state, id_value);
+                return 1;
+            }
             // CTR_EL0: op0=3, op1=3, CRn=0, CRm=0, op2=1 (insn & 0xffffffe0 == 0xd53b00e0)
             if (op0 == 3 && op1 == 3 && CRn == 0 && CRm == 0 && op2 == 1) {
                 sysreg_id = SYSREG_ID_CTR_EL0;
@@ -2753,26 +2767,6 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
             // RNDRRS: op0=3, op1=3, CRn=2, CRm=4, op2=1 (ARMv8.5-RNG Reseeded Random Number)
             else if (op0 == 3 && op1 == 3 && CRn == 2 && CRm == 4 && op2 == 1) {
                 sysreg_id = SYSREG_ID_RNDRRS;
-            }
-            // ID_AA64PFR0_EL1: op0=3, op1=0, CRn=0, CRm=4, op2=0
-            else if (op0 == 3 && op1 == 0 && CRn == 0 && CRm == 4 && op2 == 0) {
-                sysreg_id = SYSREG_ID_ID_AA64PFR0_EL1;
-            }
-            // ID_AA64PFR1_EL1: op0=3, op1=0, CRn=0, CRm=4, op2=1
-            else if (op0 == 3 && op1 == 0 && CRn == 0 && CRm == 4 && op2 == 1) {
-                sysreg_id = SYSREG_ID_ID_AA64PFR1_EL1;
-            }
-            // ID_AA64ZFR0_EL1: op0=3, op1=0, CRn=0, CRm=4, op2=4
-            else if (op0 == 3 && op1 == 0 && CRn == 0 && CRm == 4 && op2 == 4) {
-                sysreg_id = SYSREG_ID_ID_AA64ZFR0_EL1;
-            }
-            // ID_AA64ISAR0_EL1: op0=3, op1=0, CRn=0, CRm=6, op2=0
-            else if (op0 == 3 && op1 == 0 && CRn == 0 && CRm == 6 && op2 == 0) {
-                sysreg_id = SYSREG_ID_ID_AA64ISAR0_EL1;
-            }
-            // ID_AA64ISAR1_EL1: op0=3, op1=0, CRn=0, CRm=6, op2=1
-            else if (op0 == 3 && op1 == 0 && CRn == 0 && CRm == 6 && op2 == 1) {
-                sysreg_id = SYSREG_ID_ID_AA64ISAR1_EL1;
             }
             // CNTVCT_EL0: op0=3, op1=3, CRn=14, CRm=0, op2=2
             else if (op0 == 3 && op1 == 3 && CRn == 14 && CRm == 0 && op2 == 2) {
@@ -2876,6 +2870,14 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
         uint32_t rn = (insn >> 5) & 0x1f;
         uint32_t rt = insn & 0x1f;          // desired pair (Rt, Rt+1)
 
+        // Both pairs must start at an even register (Rs<0> or Rt<0> set is
+        // UNDEFINED): a random word that lands here with Rs=30 otherwise
+        // writes the loaded pair over x30 and regs[31], the stack pointer.
+        if ((rs | rt) & 1) {
+            gen_interrupt(state, INT_UNDEFINED);
+            return 0;
+        }
+
         // Generate address from Rn
         gen(state, (uintptr_t) gadget_calc_addr_imm);
         gen(state, rn | (0ULL << 8));  // offset = 0
@@ -2898,6 +2900,11 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
         uint32_t rs = (insn >> 16) & 0x1f;
         uint32_t rn = (insn >> 5) & 0x1f;
         uint32_t rt = insn & 0x1f;
+
+        if ((rs | rt) & 1) {   // odd pair base: UNDEFINED (see above)
+            gen_interrupt(state, INT_UNDEFINED);
+            return 0;
+        }
 
         gen(state, (uintptr_t) gadget_calc_addr_imm);
         gen(state, rn | (0ULL << 8));
@@ -2962,6 +2969,9 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
         // Compute target as full-width address
         addr_t target = state->orig_ip + offset;
 
+        // PRFM (literal): a prefetch hint, nothing to do (opc=11, V=0).
+        if (!V && opc == 3)
+            return 1;
 
         if (V) {
             // SIMD/FP literal load
@@ -3592,11 +3602,9 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
         if (size == 3 && opc == 2 && V == 0)
             return 1;
 
-        if (mode == 2) {
-            // Unprivileged access - not implemented
-            gen_interrupt(state, INT_UNDEFINED);
-            return 0;
-        }
+        // LDTR/STTR (unprivileged): at EL0 the same access as LDUR/STUR.
+        if (mode == 2)
+            mode = 0;
 
         bool is_pre_indexed = (mode == 3);
         bool is_unscaled = (mode == 0);  // STUR/LDUR - offset applied, no writeback

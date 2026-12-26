@@ -16,9 +16,10 @@ import argparse, collections, os, re, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def syscall_names():
+def syscall_names(arch='x86_64'):
+    # The numbers in the file are the guest's: name them from its table.
     names = {}
-    path = os.path.join(HERE, '..', '..', 'kernel', 'arch', 'x86_64', 'calls.c')
+    path = os.path.join(HERE, '..', '..', 'kernel', 'arch', arch, 'calls.c')
     for line in open(path, encoding='utf-8'):
         m = re.match(r'\s*\[(\d+)\]\s*=\s*\(syscall_t\)\s*(\w+)\s*,\s*(?://\s*(\w+))?', line)
         if m:
@@ -55,8 +56,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('file')
     ap.add_argument('--top', type=int, default=15)
+    ap.add_argument('--arch', default='x86_64', choices=['x86_64', 'arm64', 'x86'],
+                    help='the guest architecture the file was recorded under (its syscall numbers)')
     a = ap.parse_args()
-    names = syscall_names()
+    names = syscall_names(args.arch)
     threads = parse(a.file)
     if not threads:
         return print('no threads in', a.file)

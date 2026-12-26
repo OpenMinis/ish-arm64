@@ -47,8 +47,12 @@
     tst w8, #0x3ff
     b.eq 7778f
     // Check poke flag
+#if ISH_OPT
+    ldrb w8, [_cpu, #CPU__poked]
+#else
     ldr x8, [_cpu, #CPU_poked_ptr]
     ldrb w8, [x8]
+#endif
     cbnz w8, 7778f
     sub x8, \reg, #FIBER_BLOCK_code
     str x8, [_cpu, #LOCAL_last_block]
@@ -98,8 +102,12 @@
     str w8, [_cpu, #CPU_cycle]
     tst w8, #0x3ff
     b.eq 7779f
+#if ISH_OPT
+    ldrb w8, [_cpu, #CPU__poked]
+#else
     ldr x8, [_cpu, #CPU_poked_ptr]
     ldrb w8, [x8]
+#endif
     cbnz w8, 7779f
     str x9, [_cpu, #LOCAL_last_block]
     add _pc, x9, #FIBER_BLOCK_code

@@ -557,7 +557,7 @@ COMPAT_TESTS=(
     # (auth/prompt) without deadlocking or crashing — no real API key needed.
     "AICLIs|bun lang+stdlib|/root/.bun/bin/bun /tmp/bun_lang_test.js 2>&1 | grep -q BUN_JS_TEST_PASS"
     "AICLIs|claude --version|claude --version"
-    "AICLIs|claude -p (no-auth)|claude -p hi 2>&1 | grep -qi \"not logged in\\|login\""
+    "AICLIs|claude -p (no-auth)|mkdir -p /tmp/_noauth && HOME=/tmp/_noauth claude -p hi 2>&1 | grep -qi \"not logged in\\|login\""
     "AICLIs|codex --version|codex --version"
 
     # Real-program checks for what kept coming back in the fix history
@@ -588,6 +588,7 @@ COMPAT_TESTS=(
     # see the docstrings in assets/compat_history.py for the commits. Each checks
     # behaviour, passes on a real Linux, and takes seconds.
     "History|epoll_nested|python3 /tmp/compat_history.py epoll_nested"
+    "History|recv_short_read_keeps_tail|python3 /tmp/compat_history.py recv_short_read_keeps_tail"
     "History|epoll_edge_batch|python3 /tmp/compat_history.py epoll_edge_batch"
     "History|epoll_oneshot_rearm|python3 /tmp/compat_history.py epoll_oneshot_rearm"
     "History|epoll_add_during_wait|python3 /tmp/compat_history.py epoll_add_during_wait"

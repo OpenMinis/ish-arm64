@@ -67,6 +67,59 @@ uint32_t guest_arm64_hwcap(void) {
     return always | (ish_host_hwcap & optional) | (ish_host_dotprod ? 1u << 20 : 0) | (ish_host_sha512 ? 1u << 21 : 0);
 }
 
+// The CPU identification registers Linux lets EL0 read (MRS traps, the
+// kernel answers: Documentation/arm64/cpu-feature-registers.rst), with the
+// features AT_HWCAP advertises, so a program that reads them (zig, LLVM's
+// host detection, runtimes' feature probes) and one that reads the aux
+// vector agree. key is op0:op1:CRn:CRm:op2 as the gadget and the HVF
+// backend pack it (bits 5..19 of the instruction). Registers in the ID
+// space that are not listed read as zero, as on Linux; anything outside it
+// is not ours (false).
+bool guest_arm64_id_register(uint32_t key, uint64_t *value) {
+    unsigned op0 = (key >> 14) & 1, op1 = (key >> 11) & 7, crn = (key >> 7) & 0xf, crm = (key >> 3) & 0xf, op2 = key & 7;
+    if (op0 != 1 || op1 != 0 || crn != 0)   // op0 = 3 keeps its low bit only
+        return false;
+    uint32_t hwcap = guest_arm64_hwcap();
+    uint64_t v = 0;
+    if (crm == 0) {
+        switch (op2) {
+            case 0:   // MIDR_EL1: the implementer /proc/cpuinfo names, architecture 0xf (see the ID registers), part and revision 0
+#if defined(__APPLE__)
+                v = 0x61ull << 24 | 0xf << 16;
+#else
+                v = 0xf << 16;
+#endif
+                break;
+            case 5:   // MPIDR_EL1: one affinity level, cpu 0, uniprocessor bit clear as on SMP
+                v = 1ull << 31;
+                break;
+            case 6:   // REVIDR_EL1
+                v = 0;
+                break;
+            default:
+                return false;   // not an ID register (CRm 0 holds others EL0 may not read)
+        }
+    } else if (crm > 7) {
+        return false;
+    } else if (crm == 4 && op2 == 0) {   // ID_AA64PFR0_EL1: EL0 and EL1 AArch64; FP and AdvSIMD implemented (0)
+        v = 0x11;
+    } else if (crm == 6 && op2 == 0) {   // ID_AA64ISAR0_EL1, from AT_HWCAP
+        bool pmull = hwcap & 1 << 4, aes = hwcap & 1 << 3, sha1 = hwcap & 1 << 5, sha2 = hwcap & 1 << 6,
+             crc32 = hwcap & 1 << 7, atomics = hwcap & 1 << 8, dotprod = hwcap & 1 << 20, sha512 = hwcap & 1 << 21;
+        v |= (uint64_t) (pmull ? 2 : aes ? 1 : 0) << 4;
+        v |= (uint64_t) (sha1 ? 1 : 0) << 8;
+        v |= (uint64_t) (sha512 ? 2 : sha2 ? 1 : 0) << 12;
+        v |= (uint64_t) (crc32 ? 1 : 0) << 16;
+        v |= (uint64_t) (atomics ? 2 : 0) << 20;
+        v |= (uint64_t) (dotprod ? 1 : 0) << 44;
+    } else if (crm == 7 && op2 == 0) {   // ID_AA64MMFR0_EL1: 48-bit PA, 16-bit ASID, 4K/16K/64K granules
+        v = 0x101025;
+    }
+    // ID_AA64PFR1, ZFR0, SMFR0, ISAR1/2/3, MMFR1/2/3, DFR0/1, AFR0/1 and the rest: 0
+    *value = v;
+    return true;
+}
+
 /* AES S-box */
 static const uint8_t aes_sbox[256] = {
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,

@@ -3950,7 +3950,9 @@ msub_store:
 //   8 = ID_AA64PFR1_EL1
 //   9 = ID_AA64ISAR0_EL1
 //  10 = ID_AA64ISAR1_EL1
-//  11 = ID_AA64ZFR0_EL1
+//  11 = ID_AA64ZFR0_EL1 (7-11 are no longer emitted: 14 carries them)
+//  12 = CNTVCT_EL0, 13 = CNTFRQ_EL0
+//  14 = a constant, the next code word (MIDR_EL1 and the ID_AA64* registers)
 .gadget mrs_sysreg
     ldr x8, [_pc]           // rt
     ldr x11, [_pc, #8]      // sysreg_id
@@ -3987,6 +3989,8 @@ msub_store:
     b.eq .Lmrs_cntvct_el0
     cmp x11, #13
     b.eq .Lmrs_cntfrq_el0
+    cmp x11, #14
+    b.eq .Lmrs_const
     // Unknown sysreg - return 0
     mov x10, #0
     b .Lmrs_store
@@ -4071,6 +4075,11 @@ msub_store:
 .Lmrs_cntfrq_el0:
     // CNTFRQ_EL0 - Counter-timer frequency
     mrs x10, cntfrq_el0
+    b .Lmrs_store
+.Lmrs_const:
+    // 14 = the value is the next code word (gen.c: the ID registers)
+    ldr x10, [_pc]
+    add _pc, _pc, #8
     b .Lmrs_store
 
 .Lmrs_store:

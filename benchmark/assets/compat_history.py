@@ -789,6 +789,38 @@ def pty_big_output():
     assert os.waitpid(pid, 0)[1] == 0 and n == 1000000, n
 
 
+@case
+def recv_short_read_keeps_tail():
+    """A receive that returns fewer bytes than asked for must not touch the rest
+    of the caller's buffer. iSH copied the whole requested length back from its
+    bounce buffer, so a 5-byte read into a 64 KB buffer (what Node, Go and any
+    HTTP server do) overwrote 65531 bytes of it with uninitialized memory, and
+    paid for a 64 KB copy on every read."""
+    import socket
+    a = socket.socket(); a.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    a.bind(("127.0.0.1", 0)); a.listen(1)
+    cl = socket.socket(); cl.connect(a.getsockname()); sv, _ = a.accept()
+    try:
+        size = 65536
+        buf = bytearray(b"\xAB" * size)
+        sv.sendall(b"hello")
+        got = cl.recv_into(buf, size)
+        assert got == 5, got
+        assert bytes(buf[:5]) == b"hello", bytes(buf[:5])
+        assert buf[5:].count(0xAB) == size - 5, size - 5 - buf[5:].count(0xAB)
+        # the same for recvfrom on a datagram socket
+        u1 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u1.bind(("127.0.0.1", 0))
+        u2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ubuf = bytearray(b"\xCD" * size)
+        u2.sendto(b"xy", u1.getsockname())
+        n, _ = u1.recvfrom_into(ubuf, size)
+        assert n == 2, n
+        assert ubuf[2:].count(0xCD) == size - 2, size - 2 - ubuf[2:].count(0xCD)
+        u1.close(); u2.close()
+    finally:
+        cl.close(); sv.close(); a.close()
+
+
 def main():
     names = sys.argv[1:]
     if names == ["--list"]:

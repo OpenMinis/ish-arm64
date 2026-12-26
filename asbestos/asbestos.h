@@ -6,7 +6,7 @@
 #include "util/sync.h"
 #include "util/macopt.h"
 
-#define FIBER_INITIAL_HASH_SIZE (1 << 10)
+#define FIBER_INITIAL_HASH_SIZE (1 << 12)   // a python start makes 24k blocks: two resizes, not five
 #define FIBER_CACHE_SIZE (1 << 12)  // 4096 entries
 #define FIBER_PAGE_HASH_SIZE (1 << 14)  // ~4-5 blocks per bucket on big programs; invalidation walks a bucket
 
@@ -48,6 +48,20 @@ struct asbestos {
 
     lock_t lock;
     wrlock_t jetsam_lock;
+    // guards `hash` (fiber_lookup/fiber_insert/fiber_block_disconnect); taken
+    // after `lock` when both are needed. Not hashed by jit_abi() (that is
+    // invalidate_gen above).
+    _Atomic int hash_spin;
+
+    // Blocks come from here (after invalidate_gen: jit_abi() hashes its offset) (fiber_block_alloc): chunks of a bump allocator,
+    // a freed block kept by size class for the next of its size. A process's
+    // thousands of blocks are then a few mallocs, and asbestos_free() lets
+    // the chunks go whole instead of freeing each one (a fifth of python's
+    // exit was free()). Blocks over BLOCK_CLASS_MAX bytes are malloc'd.
+    struct block_chunk *block_chunks;
+    char *block_cur, *block_end;
+    void *block_free[96];       // one free list per size class (BLOCK_CLASSES)
+    pthread_mutex_t block_lock;
 #ifdef ISH_JIT
     void *jit_ctxs;             // guest-arm64/jit.c: per-module contexts of this address space
 #endif
@@ -109,6 +123,9 @@ struct fiber_block {
     // pointers to the ip values in the last gadget
     uintptr_t *jump_ip[FIBER_LINKS];
     bool is_jetsam;
+    // Its size class in its asbestos's chunks (fiber_block_alloc), 0 when
+    // malloc'd. In padding on purpose: jit_abi() hashes the offsets below.
+    uint16_t home_class;
 #ifdef ISH_JIT
     // How gen_step() generated it, to do that again (gen_again()): GEN_UNITS,
     // and bit k: it went on with the taken side of the k-th branch it passed.
@@ -141,6 +158,19 @@ extern volatile bool g_trace_highbits;
 // Create a new asbestos
 struct asbestos *asbestos_new(struct mmu *mmu);
 void asbestos_free(struct asbestos *asbestos);
+
+// Memory for a block of size bytes from asbestos's chunks (malloc when NULL
+// or too big), the same again longer, and back. The thread's current one for
+// the generator, which allocates without being told whose block it makes.
+struct fiber_block *fiber_block_alloc(struct asbestos *asbestos, size_t size);
+struct fiber_block *fiber_block_realloc(struct fiber_block *block, size_t old_size, size_t new_size);
+void fiber_block_release(struct fiber_block *block);
+struct asbestos *fiber_block_home(struct fiber_block *block);
+extern __thread struct asbestos *fiber_block_arena;
+// Other memory that lives as long as a block: from the same chunks.
+void *asbestos_mem_alloc(struct asbestos *asbestos, size_t size);
+void asbestos_mem_free(void *p);
+void asbestos_mem_drop(void *p);   // at asbestos_free: the chunks take the rest
 
 // Invalidate all fiber blocks in pages start (inclusive) to end (exclusive).
 // Locks the asbestos. Should only be called by memory.c in conjunction with

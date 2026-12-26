@@ -2,6 +2,7 @@
 #include "debug.h"
 #include <signal.h>
 #include <stdatomic.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
@@ -434,14 +435,43 @@ static void asbestos_drop_all_blocks(struct asbestos *asbestos) {
     jit_asbestos_free(asbestos);
 }
 
+// A thread in a native loop comes back to the run loop (and so out of the
+// world) only when poked: with the fastmem polls it does not count cycles.
+// Julia's threads spinning on a runtime mutex while the region filled never
+// left, the flusher waited for them for good, and the thread that held the
+// mutex waited at the door: everything hung. So the flusher pokes them.
+static void world_poke(void) {
+#ifdef GUEST_64BIT
+    pthread_mutex_lock(&all_asbestos_lock);
+    struct asbestos *a;
+    list_for_each_entry(&all_asbestos, a, all_link) {
+        struct mmu *mmu = a->mmu;
+        mmu_tlbs_lock(mmu);
+        struct tlb *tlb;
+        list_for_each_entry(&mmu->tlbs, tlb, tlbs_link) {
+            if (__atomic_load_n(&tlb->attached, __ATOMIC_ACQUIRE) == NULL)
+                continue;   // not running guest code
+            struct fiber_frame *frame = __atomic_load_n(&tlb->frame, __ATOMIC_ACQUIRE);   // once: tlb_refresh() frees it
+            if (frame != NULL && frame->cpu.poked_ptr != NULL)
+                cpu_poke(&frame->cpu);
+        }
+        mmu_tlbs_unlock(mmu);
+    }
+    pthread_mutex_unlock(&all_asbestos_lock);
+#endif
+}
+
 static void world_leave(void) {
     atomic_fetch_sub(&world_users, 1);
     if (!jit_flush_pending())
         return;
     pthread_mutex_lock(&flush_lock);
     if (jit_flush_pending()) {
-        while (atomic_load(&world_users) > 0)
+        for (unsigned spins = 0; atomic_load(&world_users) > 0; spins++) {
+            if (spins % 20 == 0)   // about every millisecond
+                world_poke();
             usleep(50);
+        }
         pthread_mutex_lock(&all_asbestos_lock);
         struct asbestos *a;
         list_for_each_entry(&all_asbestos, a, all_link)
@@ -489,7 +519,9 @@ struct asbestos *asbestos_new(struct mmu *mmu) {
     fiber_resize_hash(asbestos, FIBER_INITIAL_HASH_SIZE);
     asbestos->page_hash = calloc(FIBER_PAGE_HASH_SIZE, sizeof(*asbestos->page_hash));
     list_init(&asbestos->jetsam);
+    pthread_mutex_init(&asbestos->block_lock, NULL);
     lock_init(&asbestos->lock);
+    atomic_init(&asbestos->hash_spin, 0);
     wrlock_init(&asbestos->jetsam_lock);
     atomic_init(&asbestos->jit_active_threads, 0);
     atomic_init(&asbestos->jetsam_gen, 0);
@@ -500,6 +532,206 @@ struct asbestos *asbestos_new(struct mmu *mmu) {
 static void vm_mmu_gone(struct mmu *mmu);   // guest-x86_64/vm.c
 #endif
 
+// === Block memory ===
+
+#define BLOCK_CHUNK (256u << 10)
+// Size classes: 64-byte steps to 4 KB (blocks), then 1 KB steps to 36 KB
+// (a block's pending units: up to JIT_MAX_UNITS of 32 bytes).
+#define BLOCK_CLASS_SHIFT 6
+#define BLOCK_FINE_CLASSES 64
+#define BLOCK_FINE_MAX (BLOCK_FINE_CLASSES << BLOCK_CLASS_SHIFT)   // 4 KB
+#define BLOCK_COARSE_SHIFT 10
+#define BLOCK_COARSE_CLASSES 32
+#define BLOCK_CLASS_MAX (BLOCK_FINE_MAX + (BLOCK_COARSE_CLASSES << BLOCK_COARSE_SHIFT))   // 36 KB
+#define BLOCK_CLASSES (BLOCK_FINE_CLASSES + BLOCK_COARSE_CLASSES)
+static inline size_t arena_class_size(unsigned cls) {
+    return cls <= BLOCK_FINE_CLASSES ? (size_t) cls << BLOCK_CLASS_SHIFT
+        : BLOCK_FINE_MAX + ((size_t) (cls - BLOCK_FINE_CLASSES) << BLOCK_COARSE_SHIFT);
+}
+// Chunks a gone address space left, for the next one: the host's malloc
+// returns allocations this big to the kernel, so a new process would fault
+// every page of every chunk in again.
+#define CHUNK_POOL_MAX 128   // 32 MB
+_Static_assert(BLOCK_CLASSES == sizeof(((struct asbestos *) 0)->block_free) / sizeof(void *), "block_free[] size");
+static struct block_chunk *chunk_pool;
+static unsigned chunk_pool_n;
+static pthread_mutex_t chunk_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+// Chunks are BLOCK_CHUNK-aligned, so a block finds its chunk, and with it
+// its asbestos, from its own address: no pointer in the block.
+struct block_chunk {
+    struct asbestos *owner;
+    struct block_chunk *next;
+    char memory[];
+};
+static inline struct block_chunk *block_chunk_of(struct fiber_block *block) {
+    return (struct block_chunk *) ((uintptr_t) block & ~(uintptr_t) (BLOCK_CHUNK - 1));
+}
+__thread struct asbestos *fiber_block_arena;
+
+// Memory of size class cls (1..BLOCK_CLASSES) from asbestos's chunks, or NULL.
+static void *arena_take(struct asbestos *asbestos, unsigned cls) {
+    size_t rounded = arena_class_size(cls);
+    pthread_mutex_lock(&asbestos->block_lock);
+    void *p = asbestos->block_free[cls - 1];
+    if (p != NULL) {
+        asbestos->block_free[cls - 1] = *(void **) p;
+    } else {
+        if ((size_t) (asbestos->block_end - asbestos->block_cur) < rounded) {
+            struct block_chunk *chunk = NULL;
+            pthread_mutex_lock(&chunk_pool_lock);
+            if (chunk_pool != NULL) {
+                chunk = chunk_pool;
+                chunk_pool = chunk->next;
+                chunk_pool_n--;
+            }
+            pthread_mutex_unlock(&chunk_pool_lock);
+            if (chunk == NULL) {
+                void *memory;
+                if (posix_memalign(&memory, BLOCK_CHUNK, BLOCK_CHUNK) != 0) {
+                    pthread_mutex_unlock(&asbestos->block_lock);
+                    return NULL;
+                }
+                chunk = memory;
+            }
+            chunk->owner = asbestos;
+            chunk->next = asbestos->block_chunks;
+            asbestos->block_chunks = chunk;
+            asbestos->block_cur = chunk->memory;
+            asbestos->block_end = (char *) chunk + BLOCK_CHUNK;
+        }
+        p = asbestos->block_cur;
+        asbestos->block_cur += rounded;
+    }
+    pthread_mutex_unlock(&asbestos->block_lock);
+    return p;
+}
+
+static void arena_give(void *p, unsigned cls) {
+    struct asbestos *asbestos = block_chunk_of(p)->owner;
+    pthread_mutex_lock(&asbestos->block_lock);
+    *(void **) p = asbestos->block_free[cls - 1];
+    asbestos->block_free[cls - 1] = p;
+    pthread_mutex_unlock(&asbestos->block_lock);
+}
+
+static inline unsigned arena_class(size_t size) {
+    if (size <= BLOCK_FINE_MAX)
+        return (unsigned) ((size + (1 << BLOCK_CLASS_SHIFT) - 1) >> BLOCK_CLASS_SHIFT);   // 1..64
+    return BLOCK_FINE_CLASSES + (unsigned) ((size - BLOCK_FINE_MAX + (1 << BLOCK_COARSE_SHIFT) - 1) >> BLOCK_COARSE_SHIFT);
+}
+
+struct fiber_block *fiber_block_alloc(struct asbestos *asbestos, size_t size) {
+    struct fiber_block *block;
+    if (asbestos == NULL || size > BLOCK_CLASS_MAX) {
+        block = malloc(size);
+        if (block == NULL)
+            return NULL;
+        block->home_class = 0;
+        return block;
+    }
+    unsigned cls = arena_class(size);
+    block = arena_take(asbestos, cls);
+    if (block == NULL)
+        return NULL;
+    block->home_class = (uint16_t) cls;
+    return block;
+}
+
+void fiber_block_release(struct fiber_block *block) {
+    if (block->home_class == 0)
+        free(block);
+    else
+        arena_give(block, block->home_class);
+}
+
+struct asbestos *fiber_block_home(struct fiber_block *block) {
+    return block->home_class == 0 ? NULL : block_chunk_of(block)->owner;
+}
+
+// Other per-block memory (a block's pending units): the same chunks, with
+// the class in a header word, so it too goes with the address space.
+struct arena_hdr {
+    uint64_t cls;
+    uint64_t pad;
+};
+void *asbestos_mem_alloc(struct asbestos *asbestos, size_t size) {
+    struct arena_hdr *h;
+    size += sizeof(*h);
+    if (asbestos == NULL || size > BLOCK_CLASS_MAX) {
+        h = malloc(size);
+        if (h == NULL)
+            return NULL;
+        h->cls = 0;
+        return h + 1;
+    }
+    unsigned cls = arena_class(size);
+    h = arena_take(asbestos, cls);
+    if (h == NULL)
+        return NULL;
+    h->cls = cls;
+    return h + 1;
+}
+
+void asbestos_mem_free(void *p) {
+    if (p == NULL)
+        return;
+    struct arena_hdr *h = (struct arena_hdr *) p - 1;
+    if (h->cls == 0)
+        free(h);
+    else
+        arena_give(h, (unsigned) h->cls);
+}
+
+// Its address space is going (asbestos_free): only malloc'd memory needs freeing.
+void asbestos_mem_drop(void *p) {
+    if (p == NULL)
+        return;
+    struct arena_hdr *h = (struct arena_hdr *) p - 1;
+    if (h->cls == 0)
+        free(h);
+}
+
+struct fiber_block *fiber_block_realloc(struct fiber_block *block, size_t old_size, size_t new_size) {
+    if (block->home_class == 0) {
+        struct fiber_block *bigger = realloc(block, new_size);
+        if (bigger != NULL)
+            bigger->home_class = 0;
+        return bigger;
+    }
+    // (old_size is the block's own; its header lies within it)
+    if (new_size <= arena_class_size(block->home_class))
+        return block;   // room in its class already
+    struct fiber_block *bigger = fiber_block_alloc(block_chunk_of(block)->owner, new_size);
+    if (bigger == NULL)
+        return NULL;
+    uint16_t cls = bigger->home_class;
+    memcpy(bigger, block, old_size);
+    bigger->home_class = cls;
+    fiber_block_release(block);
+    return bigger;
+}
+
+static void block_chunks_free(struct asbestos *asbestos) {
+    struct block_chunk *chunk = asbestos->block_chunks;
+    while (chunk != NULL) {
+        struct block_chunk *next = chunk->next;
+        pthread_mutex_lock(&chunk_pool_lock);
+        if (chunk_pool_n < CHUNK_POOL_MAX) {
+            chunk->owner = NULL;
+            chunk->next = chunk_pool;
+            chunk_pool = chunk;
+            chunk_pool_n++;
+            chunk = NULL;
+        }
+        pthread_mutex_unlock(&chunk_pool_lock);
+        free(chunk);
+        chunk = next;
+    }
+    asbestos->block_chunks = NULL;
+    asbestos->block_cur = asbestos->block_end = NULL;
+    pthread_mutex_destroy(&asbestos->block_lock);
+}
+
 void asbestos_free(struct asbestos *asbestos) {
 #if defined(ISH_JIT) && ISH_JIT_FLUSH
     pthread_mutex_lock(&all_asbestos_lock);
@@ -509,18 +741,39 @@ void asbestos_free(struct asbestos *asbestos) {
 #if ISH_HOST_VM
     vm_mmu_gone(asbestos->mmu);
 #endif
+    // Every block goes, and the lists with them: no taking each out of its
+    // hash chain, page lists and the jump lists of its predecessors
+    // (fiber_block_disconnect), which was most of the cost of freeing.
     for (size_t i = 0; i < asbestos->hash_size; i++) {
         struct fiber_block *block, *tmp;
         if (list_null(&asbestos->hash[i]))
             continue;
         list_for_each_entry_safe(&asbestos->hash[i], block, tmp, chain) {
-            fiber_block_free(asbestos, block);
+#ifdef ISH_JIT
+            jit_block_drop(block);   // its contexts go below (jit_asbestos_free)
+#endif
+#ifdef ISH_XJIT
+            xjit_block_free(block);
+#endif
+            if (block->home_class == 0)
+                free(block);   // the rest go with the chunks
         }
     }
-    fiber_free_jetsam(asbestos);
+    struct fiber_block *block, *tmp;
+    list_for_each_entry_safe(&asbestos->jetsam, block, tmp, jetsam) {
+#ifdef ISH_JIT
+        jit_block_drop(block);
+#endif
+#ifdef ISH_XJIT
+        xjit_block_free(block);
+#endif
+        if (block->home_class == 0)
+            free(block);
+    }
 #ifdef ISH_JIT
     jit_asbestos_free(asbestos);
 #endif
+    block_chunks_free(asbestos);
     free(asbestos->page_hash);
     free(asbestos->hash);
     free(asbestos);
@@ -557,6 +810,7 @@ void asbestos_invalidate_range(struct asbestos *absestos, page_t start, page_t e
                         continue;
                     fiber_block_disconnect(absestos, block);
                     block->is_jetsam = true;
+                    __atomic_store_n(&block->native_entry, 0, __ATOMIC_RELEASE);   // native code enters it through the slow path, which looks at is_jetsam
                     list_add(&absestos->jetsam, &block->jetsam);
                     ish_diag_add(DIAG_JETSAM_ADDED, 1);   // [FEAT-261027-15]
                     did_invalidate = true;
@@ -580,6 +834,7 @@ void asbestos_invalidate_range(struct asbestos *absestos, page_t start, page_t e
                     continue;
                 fiber_block_disconnect(absestos, block);
                 block->is_jetsam = true;
+                __atomic_store_n(&block->native_entry, 0, __ATOMIC_RELEASE);   // native code enters it through the slow path, which looks at is_jetsam
                 list_add(&absestos->jetsam, &block->jetsam);
                 ish_diag_add(DIAG_JETSAM_ADDED, 1);   // [FEAT-261027-15]
                 did_invalidate = true;
@@ -623,6 +878,7 @@ void asbestos_invalidate_all(struct asbestos *asbestos) {
             list_for_each_entry_safe(blocks, block, tmp, page[i]) {
                 fiber_block_disconnect(asbestos, block);
                 block->is_jetsam = true;
+                __atomic_store_n(&block->native_entry, 0, __ATOMIC_RELEASE);   // native code enters it through the slow path, which looks at is_jetsam
                 list_add(&asbestos->jetsam, &block->jetsam);
                 ish_diag_add(DIAG_JETSAM_ADDED, 1);   // [FEAT-261027-15]
                 did_invalidate = true;
@@ -639,6 +895,35 @@ void asbestos_invalidate_all(struct asbestos *asbestos) {
 // low bucket bits come from bits 2+ (x86 keeps its byte-granular low bits).
 static inline size_t fiber_hash(addr_t addr, size_t size) {
     return (size_t) (addr ^ (addr >> 2) ^ (addr >> 19)) & (size - 1);
+}
+
+// The block hash is read on every block-cache miss by every thread of the
+// address space, and written only when a block is compiled or dropped. It
+// used to be read under asbestos->lock, which a compile holds for tens of
+// microseconds: the other threads queued on the mutex and every unlock woke
+// one with a syscall (a JVM with eight threads spent 40% of its host CPU in
+// that handoff). A spinlock of its own around the few loads of a lookup
+// keeps lookups off the compile lock; blocks found stay valid the way they
+// always did (jetsam_lock, not asbestos->lock, governs their lifetime).
+// Order: asbestos->lock, then hash_lock; never the other way.
+static inline void hash_lock(struct asbestos *asbestos) {
+    unsigned spins = 0;
+    while (atomic_exchange_explicit(&asbestos->hash_spin, 1, memory_order_acquire)) {
+        while (atomic_load_explicit(&asbestos->hash_spin, memory_order_relaxed)) {
+            if (++spins < 256) {
+#if defined(__aarch64__)
+                __asm__ volatile("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+                __asm__ volatile("pause");
+#endif
+            } else {
+                sched_yield();
+            }
+        }
+    }
+}
+static inline void hash_unlock(struct asbestos *asbestos) {
+    atomic_store_explicit(&asbestos->hash_spin, 0, memory_order_release);
 }
 
 static void fiber_resize_hash(struct asbestos *asbestos, size_t new_size) {
@@ -662,25 +947,32 @@ static void fiber_insert(struct asbestos *asbestos, struct fiber_block *block) {
     asbestos->mem_used += block->used;
     asbestos->num_blocks++;
     // target an average hash chain length of 1-2
+    hash_lock(asbestos);
     if (asbestos->num_blocks >= asbestos->hash_size * 2)
-        fiber_resize_hash(asbestos, asbestos->hash_size * 2);
+        fiber_resize_hash(asbestos, asbestos->hash_size * 4);   // few rounds: each moves every block
 
     list_init_add(&asbestos->hash[fiber_hash(block->addr, asbestos->hash_size)], &block->chain);
+    hash_unlock(asbestos);
     list_init_add(blocks_list(asbestos, PAGE(block->addr), 0), &block->page[0]);
     if (PAGE(block->addr) != PAGE(block->end_addr))
         list_init_add(blocks_list(asbestos, PAGE(block->end_addr), 1), &block->page[1]);
 }
 
 static struct fiber_block *fiber_lookup(struct asbestos *asbestos, addr_t addr) {
+    hash_lock(asbestos);
     struct list *bucket = &asbestos->hash[fiber_hash(addr, asbestos->hash_size)];
-    if (list_null(bucket))
-        return NULL;
-    struct fiber_block *block;
-    list_for_each_entry(bucket, block, chain) {
-        if (block->addr == addr)
-            return block;
+    struct fiber_block *found = NULL;
+    if (!list_null(bucket)) {
+        struct fiber_block *block;
+        list_for_each_entry(bucket, block, chain) {
+            if (block->addr == addr) {
+                found = block;
+                break;
+            }
+        }
     }
-    return NULL;
+    hash_unlock(asbestos);
+    return found;
 }
 
 #if defined(ISH_XJIT) && defined(GUEST_X86_64)
@@ -688,6 +980,7 @@ static struct fiber_block *fiber_lookup(struct asbestos *asbestos, addr_t addr) 
 // fiber_block_compile() did, for the instruction log; then translate.
 static void fiber_block_promote(struct fiber_block *block, struct tlb *tlb) {
     struct gen_state state;
+    fiber_block_arena = NULL;   // a throwaway block: plain malloc
     if (!gen_start(block->addr, &state))
         return;
     while (true) {
@@ -726,7 +1019,7 @@ static void fiber_block_promote(struct fiber_block *block, struct tlb *tlb) {
             }
         }
     }
-    free(state.block);
+    fiber_block_release(state.block);
 }
 #endif
 
@@ -748,6 +1041,22 @@ static struct fiber_block *fiber_block_compile_locked(addr_t ip, struct tlb *tlb
     ISH_SIGNPOST_SCOPE_BEGIN(jit, "block_compile", _bc_spid);
     struct gen_state state;
     TRACE("%d %08x --- compiling:\n", current_pid(), ip);
+    fiber_block_arena = tlb->mmu->asbestos;
+#ifdef ISH_JIT
+    struct jit_units *jit_units = jit_units_begin();
+#ifdef GUEST_ARM64
+    // An earlier process decoded this very code: its stream, no decoding (and
+    // no block allocated to be thrown away). A prebuilt gadget comes first.
+    if (jit_units && (!native_offload_prebuilt_active() || native_offload_prebuilt_lookup(ip) == NULL)) {
+        struct fiber_block *kept = jit_stream_get(ip, tlb, jit_units);
+        if (kept) {
+            jit_block(kept, jit_units);
+            ISH_SIGNPOST_SCOPE_END(jit, "block_compile", _bc_spid);
+            return kept;
+        }
+    }
+#endif
+#endif
     if (!gen_start(ip, &state))
         return NULL;
 #ifdef GUEST_ARM64
@@ -760,7 +1069,7 @@ static struct fiber_block *fiber_block_compile_locked(addr_t ip, struct tlb *tlb
         if (spec != NULL) {
             gen_prebuilt_block(&state, (void *) spec);
             if (state.oom) {  // see the OOM note at the tail of this function
-                free(state.block);
+                fiber_block_release(state.block);
                 ISH_SIGNPOST_SCOPE_END(jit, "block_compile", _bc_spid);
                 return NULL;
             }
@@ -772,7 +1081,6 @@ static struct fiber_block *fiber_block_compile_locked(addr_t ip, struct tlb *tlb
     }
 #endif
 #ifdef ISH_JIT
-    struct jit_units *jit_units = jit_units_begin();
     state.units = jit_units != NULL;
     if (state.units)
         state.block->gen_how |= GEN_UNITS;
@@ -817,7 +1125,7 @@ static struct fiber_block *fiber_block_compile_locked(addr_t ip, struct tlb *tlb
     // would keep growing. After a failed realloc they can exceed the block's
     // real capacity, so running gen_end() here would overflow the heap.
     if (state.oom) {
-        free(state.block);
+        fiber_block_release(state.block);
         ISH_SIGNPOST_SCOPE_END(jit, "block_compile", _bc_spid);
         return NULL;
     }
@@ -828,6 +1136,9 @@ static struct fiber_block *fiber_block_compile_locked(addr_t ip, struct tlb *tlb
     assert(state.ip - ip <= PAGE_SIZE);
     state.block->used = state.capacity;
 #ifdef ISH_JIT
+#ifdef GUEST_ARM64
+    jit_stream_put(state.block, jit_units, state.size, state.block_patch_ip);
+#endif
     jit_block(state.block, jit_units);
 #endif
 #ifdef ISH_XJIT
@@ -868,6 +1179,7 @@ static void fiber_fix_fault_pc(struct asbestos *asbestos, struct fiber_frame *fr
     // may have consumed some of its arguments); its unit spans the first unit
     // whose end reaches pos.
     struct gen_state state;
+    fiber_block_arena = NULL;   // a throwaway block: plain malloc
     if (!gen_again(block_addr, how, &state))
         return;
     addr_t fault_pc = 0;
@@ -886,7 +1198,7 @@ static void fiber_fix_fault_pc(struct asbestos *asbestos, struct fiber_frame *fr
         if (!more || state.ip - block_addr >= PAGE_SIZE - 15)
             break;
     }
-    free(state.block);
+    fiber_block_release(state.block);
     frame->cpu.segfault_block_pc = block_addr;
     frame->cpu.segfault_precise_pc = fault_pc;
 }
@@ -961,7 +1273,11 @@ static void fiber_block_disconnect(struct asbestos *asbestos, struct fiber_block
         asbestos->mem_used -= block->used;
         asbestos->num_blocks--;
     }
+    if (asbestos != NULL)
+        hash_lock(asbestos);
     list_remove(&block->chain);
+    if (asbestos != NULL)
+        hash_unlock(asbestos);
     for (int i = 0; i < 2; i++)
         list_remove_safe(&block->page[i]);
     for (int i = 0; i < FIBER_LINKS; i++) {
@@ -991,7 +1307,7 @@ static void fiber_block_free(struct asbestos *asbestos, struct fiber_block *bloc
 #ifdef ISH_XJIT
     xjit_block_free(block);
 #endif
-    free(block);
+    fiber_block_release(block);
 }
 
 static void fiber_free_jetsam(struct asbestos *asbestos) {
@@ -1005,7 +1321,7 @@ static void fiber_free_jetsam(struct asbestos *asbestos) {
 #ifdef ISH_XJIT
         xjit_block_free(block);
 #endif
-        free(block);
+        fiber_block_release(block);
         freed++;
     }
     ish_diag_add(DIAG_JETSAM_FREED, freed);   // [FEAT-261027-15]
@@ -1062,7 +1378,7 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
             read_wrunlock(&asbestos->jetsam_lock);
             return INT_GPF;
         }
-        tlb->frame = frame;
+        __atomic_store_n(&tlb->frame, frame, __ATOMIC_RELEASE);   // pokers read it (world_poke)
     } else if (caches_stale) {
         // ret_cache holds pointers into block->code; must clear on invalidation
         memset(frame->ret_cache, 0, sizeof(frame->ret_cache));
@@ -1231,6 +1547,10 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
 #ifdef FASTMEM
                 mmu_fill_lazy(asbestos->mmu, ip);
 #endif
+                // Compiled already by this or another thread: no need for the
+                // compile lock, which another thread's compile may hold.
+                block = fiber_lookup(asbestos, ip);
+                if (block == NULL) {
                 lock(&asbestos->lock);
                 block = fiber_lookup(asbestos, ip);
                 if (block == NULL) {
@@ -1252,8 +1572,9 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 } else {
                     TRACE("%d %08x --- missed cache\n", current_pid(), ip);
                 }
-                cache[cache_index] = block;
                 unlock(&asbestos->lock);
+                }
+                cache[cache_index] = block;
             }
         }
         // ISH_NO_CHAIN=1: never patch direct-jump chains between blocks, so
@@ -1288,6 +1609,7 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                     if (nb != NULL) {
                         fiber_block_disconnect(asbestos, block);
                         block->is_jetsam = true;
+                        __atomic_store_n(&block->native_entry, 0, __ATOMIC_RELEASE);   // native code enters it through the slow path, which looks at is_jetsam
                         list_add(&asbestos->jetsam, &block->jetsam);
                         asbestos->invalidate_gen++;
                         fiber_insert(asbestos, nb);
@@ -1579,6 +1901,7 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
 
 static int cpu_single_step(struct cpu_state *cpu, struct tlb *tlb) {
     struct gen_state state;
+    fiber_block_arena = NULL;   // a throwaway block: plain malloc
     if (!gen_start(CPU_IP(cpu), &state))
         return INT_GPF;
     gen_step(&state, tlb);
@@ -1638,10 +1961,17 @@ uint64_t prebuilt_call(struct cpu_state *cpu, struct tlb *tlb, addr_t target_pc)
     for (int i = 0; i < 18; i++) cpu->regs[i] = nested.regs[i];  // x0..x17 caller-saved
     cpu->sp = nested.sp;
 
-    // Free the nested frame and restore the outer one.
-    if (tlb->frame != NULL && tlb->frame != outer_frame)
-        free(tlb->frame);
-    tlb->frame = outer_frame;
+    // Restore the outer frame, then free the nested one once no poker
+    // (world_poke, mem_poke_readers) can still be looking at it.
+    struct fiber_frame *nested_frame = tlb->frame;
+    __atomic_store_n(&tlb->frame, outer_frame, __ATOMIC_RELEASE);
+    if (nested_frame != NULL && nested_frame != outer_frame) {
+        if (tlb->listed != NULL) {
+            mmu_tlbs_lock(tlb->listed);
+            mmu_tlbs_unlock(tlb->listed);
+        }
+        free(nested_frame);
+    }
     return ret;
 }
 #endif
@@ -1803,8 +2133,14 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     (void) enter;
 #endif
 
-    lock(&asbestos->lock);
-    if (!list_empty(&asbestos->jetsam)) {
+    // A look at the list without the lock first: every thread comes here at
+    // every quantum (after each system call), and taking the lock to find
+    // the list empty, which it nearly always is, had a dozen threads
+    // sleeping on it (an eighth of typst's mutex waits). A block put on the
+    // list meanwhile is seen at a later quantum.
+    if (__atomic_load_n(&asbestos->jetsam.next, __ATOMIC_RELAXED) != &asbestos->jetsam) {
+        lock(&asbestos->lock);
+        bool any = !list_empty(&asbestos->jetsam);
         unlock(&asbestos->lock);
 
         // Write lock ensures all JIT threads have exited (they hold read lock).
@@ -1813,14 +2149,12 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         // multi-writer contention pattern that can wedge macOS psynch rwlock
         // when many node/npm worker threads all try to clean jetsam at once.
         // (The jetsam list will still get drained by whichever thread wins.)
-        if (write_wrtrylock(&asbestos->jetsam_lock)) {
+        if (any && write_wrtrylock(&asbestos->jetsam_lock)) {
             lock(&asbestos->lock);
             fiber_free_jetsam(asbestos);
             unlock(&asbestos->lock);
             write_wrunlock(&asbestos->jetsam_lock);
         }
-    } else {
-        unlock(&asbestos->lock);
     }
 
     return interrupt;

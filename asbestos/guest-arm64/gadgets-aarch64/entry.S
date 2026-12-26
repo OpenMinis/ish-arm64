@@ -82,26 +82,34 @@ fiber_ret_chain:
 #else
     // Check bit 63: if set, it's a fake_ip (unchained) → return to main loop
     tbnz _pc, #63, fiber_ret_now
-    // Check if we've been poked (timer interrupt pending)
+#if ISH_OPT
+    // Cycle counter: exit to main loop every 1024 blocks for TLB sync and
+    // timer processing. This replaces the per-chain mem_changes check with
+    // a cheaper counter — same approach as inline_chain and indirect_dispatch.
+    // The main loop's tlb_refresh handles actual TLB synchronization.
+    ldr w8, [_cpu, #CPU_cycle]
+    add w8, w8, #1
+    str w8, [_cpu, #CPU_cycle]
+    tst w8, #0x3ff
+    b.eq poke
+    ldrb w8, [_cpu, #CPU__poked]
+    cbnz w8, poke
+#else
     ldr x8, [_cpu, #CPU_poked_ptr]
     ldrb w8, [x8]
     cbnz w8, poke
     // Check if page table changed (mem_changes mismatch).
-    // On macOS, munmap+mmap reuses host virtual addresses, so stale TLB entries
-    // silently read/write wrong data (no SIGSEGV). Must return to main loop
-    // for TLB flush when the page table has changed.
     ldr x8, [_tlb, #(-TLB_entries + 16)]   // tlb->mem_changes (unsigned, at offset 16)
     ldr x9, [_tlb, #-TLB_entries]           // tlb->mmu
     ldr x9, [x9, #16]                       // mmu->changes (uint64_t, at offset 16)
     cmp w8, w9                              // compare as 32-bit (mem_changes is unsigned)
     b.ne poke                               // if changed, return to main loop for flush
+#endif
     // Record last_block for block chaining in main loop
     sub x8, _pc, #FIBER_BLOCK_code
     str x8, [_cpu, #LOCAL_last_block]
     // Continue executing in JIT — this is the fast path
-    // Guard: check that the next gadget pointer is not null (stale/freed block)
     ldr x8, [_pc], #8
-    cbz x8, chain_null_gadget
     br x8
 #endif
 
@@ -159,8 +167,12 @@ fiber_ret:
     ldr w9, [_cpu, #CPU_cycle]
     tst w9, #0x3ff
     b.eq fiber_ret_now
+#if ISH_OPT
+    ldrb w9, [_cpu, #CPU__poked]
+#else
     ldr x9, [_cpu, #CPU_poked_ptr]
     ldrb w9, [x9]
+#endif
     cbnz w9, fiber_ret_now
     add _pc, x8, #FIBER_BLOCK_code
     gret

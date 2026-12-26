@@ -1,5 +1,6 @@
 #include "../../gadgets-generic.h"
 #include "cpu-offsets.h"
+#include "util/macopt.h"
 
 // === DEBUG ISOLATION SWITCHES ===
 // Uncomment to disable specific JIT optimizations for debugging:
