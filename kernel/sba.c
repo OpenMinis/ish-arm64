@@ -831,13 +831,27 @@ static uint64_t sba_small(void) {
     return (uint64_t) v;
 }
 
+// Whether the whole chunks [a, b) (shadow offsets) are such a run. Not with
+// file pages on Linux (sba.h: filemap): the window and the alias map the file
+// each for itself, so zeroes written to the one never show in the other, and
+// native code read the old file instead (apk crashed there every time).
+static bool keep_in_place(struct sba_region *r, uint64_t a, uint64_t b) {
+#ifdef __linux__
+    if (r->fd >= 0 && filemap_any(r, a, b))
+        return false;
+#else
+    (void) r;
+#endif
+    return b - a <= sba_small();
+}
+
 // Fresh zero pages for the whole chunks of [a, b) (shadow offsets), zeroes
 // written into the partial ones.
 static void zero_range(struct sba_region *r, uint64_t a, uint64_t b) {
     char *base = r->base;
     touch(r, a, b);
     uint64_t lo = (a + SBA_CHUNK - 1) & ~(SBA_CHUNK - 1), hi = b & ~(SBA_CHUNK - 1);
-    if (lo >= hi || hi - lo <= sba_small()) {
+    if (lo >= hi || keep_in_place(r, lo, hi)) {
         memset(base + a, 0, b - a);
     } else {
         memset(base + a, 0, lo - a);
@@ -898,7 +912,7 @@ void sba_release(struct mem *mem, page_t start, pages_t pages) {
         uint64_t busy = n == (page_t) (lim >> PAGE_BITS) ? lim :
                         ((uint64_t) n << PAGE_BITS) & ~(uint64_t) (SBA_CHUNK - 1);
         if (busy > c) {
-            if (busy - c <= sba_small()) {
+            if (keep_in_place(mem->sba, c, busy)) {
                 // kept (zeroed when mapped again); the alias's pages were
                 // closed by sba_invalidate() and still are the window's
                 hvf_region_remap(mem->sba, c, busy);
