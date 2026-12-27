@@ -126,9 +126,9 @@ static dev_t_ realfs_devnum_for_path(const char *path) {
 
 struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mode) {
     int real_flags = open_flags_real_from_fake(flags);
-    // A FIFO node must not make the open wait for its other side: the pipe
-    // standing in for it is joined in generic_openat (fs/fifo.c), which
-    // waits as Linux does. Nothing else notices O_NONBLOCK on an open
+    // A FIFO node must not make the open wait for its other side:
+    // generic_openat does that (fifo_open), as Linux does and with every
+    // open counted. Nothing else notices O_NONBLOCK on an open
     // (regular files and directories ignore it) and realfs_getflags hides
     // it until the guest's own F_SETFL.
     bool nonblock_extra = !(flags & (O_NONBLOCK_ | O_PATH_));
@@ -140,11 +140,18 @@ struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mod
         sctimes_begin(&sct_m);
     int fd_no = openat(mount->root_fd, fix_path(path), real_flags, mode);
     // ENXIO: a FIFO opened for writing with no reader on the host side (or
-    // a device nobody drives, which generic_openat sorts out). Open it
-    // read-write, which never waits, to have the node for the fstat and
-    // fifo_adopt; the mode asked for is kept in the guest flags.
-    if (fd_no < 0 && errno == ENXIO && nonblock_extra)
-        fd_no = openat(mount->root_fd, fix_path(path), (real_flags & ~O_ACCMODE) | O_RDWR, mode);
+    // a device nobody drives, which generic_openat sorts out). With a reader
+    // there for as long as it takes, the open goes through; fifo_open then
+    // waits for a real one.
+    if (fd_no < 0 && errno == ENXIO && nonblock_extra) {
+        int reader = openat(mount->root_fd, fix_path(path), O_RDONLY | O_NONBLOCK);
+        if (reader >= 0) {
+            fd_no = openat(mount->root_fd, fix_path(path), real_flags, mode);
+            int err = errno;
+            close(reader);
+            errno = err;
+        }
+    }
     if (sct)
         sctimes_end(&sct_m, SCT_HOST_OPEN);
     if (fd_no < 0)
@@ -218,13 +225,13 @@ static bool aclose_defer(int fd) {
 int realfs_close(struct fd *fd) {
     if (fd->dir != NULL)
         closedir(fd->dir);
-    if (fd->fifo != NULL)
-        fifo_release(fd);
     int proxy = atomic_load(&fd->flock_proxy);
     if (proxy != 0)
         close(proxy - 1);   // drops this description's flock, like closing the file would
     if (fd->type == S_IFREG && (fd->flags & O_ACCMODE_) != O_RDONLY_ && aclose_defer(fd->real_fd))
         return 0;
+    if (fd->fifo != NULL)
+        return fifo_close(fd);
     int err = close(fd->real_fd);
     if (err < 0)
         return errno_map();
@@ -324,14 +331,23 @@ ssize_t realfs_read(struct fd *fd, void *buf, size_t bufsize) {
 }
 
 ssize_t realfs_write(struct fd *fd, const void *buf, size_t bufsize) {
+    // More than a FIFO holds goes in piece by piece. In one go Darwin wakes
+    // no poll or kevent while the writer still has some left, and the writer
+    // sleeps until somebody reads: each waited for the other.
+    size_t most = fd->fifo != NULL ? FIFO_WRITE_MAX : bufsize, done = 0;
     ssize_t res;
-    int real_fd = fd->fifo_wfd != 0 ? fd->fifo_wfd - 1 : fd->real_fd;   // an O_RDWR FIFO writes to its pipe's write end
     do {
-        res = write(real_fd, buf, bufsize);
-    } while (res < 0 && errno == EINTR && realfs_eintr_retry());
-    if (res < 0)
-        return errno_map();
-    return res;
+        size_t size = bufsize - done < most ? bufsize - done : most;
+        do {
+            res = write(fd->real_fd, (const char *) buf + done, size);
+        } while (res < 0 && errno == EINTR && realfs_eintr_retry());
+        if (res < 0)
+            return done > 0 ? (ssize_t) done : errno_map();
+        done += res;
+        if ((size_t) res < size)
+            break;
+    } while (done < bufsize);
+    return done;
 }
 
 ssize_t realfs_pread(struct fd *fd, void *buf, size_t bufsize, off_t off) {
@@ -448,15 +464,13 @@ int realfs_poll(struct fd *fd) {
         p.events |= POLLIN;
     if ((flags & O_ACCMODE) != O_RDONLY)
         p.events |= POLLOUT;
+    // The other side of a FIFO, which Darwin does not report. Asked before the
+    // host is: what a writer left before it went has to be seen with it.
+    int gone = fd->fifo != NULL ? fifo_poll(fd) : 0;
     int res = poll(&p, 1, 0);
-    if (fd->fifo_wfd != 0) {
-        // An O_RDWR FIFO: real_fd is the read end of its pipe, the write
-        // end says whether it can be written
-        struct pollfd pw = {.fd = fd->fifo_wfd - 1, .events = POLLOUT};
-        if (poll(&pw, 1, 0) > 0) {
-            p.revents |= pw.revents & (POLLOUT | POLLERR);
-            res = 1;
-        }
+    if (gone != 0) {
+        p.revents = (res > 0 ? p.revents : 0) | gone;
+        res = 1;
     }
     if (res <= 0)
         return 0;
@@ -1212,8 +1226,6 @@ int realfs_setflags(struct fd *fd, dword_t flags) {
         return errno_map();
     fd->host_nonblock_cache = (real_flags & O_NONBLOCK) ? 1 : 0;
     fd->host_nonblock_extra = false;
-    if (fd->fifo_wfd != 0)
-        fcntl(fd->fifo_wfd - 1, F_SETFL, open_flags_real_from_fake(flags));
     return 0;
 }
 

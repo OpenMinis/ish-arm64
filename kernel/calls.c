@@ -1661,9 +1661,9 @@ static inline int fast_fstat64(struct cpu_state *cpu) {
         return -1;  // Fall back to slow path
 
     // Fast path condition: fd is realfs (not adhoc, not procfs, etc.)
-    // a FIFO (fs/fifo.c: its ops know the ends) or an adhoc descriptor (a
-    // pipe: its stat is fd->stat, inode included): the slow path
-    if (fd->ops != &realfs_fdops || fd->fifo != NULL || is_adhoc_fd(fd))
+    // An adhoc descriptor (a pipe: its stat is fd->stat, inode included)
+    // takes the slow path
+    if (fd->ops != &realfs_fdops || is_adhoc_fd(fd))
         return -1;  // Fall back to slow path
 
     // Direct host fstat call (bypass generic layers)
@@ -1737,7 +1737,7 @@ static inline int fast_read(struct cpu_state *cpu) {
         return -1;
 
     struct fd *fd = f_get(fd_no);
-    if (fd == NULL || fd->ops != &realfs_fdops || fd->fifo != NULL)
+    if (fd == NULL || fd->ops != &realfs_fdops)
         return -1;
 
     // Direct host read (EINTR retried unless a guest signal is pending)
@@ -1774,7 +1774,7 @@ static inline int fast_write(struct cpu_state *cpu) {
         return -1;
 
     struct fd *fd = f_get(fd_no);
-    if (fd == NULL || fd->ops != &realfs_fdops || fd->fifo != NULL)
+    if (fd == NULL || fd->ops != &realfs_fdops)
         return -1;
 
     // Copy from guest memory

@@ -144,12 +144,11 @@ struct fd {
     // [T-ish-flock-proxy] host fd + 1 of this open file's flock proxy (see
     // realfs_flock), 0 if it never took a flock
     _Atomic int flock_proxy;
-    // fs/fifo.c: this description is an end of the host pipe standing in
-    // for a FIFO node (fifo and fifo_pipe set); fifo_wfd is the write end
-    // + 1 of an O_RDWR open, 0 when there is none
+    // fs/fifo.c: the FIFO node this description is open on, its place in the
+    // list there, and the count of writers up to which it sees no hangup
     struct fifo *fifo;
-    struct fifo_pipe *fifo_pipe;
-    int fifo_wfd;
+    struct list fifo_fds;
+    unsigned fifo_no_hup;
     // realfs_open added O_NONBLOCK to the host open (so that a FIFO never
     // makes it wait) when the guest did not ask for it: hidden from F_GETFL
     // until the guest's own F_SETFL sets the host flags

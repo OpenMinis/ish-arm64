@@ -154,12 +154,11 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
         err = _ELOOP;
         goto error;
     }
-    // A FIFO node on the host only names the pipe (fs/fifo.c): the host
-    // open did not wait for the other side, this does.
+    // The host open of a FIFO did not wait for the other side, this does.
     // (fakefs's fd ops are realfs's with its own readdir: the poll op tells
     // a host-backed descriptor, as fs/poll.c does)
     if (S_ISFIFO(fd->type) && !path_only && fd->ops->poll == realfs_poll) {
-        err = fifo_adopt(fd, flags);
+        err = fifo_open(fd, flags);
         if (err < 0)
             goto error;
     }
