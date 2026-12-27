@@ -428,7 +428,19 @@ static unsigned regions_max(void) {
         n = atol(e) > 1000000 ? 1000000 : (int) atol(e);
     } else {
         uint64_t va = 0;
-        for (int bits = 48; bits >= 32; bits--) {
+#ifdef __APPLE__
+        // Asked, not probed as below: reserving 64TB and giving it back takes
+        // macOS 80 to 190ms, and every ish did it as it started. A quarter of
+        // the address space, what the probe came to with this process's first
+        // reservations (SBA_HIGH_HINT) in the middle of it: 32TB, 102 fastmem
+        // processes.
+        task_vm_info_data_t info;
+        mach_msg_type_number_t got = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &info, &got) == KERN_SUCCESS &&
+                got >= TASK_VM_INFO_REV2_COUNT && info.max_address > 2)
+            va = 1ull << (62 - __builtin_clzll(info.max_address - 1));
+#endif
+        for (int bits = 48; va == 0 && bits >= 32; bits--) {
             // anywhere, not reserve(): a probe of the whole space, not of what is above the hint
             void *p = mmap(NULL, 1ull << bits, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
             if (p != MAP_FAILED) {
