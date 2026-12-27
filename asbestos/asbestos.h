@@ -123,16 +123,20 @@ struct fiber_block {
     // pointers to the ip values in the last gadget
     uintptr_t *jump_ip[FIBER_LINKS];
     bool is_jetsam;
-    // Its size class in its asbestos's chunks (fiber_block_alloc), 0 when
-    // malloc'd. In padding on purpose: jit_abi() hashes the offsets below.
-    uint16_t home_class;
 #ifdef ISH_JIT
     // How gen_step() generated it, to do that again (gen_again()): GEN_UNITS,
     // and bit k: it went on with the taken side of the k-th branch it passed.
     uint8_t gen_how;
 #define GEN_UNITS 0x80
-    // times the run loop entered it while jit_pending (in is_jetsam's padding)
+    // times the run loop entered it while jit_pending (in is_jetsam's padding).
+    // AOT images count here too, at the offset they were generated with.
     uint16_t jit_heat;
+#endif
+    // Its size class in its asbestos's chunks (fiber_block_alloc), 0 when
+    // malloc'd. In the padding that is left, on purpose: the fields above and
+    // below are where native code, AOT images included, expects them.
+    uint16_t home_class;
+#ifdef ISH_JIT
     uintptr_t native_entry;     // hot entry of the native code at code[0], 0 if none
     void *jit_ctx;              // PIC: module context the native code runs with (x29)
     unsigned jit_idx;           // PIC: its translation's slot in that context

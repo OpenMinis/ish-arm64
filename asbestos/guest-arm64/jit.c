@@ -1123,6 +1123,12 @@ static_assert(FIBER_BLOCK_code - FIBER_BLOCK_addr <= 256, "addr is read off code
 static_assert(FIBER_BLOCK_code - offsetof(struct fiber_block, native_entry) <= 256, "native_entry is read off code with a 9-bit offset");
 static_assert(FIBER_BLOCK_code - offsetof(struct fiber_block, jit_ctx) <= 256, "jit_ctx is read off code with a 9-bit offset");
 static_assert(FIBER_BLOCK_code - offsetof(struct fiber_block, is_jetsam) <= 256, "is_jetsam is read off code with a 9-bit offset");
+// AOT images have the offsets of these two baked in as well, and jit_abi() does
+// not hash them: moving either one (anything but together with native_entry,
+// which it does hash) leaves the images in use and writing into whatever field
+// took the place. Add them to jit_abi() when JIT_CODE_VERSION next changes.
+static_assert(offsetof(struct fiber_block, native_entry) - offsetof(struct fiber_block, jit_heat) == 6, "AOT images count in jit_heat at this offset");
+static_assert(offsetof(struct fiber_block, native_entry) - offsetof(struct fiber_block, is_jetsam) == 8, "AOT images read is_jetsam at this offset");
 
 static inline struct jit_far *ctx_far(struct jit_ctx *ctx, unsigned idx) {
     return (struct jit_far *) ((char *) ctx - CTX_FAR * ((size_t) idx + 1));
