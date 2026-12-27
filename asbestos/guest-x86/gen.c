@@ -24,7 +24,8 @@ static void gen(struct gen_state *state, uintptr_t thing) {
         return;
     if (state->size >= state->capacity) {
         unsigned new_capacity = state->capacity * 2;
-        struct fiber_block *bigger_block = realloc(state->block,
+        struct fiber_block *bigger_block = fiber_block_realloc(state->block,
+                sizeof(struct fiber_block) + state->capacity * sizeof(uintptr_t),
                 sizeof(struct fiber_block) + new_capacity * sizeof(uintptr_t));
         if (bigger_block == NULL) {
             state->oom = true;
@@ -47,7 +48,8 @@ bool gen_start(addr_t addr, struct gen_state *state) {
     }
     state->block_patch_ip = 0;
 
-    struct fiber_block *block = malloc(sizeof(struct fiber_block) + state->capacity * sizeof(uintptr_t));
+    struct fiber_block *block = fiber_block_alloc(fiber_block_arena,
+            sizeof(struct fiber_block) + state->capacity * sizeof(uintptr_t));
     if (block == NULL)
         return false;
     state->block = block;
