@@ -1248,7 +1248,7 @@ static dword_t do_execve_user(const char *filename, addr_t argv_addr, addr_t env
                 for (size_t i = 0; i < sizeof(inject_args_jitless)/sizeof(inject_args_jitless[0]); i++)
                     inject_args[inject_count++] = inject_args_jitless[i];
             } else if (flags_env != NULL) {
-                strlcpy(flags_buf, flags_env, sizeof(flags_buf));
+                snprintf(flags_buf, sizeof(flags_buf), "%s", flags_env);   // no strlcpy in older glibc or Windows
                 char *save = NULL;
                 for (char *tok = strtok_r(flags_buf, " ", &save); tok != NULL && inject_count < 13; tok = strtok_r(NULL, " ", &save))
                     inject_args[inject_count++] = tok;

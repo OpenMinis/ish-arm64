@@ -1752,7 +1752,7 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
         }
         if (sec < 0 || usec < 0 || usec >= 1000000)
             return _EDOM;
-        struct timeval tv = {.tv_sec = (time_t) sec, .tv_usec = (suseconds_t) usec};
+        struct timeval tv = {.tv_sec = (time_t) sec, .tv_usec = (__typeof__(((struct timeval *) 0)->tv_usec)) usec};
         int opt = option == 20 || option == SO_RCVTIMEO_ ? SO_RCVTIMEO : SO_SNDTIMEO;
         if (setsockopt(sock->real_fd, SOL_SOCKET, opt, &tv, sizeof(tv)) < 0)
             return errno_map();

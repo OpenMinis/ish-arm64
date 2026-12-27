@@ -3,6 +3,9 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <sched.h>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
@@ -532,6 +535,16 @@ struct asbestos *asbestos_new(struct mmu *mmu) {
 static void vm_mmu_gone(struct mmu *mmu);   // guest-x86_64/vm.c
 #endif
 
+// A block turned jetsam: native code still linked to it enters it through the
+// slow path from now on, which looks at is_jetsam.
+static inline void block_native_retire(struct fiber_block *block) {
+#ifdef ISH_JIT
+    __atomic_store_n(&block->native_entry, 0, __ATOMIC_RELEASE);
+#else
+    (void) block;
+#endif
+}
+
 // === Block memory ===
 
 #define BLOCK_CHUNK (256u << 10)
@@ -563,6 +576,22 @@ struct block_chunk {
     struct block_chunk *next;
     char memory[];
 };
+// Windows has no posix_memalign, and its aligned memory a free() of its own.
+static struct block_chunk *chunk_new(void) {
+#ifdef _WIN32
+    return _aligned_malloc(BLOCK_CHUNK, BLOCK_CHUNK);
+#else
+    void *memory;
+    return posix_memalign(&memory, BLOCK_CHUNK, BLOCK_CHUNK) == 0 ? memory : NULL;
+#endif
+}
+static void chunk_delete(struct block_chunk *chunk) {
+#ifdef _WIN32
+    _aligned_free(chunk);
+#else
+    free(chunk);
+#endif
+}
 static inline struct block_chunk *block_chunk_of(struct fiber_block *block) {
     return (struct block_chunk *) ((uintptr_t) block & ~(uintptr_t) (BLOCK_CHUNK - 1));
 }
@@ -586,12 +615,11 @@ static void *arena_take(struct asbestos *asbestos, unsigned cls) {
             }
             pthread_mutex_unlock(&chunk_pool_lock);
             if (chunk == NULL) {
-                void *memory;
-                if (posix_memalign(&memory, BLOCK_CHUNK, BLOCK_CHUNK) != 0) {
+                chunk = chunk_new();
+                if (chunk == NULL) {
                     pthread_mutex_unlock(&asbestos->block_lock);
                     return NULL;
                 }
-                chunk = memory;
             }
             chunk->owner = asbestos;
             chunk->next = asbestos->block_chunks;
@@ -724,7 +752,8 @@ static void block_chunks_free(struct asbestos *asbestos) {
             chunk = NULL;
         }
         pthread_mutex_unlock(&chunk_pool_lock);
-        free(chunk);
+        if (chunk != NULL)
+            chunk_delete(chunk);
         chunk = next;
     }
     asbestos->block_chunks = NULL;
@@ -810,7 +839,7 @@ void asbestos_invalidate_range(struct asbestos *absestos, page_t start, page_t e
                         continue;
                     fiber_block_disconnect(absestos, block);
                     block->is_jetsam = true;
-                    __atomic_store_n(&block->native_entry, 0, __ATOMIC_RELEASE);   // native code enters it through the slow path, which looks at is_jetsam
+                    block_native_retire(block);
                     list_add(&absestos->jetsam, &block->jetsam);
                     ish_diag_add(DIAG_JETSAM_ADDED, 1);   // [FEAT-261027-15]
                     did_invalidate = true;
@@ -834,7 +863,7 @@ void asbestos_invalidate_range(struct asbestos *absestos, page_t start, page_t e
                     continue;
                 fiber_block_disconnect(absestos, block);
                 block->is_jetsam = true;
-                __atomic_store_n(&block->native_entry, 0, __ATOMIC_RELEASE);   // native code enters it through the slow path, which looks at is_jetsam
+                block_native_retire(block);
                 list_add(&absestos->jetsam, &block->jetsam);
                 ish_diag_add(DIAG_JETSAM_ADDED, 1);   // [FEAT-261027-15]
                 did_invalidate = true;
@@ -878,7 +907,7 @@ void asbestos_invalidate_all(struct asbestos *asbestos) {
             list_for_each_entry_safe(blocks, block, tmp, page[i]) {
                 fiber_block_disconnect(asbestos, block);
                 block->is_jetsam = true;
-                __atomic_store_n(&block->native_entry, 0, __ATOMIC_RELEASE);   // native code enters it through the slow path, which looks at is_jetsam
+                block_native_retire(block);
                 list_add(&asbestos->jetsam, &block->jetsam);
                 ish_diag_add(DIAG_JETSAM_ADDED, 1);   // [FEAT-261027-15]
                 did_invalidate = true;
@@ -1609,7 +1638,7 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                     if (nb != NULL) {
                         fiber_block_disconnect(asbestos, block);
                         block->is_jetsam = true;
-                        __atomic_store_n(&block->native_entry, 0, __ATOMIC_RELEASE);   // native code enters it through the slow path, which looks at is_jetsam
+                        block_native_retire(block);
                         list_add(&asbestos->jetsam, &block->jetsam);
                         asbestos->invalidate_gen++;
                         fiber_insert(asbestos, nb);

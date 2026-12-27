@@ -166,9 +166,6 @@ static int proc_ish_show_version(struct proc_entry *UNUSED(entry), struct proc_d
     return 0;
 }
 
-#ifdef ISH_JIT
-#include "asbestos/guest-arm64/jit.h"
-// Whether the JIT / AOT images are in use (asbestos/guest-arm64/jit.h).
 // What fakefs's lookups remembered (fs/fake-db.c): how often meta.db was
 // spared, and how often another process sharing it made that memory stale.
 static int proc_ish_show_fakefs(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
@@ -192,6 +189,9 @@ static int proc_ish_show_fakefs(struct proc_entry *UNUSED(entry), struct proc_da
     return 0;
 }
 
+#ifdef ISH_JIT
+#include "asbestos/guest-arm64/jit.h"
+// Whether the JIT / AOT images are in use (asbestos/guest-arm64/jit.h).
 static int proc_ish_show_jit(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
     size_t size = 16384;
     char *text = malloc(size);
