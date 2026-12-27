@@ -37,28 +37,16 @@
     b \unchained_label
 #else
     tbnz \reg, #63, \unchained_label
-    // Chained fast path — poke check + periodic timer
+    // Chained fast path — countdown timer in w27 (pinned register)
     ldr x11, [\reg, #(-FIBER_BLOCK_code + FIBER_BLOCK_addr)]
     str x11, [_cpu, #CPU_pc]
-    // Increment cycle counter; exit to main loop every 1024 cycles for timer check
-    ldr w8, [_cpu, #CPU_cycle]
-    add w8, w8, #1
-    str w8, [_cpu, #CPU_cycle]
-    tst w8, #0x3ff
+    subs w27, w27, #1
     b.eq 7778f
-    // Check poke flag
-#if ISH_OPT
-    ldrb w8, [_cpu, #CPU__poked]
-#else
-    ldr x8, [_cpu, #CPU_poked_ptr]
-    ldrb w8, [x8]
-#endif
-    cbnz w8, 7778f
     sub x8, \reg, #FIBER_BLOCK_code
     str x8, [_cpu, #LOCAL_last_block]
     mov _pc, \reg
     gret
-7778:   // poke or timer — exit to main loop
+7778:   // countdown expired — exit to main loop for timer/poke
     mov _pc, \reg
     b fiber_ret_now
 #endif
@@ -96,19 +84,9 @@
     ldr x12, [x9, #FIBER_BLOCK_jit_pending]   // the run loop counts its entries
     cbnz x12, 7779f
 #endif
-    // as inline_chain: timer, poke
-    ldr w8, [_cpu, #CPU_cycle]
-    add w8, w8, #1
-    str w8, [_cpu, #CPU_cycle]
-    tst w8, #0x3ff
+    // as inline_chain: countdown timer in w27
+    subs w27, w27, #1
     b.eq 7779f
-#if ISH_OPT
-    ldrb w8, [_cpu, #CPU__poked]
-#else
-    ldr x8, [_cpu, #CPU_poked_ptr]
-    ldrb w8, [x8]
-#endif
-    cbnz w8, 7779f
     str x9, [_cpu, #LOCAL_last_block]
     add _pc, x9, #FIBER_BLOCK_code
     gret

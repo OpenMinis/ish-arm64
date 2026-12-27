@@ -3353,7 +3353,7 @@ ldxp_c_segfault:
     add _pc, _pc, #8
     and x23, x22, #0x1f         // rt
     ubfx x25, x22, #8, #5       // rt2
-    ubfx x27, x22, #16, #5      // rs
+    ubfx x15, x22, #16, #5      // rs
     ubfx x26, x22, #24, #2      // size
     mov x24, _addr               // save guest address
 
@@ -3396,22 +3396,22 @@ ldxp_c_segfault:
     str x8, [_cpu, #CPU_excl_addr]
 
     // Rs = result (0 or 1)
-    cmp x27, #31
+    cmp x15, #31
     b.eq 5f
     add x9, _cpu, #CPU_x0
     and x8, x19, #0xff
-    str x8, [x9, x27, lsl #3]
+    str x8, [x9, x15, lsl #3]
 5:  gret
 
 stxp_c_fail:
     // Monitor mismatch — store failed
     movn x8, #0
     str x8, [_cpu, #CPU_excl_addr]
-    cmp x27, #31
+    cmp x15, #31
     b.eq 6f
     add x9, _cpu, #CPU_x0
     mov x8, #1
-    str x8, [x9, x27, lsl #3]
+    str x8, [x9, x15, lsl #3]
 6:  gret
 
 stxp_c_segfault:
