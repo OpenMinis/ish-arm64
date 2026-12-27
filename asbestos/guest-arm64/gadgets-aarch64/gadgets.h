@@ -2,6 +2,28 @@
 #include "cpu-offsets.h"
 #include "util/macopt.h"
 
+// Count one chained block transition; to `out` every 1024 of them, where the
+// run loop looks at the timer, pokes and page table changes. Clobbers \tmp.
+//
+// With no native code around, the count lives in host register w27, set by
+// fiber_enter and written back by fiber_exit. Native code (jit.c, AOT images)
+// has a pinned guest register in x27 and leaves it there when it goes on with
+// a gadget block, so with ISH_JIT the count stays in cpu->cycle, which native
+// code counts in too: a w27 left at a guest's 0 took 2^32 blocks to run out,
+// and until then the thread saw no signal and let no munmap through. jit_abi()
+// cannot tell, and an image recorded earlier cannot be given another register.
+.macro count_block out, tmp
+#ifdef ISH_JIT
+    ldr \tmp, [_cpu, #CPU_cycle]
+    add \tmp, \tmp, #1
+    str \tmp, [_cpu, #CPU_cycle]
+    tst \tmp, #0x3ff
+#else
+    subs w27, w27, #1
+#endif
+    b.eq \out
+.endm
+
 // === DEBUG ISOLATION SWITCHES ===
 // Uncomment to disable specific JIT optimizations for debugging:
 // #define DISABLE_RET_CACHE       1    // RET always returns to main loop

@@ -37,16 +37,15 @@
     b \unchained_label
 #else
     tbnz \reg, #63, \unchained_label
-    // Chained fast path — countdown timer in w27 (pinned register)
+    // Chained fast path
     ldr x11, [\reg, #(-FIBER_BLOCK_code + FIBER_BLOCK_addr)]
     str x11, [_cpu, #CPU_pc]
-    subs w27, w27, #1
-    b.eq 7778f
+    count_block 7778f, w8
     sub x8, \reg, #FIBER_BLOCK_code
     str x8, [_cpu, #LOCAL_last_block]
     mov _pc, \reg
     gret
-7778:   // countdown expired — exit to main loop for timer/poke
+7778:   // 1024 blocks — exit to main loop for timer/poke
     mov _pc, \reg
     b fiber_ret_now
 #endif
@@ -84,9 +83,7 @@
     ldr x12, [x9, #FIBER_BLOCK_jit_pending]   // the run loop counts its entries
     cbnz x12, 7779f
 #endif
-    // as inline_chain: countdown timer in w27
-    subs w27, w27, #1
-    b.eq 7779f
+    count_block 7779f, w8   // as inline_chain
     str x9, [_cpu, #LOCAL_last_block]
     add _pc, x9, #FIBER_BLOCK_code
     gret

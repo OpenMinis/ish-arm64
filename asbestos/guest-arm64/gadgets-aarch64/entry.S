@@ -58,10 +58,10 @@ NAME(fiber_enter):
     // _tlb needs to point to TLB_entries
     add _tlb, x2, #TLB_entries
 
-    // Initialize countdown timer in w27 (pinned register).
-    // Gadgets decrement this on every chained block transition;
-    // when it reaches zero, control returns to the C loop.
+#ifndef ISH_JIT
+    // Blocks until the C loop gets a look (count_block in gadgets.h)
     mov w27, #1024
+#endif
 
     // Jump to first gadget (gret equivalent)
     gret
@@ -87,9 +87,7 @@ fiber_ret_chain:
 #else
     // Check bit 63: if set, it's a fake_ip (unchained) → return to main loop
     tbnz _pc, #63, fiber_ret_now
-    // Countdown timer in w27: exit when it reaches zero
-    subs w27, w27, #1
-    b.eq poke
+    count_block poke, w8
 #if !ISH_OPT
     // Without ISH_OPT, also check mem_changes for TLB sync
     ldr x8, [_tlb, #(-TLB_entries + 16)]   // tlb->mem_changes (unsigned, at offset 16)
@@ -157,7 +155,8 @@ fiber_ret:
     strh w11, [x8, #FIBER_BLOCK_jit_heat]
     ldr x9, [x8, #FIBER_BLOCK_jit_pending]
     cbnz x9, fiber_ret_now
-    subs w27, w27, #1
+    ldr w9, [_cpu, #CPU_cycle]      // looked at, not counted: native code comes
+    tst w9, #0x3ff                  // here right after its own count wrapped
     b.eq fiber_ret_now
     add _pc, x8, #FIBER_BLOCK_code
     gret
@@ -184,6 +183,7 @@ fiber_exit:
     // it left. cpu->pc only tracks the current block's start; for an INT_GPF
     // the run loop maps this back to the faulting instruction.
     str _pc, [_cpu, #LOCAL_fault_stream]
+#ifndef ISH_JIT
     // Flush countdown timer (w27) back to cpu.cycle before restoring registers.
     // blocks_run = 1024 - w27; cpu.cycle += blocks_run
     mov w8, #1024
@@ -191,6 +191,7 @@ fiber_exit:
     ldr w9, [_cpu, #CPU_cycle]
     add w9, w9, w8
     str w9, [_cpu, #CPU_cycle]
+#endif
     // Restore callee-saved registers
     ldr lr, [sp, #0x60]
     ldp x28, x29, [sp, #0x50]
