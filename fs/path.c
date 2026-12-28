@@ -351,6 +351,12 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
                 }
                 if (levels >= 5)
                     return _ELOOP;
+                // The target is joined with what is behind the link, in a buffer
+                // of the same size: each fits, both need not. A target from the
+                // root also replaces what is before the link.
+                size_t before = res > 0 && *c == '/' ? 0 : (size_t) (c - out);
+                if (before + (size_t) res + 1 + strlen(p) + 1 > MAX_PATH)
+                    return _ENAMETOOLONG;
                 // readlink does not null terminate
                 c[res] = '\0';
                 // if we should restart from the root, copy down

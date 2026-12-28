@@ -861,6 +861,18 @@ else
     echo "failed to build regress_simd_gb7" >&2
     status=1
 fi
+# The target of a link and the rest of the path do not fit one buffer together.
+echo
+echo "########## a long link in a long path ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_long_link" tests/regress/regress_long_link.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_long_link 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_long_link"
+else
+    echo "failed to build regress_long_link" >&2
+    status=1
+fi
 # Processes creating, removing, linking and moving the same names at once.
 echo
 echo "########## file system races ##########"
