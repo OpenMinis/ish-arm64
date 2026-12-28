@@ -357,6 +357,9 @@ int pt_copy_on_write(struct mem *src, struct mem *dst, page_t start, page_t page
 // Must call with mem read-locked.
 void *mem_ptr(struct mem *mem, addr_t addr, int type);
 int mem_segv_reason(struct mem *mem, addr_t addr);
+// Whether addr is in a mapping of a file, and behind the file's last page: the
+// file was cut, or never was that long. Touching it is SIGBUS on Linux.
+bool mem_page_is_lost(struct mem *mem, addr_t addr);
 
 // W^X code-page protection (see P_CODE). Both must be called with the mem
 // read-locked (JIT context). mmu_mark_code_page marks the page as containing

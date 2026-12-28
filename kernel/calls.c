@@ -529,6 +529,11 @@ void handle_interrupt(int interrupt) {
             do_exit(current->group->group_exit_code);
 #endif
         ISH_SIGNPOST_SCOPE_END(syscall, "syscall", _sc_spid);
+    } else if (interrupt == INT_GPF && mem_page_is_lost(current->mem, cpu->segfault_addr)) {
+#ifdef GUEST_ARM64
+        gpf_use_precise_pc(cpu);
+#endif
+        deliver_signal(current, SIGBUS_, (struct siginfo_) {.code = BUS_ADRERR_, .fault.addr = cpu->segfault_addr});
     } else if (interrupt == INT_GPF) {
         if (ish_exec_trace())
             fprintf(stderr, "INT_GPF pid=%d pc=0x%llx fault=0x%llx write=%d\n",

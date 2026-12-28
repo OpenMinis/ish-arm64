@@ -57,6 +57,7 @@ int stage_trace_on(void) { return 0; }
 void dump_stage_trace(void) { }
 
 __thread volatile addr_t jit_saved_pc;  // block start PC, read by signal handler
+extern __thread volatile uint64_t jit_last_host_fault;  // kernel/calls.c, set by the signal handler
 
 // PC dispatch trace: capture first N consecutive guest PCs hitting the
 // dispatch loop. Used for V8-realistic micro-bench harness. Set
@@ -1790,6 +1791,12 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         // redirected PC to jit_crash_trampoline which returns INT_JIT_CRASH).
         // The signal handler already set cpu->segfault_addr, cpu->pc, etc.
         if (interrupt == INT_JIT_CRASH) {
+#ifdef GUEST_ARM64
+            // The handler had to guess the guest's address from registers. It
+            // is sure of the host's, and the TLB knows whose that is.
+            if (crash_retry_count + 1 >= 16)
+                tlb_find_host_addr(tlb, jit_last_host_fault, &frame->cpu.segfault_addr);
+#endif
             // Flush all caches to get fresh host pointers.
             tlb_flush(tlb);
             memset(cache, 0, sizeof(tlb->block_cache));

@@ -112,6 +112,8 @@ extern void (*tlb_stats_hook)(void);
 extern _Atomic(unsigned) tlb_xsites;
 #endif
 void tlb_flush(struct tlb *tlb);
+// The guest's address that is at this one of the host's, if the TLB has it.
+bool tlb_find_host_addr(struct tlb *tlb, uintptr_t host, addr_t *addr);
 #if ISH_OPT
 // Catch up with mmu->changes (read as `target`): drop the entries the
 // changes since the last catch-up made stale, or all of them.

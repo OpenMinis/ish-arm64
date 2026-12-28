@@ -708,6 +708,18 @@ else
     echo "failed to build regress_jit_fastmem" >&2
     status=1
 fi
+# ftruncate() of a mapped file: SIGBUS for the program, EFAULT for a system call.
+echo
+echo "########## a mapped file that is cut ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_mmap_cut" tests/regress/regress_mmap_cut.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_mmap_cut 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_mmap_cut"
+else
+    echo "failed to build regress_mmap_cut" >&2
+    status=1
+fi
 # DONTNEED outside the window: the kernel and the guest see the same pages
 # (the hypervisor engine kept the old ones; chromium's readdir spun).
 echo

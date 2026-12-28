@@ -149,6 +149,18 @@ void tlb_flush(struct tlb *tlb) {
 #endif
 }
 
+bool tlb_find_host_addr(struct tlb *tlb, uintptr_t host, addr_t *addr) {
+    for (unsigned i = 0; i < TLB_SIZE; i++) {
+        struct tlb_entry *e = &tlb->entries[i];
+        addr_t guest = (addr_t) (host - e->data_minus_addr);
+        if (e->page != TLB_PAGE_EMPTY && TLB_PAGE(guest) == e->page) {
+            *addr = guest;
+            return true;
+        }
+    }
+    return false;
+}
+
 #if ISH_OPT
 // Most changes are an mmap, munmap, mprotect or a page marked as code: a few
 // pages each, while a flush rewrites all TLB_SIZE entries (256KB) and every

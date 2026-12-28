@@ -2,6 +2,7 @@
 #include <unistd.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -23,6 +24,7 @@
 #include "kernel/task.h"
 #include "kernel/resource.h"
 #include "fs/fd.h"
+#include "fs/real.h"
 #include "kernel/sba.h"
 #include "kernel/hvf.h"
 
@@ -3141,6 +3143,23 @@ int mem_segv_reason(struct mem *mem, addr_t addr) {
     if (pt == NULL)
         return SEGV_MAPERR_;
     return SEGV_ACCERR_;
+}
+
+bool mem_page_is_lost(struct mem *mem, addr_t addr) {
+    bool lost = false;
+#ifndef _WIN32   // a file that is mapped cannot be cut there
+    read_wrlock(&mem->lock);
+    struct pt_entry *pt = mem_pt(mem, PAGE(addr));
+    if (pt != NULL && pt->data->fd != NULL && pt->data->fd->ops->mmap == realfs_mmap) {
+        struct data *data = pt->data;
+        // data->data is where the host page with file_offset begins
+        uint64_t in_file = data->file_offset - data->file_offset % real_page_size + pt->offset + PGOFFSET(addr);
+        struct stat stat;
+        lost = fstat(data->fd->real_fd, &stat) == 0 && in_file - in_file % real_page_size >= (uint64_t) stat.st_size;
+    }
+    read_wrunlock(&mem->lock);
+#endif
+    return lost;
 }
 
 size_t real_page_size;
