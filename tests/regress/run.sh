@@ -849,6 +849,18 @@ else
     echo "failed to build regress_simd_int" >&2
     status=1
 fi
+# Positions in the last 4095 bytes below 4 GB are no errors.
+echo
+echo "########## lseek below 4 GB ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_lseek_4g" tests/regress/regress_lseek_4g.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_lseek_4g 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_lseek_4g"
+else
+    echo "failed to build regress_lseek_4g" >&2
+    status=1
+fi
 # times, getrusage, process CPU clock, /proc/pid/stat
 if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_cputime" tests/regress/regress_cputime.c; then
     out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_cputime 2>/dev/null; echo "rc=$?")

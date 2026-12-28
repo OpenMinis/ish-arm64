@@ -246,9 +246,10 @@ void handle_interrupt(int interrupt) {
             // rt_sigreturn restored rax with the rest of the registers
             if (syscall_num != 15) {
                 // As on arm64: most syscalls return a 32-bit value, so a
-                // 32-bit errno with a zero top half gets sign-extended.
+                // 32-bit errno with a zero top half gets sign-extended. Not
+                // lseek's, which has all 64 bits: there it is a position.
                 uint32_t low32 = (uint32_t) result;
-                if ((result >> 32) == 0 && (int32_t) low32 >= -4095 && (int32_t) low32 < 0)
+                if (syscall_num != 8 && (result >> 32) == 0 && (int32_t) low32 >= -4095 && (int32_t) low32 < 0)
                     cpu->rax = (uint64_t) (int64_t) (int32_t) low32;
                 else
                     cpu->rax = (uint64_t) result;
@@ -465,8 +466,10 @@ void handle_interrupt(int interrupt) {
                     // become 0x00000000FFFFFFF2 instead of 0xFFFFFFFFFFFFFFF2.
                     // Detect this: if low 32 bits are a valid errno (0xFFFFF001-0xFFFFFFFF)
                     // but upper 32 bits are 0, sign-extend the 32-bit value.
+                    // Not for lseek (62), which returns all 64 bits: there it
+                    // is a position in the last 4095 bytes below 4 GB.
                     uint32_t low32 = (uint32_t)result;
-                    if ((result >> 32) == 0 && (int32_t)low32 >= -4095 && (int32_t)low32 < 0) {
+                    if (syscall_num != 62 && (result >> 32) == 0 && (int32_t)low32 >= -4095 && (int32_t)low32 < 0) {
                         // 32-bit errno from dword_t-returning syscall — sign-extend
                         cpu->regs[0] = (uint64_t)(int64_t)(int32_t)low32;
                     } else {
