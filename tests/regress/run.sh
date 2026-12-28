@@ -770,6 +770,18 @@ else
     echo "failed to build regress_scm_rights" >&2
     status=1
 fi
+# A folder of mode 0700 stays closed to others right after root went through it.
+echo
+echo "########## folders closed to others ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_search_permission" tests/regress/regress_search_permission.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_search_permission 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_search_permission"
+else
+    echo "failed to build regress_search_permission" >&2
+    status=1
+fi
 # eventfd: the counter, EFD_SEMAPHORE, and pread/pwrite as ESPIPE (not a host crash).
 echo
 echo "########## eventfd ##########"

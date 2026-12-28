@@ -35,6 +35,8 @@
 //
 // Only successful normalizations are cached — errors never are — so a
 // cached entry can only ever be wrong about what a *symlink* resolves to.
+// Success also says that the asking task may search every folder on the way,
+// so an entry is only for the user and the group access_check() looked at.
 
 #define PATH_CACHE_SIZE 512
 #define PATH_CACHE_TTL_NS 100000000  // 100ms TTL
@@ -45,6 +47,7 @@ struct path_cache_entry {
     uint64_t timestamp;            // nanosecond timestamp
     uint64_t gen;                  // path_cache_gen snapshot the result belongs to
     int flags;                     // N_SYMLINK_FOLLOW or N_SYMLINK_NOFOLLOW
+    uid_t_ euid, egid;             // who was let through
     bool valid;
 };
 
@@ -60,7 +63,7 @@ static _Atomic uint64_t path_cache_gen = 1;
 // reason so a log line can say WHY the cache is not helping: `slot` = the
 // path was never cached or its slot holds another path (capacity/collision),
 // `gen` = a namespace mutation invalidated it, `ttl` = older than 100 ms,
-// `flags` = cached under the other follow/nofollow mode.
+// `flags` = cached under the other follow/nofollow mode, or for another user.
 static _Atomic uint64_t pc_hits, pc_miss_slot, pc_miss_gen, pc_miss_ttl, pc_miss_flags, pc_invals;
 
 void path_cache_stats(uint64_t out[6]) {
@@ -105,6 +108,7 @@ static int path_cache_get(const char *full_path, int flags, char *out, uint64_t 
     else if (entry->gen != gen)                                    why = &pc_miss_gen;
     else if (now - entry->timestamp > PATH_CACHE_TTL_NS)          why = &pc_miss_ttl;
     else if (entry->flags != flags)                                why = &pc_miss_flags;
+    else if (entry->euid != current->euid || entry->egid != current->egid) why = &pc_miss_flags;
     bool hit = (why == NULL);
     if (hit)
         strcpy(out, entry->normalized);
@@ -125,6 +129,8 @@ static void path_cache_set(const char *full_path, int flags, const char *normali
     strncpy(entry->normalized, normalized, MAX_PATH - 1);
     entry->normalized[MAX_PATH - 1] = '\0';
     entry->flags = flags;
+    entry->euid = current->euid;
+    entry->egid = current->egid;
     entry->timestamp = now;
     entry->gen = gen;   // the snapshot taken before the walk, not now
     entry->valid = true;
