@@ -757,6 +757,18 @@ else
     echo "failed to build regress_ip_recverr" >&2
     status=1
 fi
+# Neither .. nor a link leads out of a chroot, and paths are told from its root.
+echo
+echo "########## chroot ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_chroot" tests/regress/regress_chroot.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_chroot 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_chroot"
+else
+    echo "failed to build regress_chroot" >&2
+    status=1
+fi
 # SCM_RIGHTS on a 64-bit guest: the cmsghdr layout, several fds, truncation,
 # MSG_CMSG_CLOEXEC and bad input (OpenMinis/OpenMinis#637).
 echo

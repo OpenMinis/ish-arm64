@@ -16,6 +16,7 @@
 #include "kernel/random.h"
 #include "kernel/errno.h"
 #include "fs/fd.h"
+#include "fs/path.h"
 #include "kernel/elf.h"
 #include "kernel/vdso.h"
 #include "kernel/mm.h"
@@ -945,6 +946,7 @@ dword_t sys_execveat(fd_t at_f, addr_t filename_addr, addr_t argv_addr, addr_t e
     int err = generic_getpath(at, filename);
     if (err < 0)
         return err;
+    path_from_root(filename);   // do_execve() begins there
     size_t len = strlen(filename);
     if (name[0] != '\0' && snprintf(filename + len, sizeof(filename) - len, "/%s", name) >= (int) (sizeof(filename) - len))
         return _ENAMETOOLONG;

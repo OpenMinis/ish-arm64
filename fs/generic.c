@@ -477,8 +477,22 @@ ssize_t generic_readlinkat(struct fd *at, const char *path_raw, char *buf, size_
         return err;
     struct mount *mount = find_mount_and_trim_path(path);
     err = _EINVAL;
-    if (mount->fs->readlink)
+    if (mount->fs == &procfs && procfs.readlink != NULL) {
+        // cwd, exe, fd/N: the reader's root is where the path begins
+        char target[MAX_PATH];
+        err = procfs.readlink(mount, path, target, sizeof(target) - 1);
+        if (err >= 0) {
+            target[err] = '\0';
+            if (target[0] == '/')
+                path_from_root(target);
+            err = strlen(target);
+            if ((size_t) err > bufsize)
+                err = bufsize;
+            memcpy(buf, target, err);
+        }
+    } else if (mount->fs->readlink) {
         err = mount->fs->readlink(mount, path, buf, bufsize);
+    }
     mount_release(mount);
     return err;
 }

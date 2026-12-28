@@ -471,7 +471,8 @@ static void proc_maps_print(struct task *task, struct proc_data *buf, enum maps_
         } else if (data->name != NULL) {
             strcpy(path, data->name);
         } else if (data->fd != NULL) {
-            generic_getpath(data->fd, path);
+            if (generic_getpath(data->fd, path) >= 0 && path[0] == '/')
+                path_from_root(path);
         }
 #ifdef GUEST_64BIT
         proc_printf(buf, "%012llx-%012llx %c%c%c%c %08lx 00:00 %-10d %s\n",

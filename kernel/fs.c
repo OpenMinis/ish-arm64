@@ -875,12 +875,14 @@ dword_t sys_ioctl(fd_t f, dword_t cmd, addr_t arg) {
 dword_t sys_getcwd(addr_t buf_addr, dword_t size) {
     STRACE("getcwd(%#x, %#x)", buf_addr, size);
     lock(&current->fs->lock);
-    struct fd *wd = current->fs->pwd;
+    struct fd *wd = fd_retain(current->fs->pwd);
+    unlock(&current->fs->lock);
     char pwd[MAX_PATH + 1];
     int err = generic_getpath(wd, pwd);
-    unlock(&current->fs->lock);
+    fd_close(wd);
     if (err < 0)
         return err;
+    path_from_root(pwd);
 
     if (strlen(pwd) + 1 > size)
         return _ERANGE;
@@ -950,6 +952,7 @@ dword_t sys_chroot(addr_t path_addr) {
     lock(&current->fs->lock);
     fd_close(current->fs->root);
     current->fs->root = dir;
+    current->fs->chrooted = true;
     unlock(&current->fs->lock);
     return 0;
 }
