@@ -25,6 +25,8 @@ static int pty_master_init(struct tty *tty) {
     tty->termios.lflags = 0;
 
     struct tty *slave = tty_alloc(&pty_slave, TTY_PSEUDO_SLAVE_MAJOR, tty->num);
+    if (slave == NULL)
+        return _ENOMEM;
     slave->refcount = 1;
     pty_slave.ttys[tty->num] = slave;
     tty->pty.other = slave;
@@ -35,48 +37,18 @@ static int pty_master_init(struct tty *tty) {
 }
 
 
-static void pty_hangup(struct tty *tty) {
-    if (tty == NULL)
-        return;
-    lock(&tty->lock);
-    tty_hangup(tty);
-    unlock(&tty->lock);
-}
-
-static struct tty *pty_hangup_other(struct tty *tty) {
-    struct tty *other = tty->pty.other;
-    if (other == NULL)
-        return NULL;
-    pty_hangup(other);
-    return other;
-}
-
-static void pty_slave_cleanup(struct tty *tty) {
-    pty_hangup_other(tty);
-}
-
+// With ttys_lock, as is all that looks at a slave's `other`. Closing the last descriptor hung it up already (tty_close).
 static void pty_master_cleanup(struct tty *tty) {
-    struct tty *slave = pty_hangup_other(tty);
+    struct tty *slave = tty->pty.other;
     slave->pty.other = NULL;
     tty_release(slave);
 }
 
 static int pty_slave_open(struct tty *tty) {
-    if (tty->pty.other == NULL)
+    if (tty->pty.other == NULL || tty->hung_up)
         return _EIO;
     if (tty->pty.locked)
         return _EIO;
-    return 0;
-}
-
-static int pty_slave_close(struct tty *tty) {
-    // The last file description of the slave is gone (tty_close took it
-    // off the list before calling here): hang up the master, as Linux
-    // does, so a reader or poller already waiting on it is woken. Open
-    // descriptions are what count; controlling-terminal references (see
-    // pty_is_half_closed_master) are not.
-    if (atomic_load(&tty->fd_count) == 0)
-        pty_hangup_other(tty);
     return 0;
 }
 
@@ -101,10 +73,6 @@ static int pty_master_ioctl(struct tty *tty, int cmd, void *arg) {
     return 0;
 }
 
-static int pty_write(struct tty *tty, const void *buf, size_t len, bool blocking) {
-    return tty_input(tty->pty.other, buf, len, blocking);
-}
-
 static int pty_return_eio(struct tty *UNUSED(tty)) {
     return _EIO;
 }
@@ -123,22 +91,31 @@ DEFINE_TTY_DRIVER(pty_master, &pty_master_ops, TTY_PSEUDO_MASTER_MAJOR, MAX_PTYS
 const struct tty_driver_ops pty_slave_ops = {
     .init = pty_return_eio,
     .open = pty_slave_open,
-    .close = pty_slave_close,
     .write = pty_write,
-    .cleanup = pty_slave_cleanup,
 };
 DEFINE_TTY_DRIVER(pty_slave, &pty_slave_ops, TTY_PSEUDO_SLAVE_MAJOR, MAX_PTYS);
 
-static int pty_reserve_next() {
+// In the table of slaves: a number that is taken, whose terminal is still being made.
+#define RESERVED ((struct tty *) 1)
+
+static int pty_reserve_next(void) {
     int pty_num;
     lock(&ttys_lock);
     for (pty_num = 0; pty_num < MAX_PTYS; pty_num++) {
-        if (pty_slave.ttys[pty_num] == NULL)
+        if (pty_slave.ttys[pty_num] == NULL) {
+            pty_slave.ttys[pty_num] = RESERVED;
             break;
+        }
     }
-    pty_slave.ttys[pty_num] = (void *) 1; // anything non-null to reserve it
     unlock(&ttys_lock);
     return pty_num;
+}
+
+static void pty_give_back(int pty_num) {
+    lock(&ttys_lock);
+    if (pty_slave.ttys[pty_num] == RESERVED)
+        pty_slave.ttys[pty_num] = NULL;
+    unlock(&ttys_lock);
 }
 
 int ptmx_open(struct fd *fd) {
@@ -146,8 +123,10 @@ int ptmx_open(struct fd *fd) {
     if (pty_num == MAX_PTYS)
         return _ENOSPC;
     struct tty *master = tty_get(&pty_master, TTY_PSEUDO_MASTER_MAJOR, pty_num);
-    if (IS_ERR(master))
+    if (IS_ERR(master)) {
+        pty_give_back(pty_num);
         return PTR_ERR(master);
+    }
     return tty_open(master, fd);
 }
 
@@ -160,8 +139,10 @@ struct tty *pty_open_fake(struct tty_driver *driver) {
     driver->limit = pty_slave.limit;
     driver->major = TTY_PSEUDO_SLAVE_MAJOR;
     struct tty *tty = tty_get(driver, TTY_PSEUDO_SLAVE_MAJOR, pty_num);
-    if (IS_ERR(tty))
+    if (IS_ERR(tty)) {
+        pty_give_back(pty_num);
         return tty;
+    }
     pty_slave_init_inode(tty);
     return tty;
 }
@@ -175,11 +156,17 @@ static bool isdigits(const char *str) {
 
 static const struct fd_ops devpts_fdops;
 
+// With ttys_lock.
+static struct tty *devpts_find(int pty_num) {
+    if (pty_num < 0 || pty_num >= MAX_PTYS)
+        return NULL;
+    struct tty *tty = pty_slave.ttys[pty_num];
+    return tty == RESERVED ? NULL : tty;
+}
+
 static bool devpts_pty_exists(int pty_num) {
-    if (pty_num < 0 || pty_num > MAX_PTYS)
-        return false;
     lock(&ttys_lock);
-    bool exists = pty_slave.ttys[pty_num] != NULL;
+    bool exists = devpts_find(pty_num) != NULL;
     unlock(&ttys_lock);
     return exists;
 }
@@ -223,26 +210,29 @@ static int devpts_getpath(struct fd *fd, char *buf) {
     return 0;
 }
 
-static void devpts_stat_num(int pty_num, struct statbuf *stat) {
+// It may be gone since its name was looked up.
+static int devpts_stat_num(int pty_num, struct statbuf *stat) {
     if (pty_num == -1) {
         // root
         stat->mode = S_IFDIR | 0755;
         stat->inode = 1;
-    } else {
-        lock(&ttys_lock);
-        struct tty *tty = pty_slave.ttys[pty_num];
-        assert(tty != NULL);
-        lock(&tty->lock);
-
-        stat->mode = S_IFCHR | tty->pty.perms;
-        stat->uid = tty->pty.uid;
-        stat->gid = tty->pty.gid;
-        stat->inode = pty_num + 3;
-        stat->rdev = dev_make(TTY_PSEUDO_SLAVE_MAJOR, pty_num);
-
-        unlock(&tty->lock);
-        unlock(&ttys_lock);
+        return 0;
     }
+    lock(&ttys_lock);
+    struct tty *tty = devpts_find(pty_num);
+    if (tty == NULL) {
+        unlock(&ttys_lock);
+        return _ENOENT;
+    }
+    lock(&tty->lock);
+    stat->mode = S_IFCHR | tty->pty.perms;
+    stat->uid = tty->pty.uid;
+    stat->gid = tty->pty.gid;
+    stat->inode = pty_num + 3;
+    stat->rdev = dev_make(TTY_PSEUDO_SLAVE_MAJOR, pty_num);
+    unlock(&tty->lock);
+    unlock(&ttys_lock);
+    return 0;
 }
 
 static int devpts_setattr_num(int pty_num, struct attr attr) {
@@ -252,8 +242,11 @@ static int devpts_setattr_num(int pty_num, struct attr attr) {
         return _EINVAL;
 
     lock(&ttys_lock);
-    struct tty *tty = pty_slave.ttys[pty_num];
-    assert(tty != NULL);
+    struct tty *tty = devpts_find(pty_num);
+    if (tty == NULL) {
+        unlock(&ttys_lock);
+        return _ENOENT;
+    }
     lock(&tty->lock);
 
     switch (attr.type) {
@@ -274,33 +267,30 @@ static int devpts_setattr_num(int pty_num, struct attr attr) {
 }
 
 static int devpts_fstat(struct fd *fd, struct statbuf *stat) {
-    devpts_stat_num(fd->devpts.num, stat);
-    return 0;
+    return devpts_stat_num(fd->devpts.num, stat);
 }
 
 static int devpts_stat(struct mount *UNUSED(mount), const char *path, struct statbuf *stat) {
     int pty_num = devpts_get_pty_num(path);
     if (pty_num == _ENOENT)
         return _ENOENT;
-    devpts_stat_num(pty_num, stat);
-    return 0;
+    return devpts_stat_num(pty_num, stat);
 }
 
 static int devpts_setattr(struct mount *UNUSED(mount), const char *path, struct attr attr) {
     int pty_num = devpts_get_pty_num(path);
     if (pty_num == _ENOENT)
         return _ENOENT;
-    devpts_setattr_num(pty_num, attr);
-    return 0;
+    return devpts_setattr_num(pty_num, attr);
 }
 
 static int devpts_fsetattr(struct fd *fd, struct attr attr) {
-    devpts_setattr_num(fd->devpts.num, attr);
-    return 0;
+    return devpts_setattr_num(fd->devpts.num, attr);
 }
 
 static int devpts_readdir(struct fd *fd, struct dir_entry *entry) {
-    assert(fd->devpts.num == -1); // there shouldn't be anything to list but the root
+    if (fd->devpts.num != -1)
+        return _ENOTDIR;
 
     int pty_num = fd->offset;
     while (pty_num < MAX_PTYS && !devpts_pty_exists(pty_num))

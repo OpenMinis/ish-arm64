@@ -267,6 +267,9 @@ struct tgroup {
     cond_t stopped_cond;
 
     struct tty *tty;
+    // Of a session leader whose terminal was hung up: the group that was in
+    // front there, for when the leader ends (tty_leader_exits).
+    pid_t_ tty_front;
     struct timer *itimer;
 #define TIMERS_MAX 16
     struct posix_timer posix_timers[TIMERS_MAX];

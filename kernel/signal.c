@@ -272,19 +272,26 @@ bool try_self_signal(int sig) {
 
 static struct task *process_signal_target(struct task *task, int sig);
 
-int send_group_signal(dword_t pgid, int sig, struct siginfo_ info) {
-    lock(&pids_lock);
+int send_group_signal_locked(dword_t pgid, int sig, struct siginfo_ info) {
     struct pid *pid = pid_get(pgid);
-    if (pid == NULL) {
-        unlock(&pids_lock);
+    if (pid == NULL)
         return _ESRCH;
-    }
     struct tgroup *tgroup;
     list_for_each_entry(&pid->pgroup, tgroup, pgroup) {
         send_signal(process_signal_target(tgroup->leader, sig), sig, info);
     }
-    unlock(&pids_lock);
     return 0;
+}
+
+int send_group_signal(dword_t pgid, int sig, struct siginfo_ info) {
+    lock(&pids_lock);
+    int err = send_group_signal_locked(pgid, sig, info);
+    unlock(&pids_lock);
+    return err;
+}
+
+void send_process_signal_locked(struct tgroup *group, int sig, struct siginfo_ info) {
+    send_signal(process_signal_target(group->leader, sig), sig, info);
 }
 
 // every process of session sid (ish.exe --serve's commands)

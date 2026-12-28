@@ -883,6 +883,18 @@ else
     echo "failed to build regress_cputime" >&2
     status=1
 fi
+# Terminals: what ssh, tmux, script and a terminal program rely on. Up to two minutes when much is wrong.
+echo
+echo "########## terminals ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_pty" tests/regress/regress_pty.c; then
+    out=$(timeout 200 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_pty 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_pty"
+else
+    echo "failed to build regress_pty" >&2
+    status=1
+fi
 # What headless Chromium and Firefox need: SO_PASSCRED/SCM_CREDENTIALS,
 # /proc/self/task's link count, the CPU-time clocks, PI futexes, poll of a
 # one-way socketpair, and /proc/self/fd/N of a pipe.

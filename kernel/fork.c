@@ -186,6 +186,7 @@ static struct tgroup *tgroup_copy(struct tgroup *old_group) {
         group->tty->refcount++;
         unlock(&group->tty->lock);
     }
+    group->tty_front = 0;
     group->itimer = NULL;
     // [INV-261109-03] The copied slots still name the parent's timers, which
     // never fire into this copy: mark them so a fire that lands here (the

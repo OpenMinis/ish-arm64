@@ -47,6 +47,11 @@ static bool exit_tgroup(struct task *task) {
         // count them, and mark their slots gone so such a fire is recorded.
         ish_diag_timer_leak(group);
 
+        // What a session leader left in front of its terminal gets SIGHUP, and
+        // the terminal is free for another session.
+        if (group->sid == group->leader->pid)
+            tty_leader_exits(group);
+
         // The group will be removed from its group and session by reap_if_zombie,
         // because fish tries to set the pgid to that of an exited but not reaped
         // task.

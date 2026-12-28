@@ -19,6 +19,8 @@ struct dev_ops *char_devs[256] = {
 };
 
 int dev_open(int major, int minor, int type, struct fd *fd) {
+    if (major < 0 || (size_t) major >= sizeof(char_devs) / sizeof(char_devs[0]))
+        return _ENXIO;
     struct dev_ops *dev = (type == DEV_BLOCK ? block_devs : char_devs)[major];
     if (dev == NULL)
         return _ENXIO;
