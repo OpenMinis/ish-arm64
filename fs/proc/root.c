@@ -526,14 +526,16 @@ SYSCTL_TEXT(bindv6only, "0")
 SYSCTL_TEXT(disable_ipv6, "0")
 SYSCTL_TEXT(ipv6_forwarding, "0")
 SYSCTL_TEXT(max_dgram_qlen, "512")
-static struct proc_children proc_sys_net_ipv6_conf_if_children = PROC_CHILDREN({
-    {"disable_ipv6", .show = proc_show_disable_ipv6},
+#define IPV6_CONF_IF_FILES \
+    {"disable_ipv6", .show = proc_show_disable_ipv6}, \
     {"forwarding", .show = proc_show_ipv6_forwarding},
-});
+static struct proc_children proc_sys_net_ipv6_conf_all_children = PROC_CHILDREN({ IPV6_CONF_IF_FILES });
+static struct proc_children proc_sys_net_ipv6_conf_default_children = PROC_CHILDREN({ IPV6_CONF_IF_FILES });
+static struct proc_children proc_sys_net_ipv6_conf_lo_children = PROC_CHILDREN({ IPV6_CONF_IF_FILES });
 static struct proc_children proc_sys_net_ipv6_conf_children = PROC_CHILDREN({
-    {"all", S_IFDIR, .children = &proc_sys_net_ipv6_conf_if_children},
-    {"default", S_IFDIR, .children = &proc_sys_net_ipv6_conf_if_children},
-    {"lo", S_IFDIR, .children = &proc_sys_net_ipv6_conf_if_children},
+    {"all", S_IFDIR, .children = &proc_sys_net_ipv6_conf_all_children},
+    {"default", S_IFDIR, .children = &proc_sys_net_ipv6_conf_default_children},
+    {"lo", S_IFDIR, .children = &proc_sys_net_ipv6_conf_lo_children},
 });
 static struct proc_children proc_sys_net_ipv6_children = PROC_CHILDREN({
     {"bindv6only", .show = proc_show_bindv6only},

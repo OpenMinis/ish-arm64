@@ -544,7 +544,11 @@ static bool proc_net_readdir(struct proc_entry *UNUSED(entry), unsigned long *in
     return false;
 }
 
-// Exported /proc/net directory entry
+// The files of /proc/net and of /proc/<pid>/net: the same, but a table each,
+// as an entry knows its parent directory (struct proc_dir_entry)
 struct proc_children proc_net_children = PROC_CHILDREN({
+    PROC_NET_FILES
+});
+struct proc_children proc_pid_net_children = PROC_CHILDREN({
     PROC_NET_FILES
 });

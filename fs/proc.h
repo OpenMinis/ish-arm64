@@ -49,7 +49,10 @@ struct proc_dir_entry {
     // remove
     int (*unlink)(struct proc_entry *entry);
 
-    // directory with static list
+    // directory with static list. A table belongs to one directory: its
+    // entries have one parent, below. Two directories with the same files
+    // need a table each, or the second one looked into is an assertion
+    // failure in proc_lookup, which ends all of ish.
     struct proc_children *children;
 
     // directory with dynamic contents

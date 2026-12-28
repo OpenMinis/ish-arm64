@@ -291,6 +291,23 @@ else
         status=1
     fi
 
+    # /proc and /sys entries reached by several paths. A mode each, as only the
+    # first look in the life of an ish sets an entry's parent.
+    echo
+    echo "########## /proc entries reached by several paths ##########"
+    if "$CC_GUEST" -static -O1 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_proc_tree" \
+            tests/regress/regress_proc_tree.c; then
+        for mode in root-first pid-first concurrent tree; do
+            out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_proc_tree $mode 2>/dev/null)
+            echo "${out:-FAIL $mode: ish ended}" | tail -20
+            echo "$out" | grep -q "^PASS $mode$" || status=1
+        done
+        rm -f "$GUEST_ROOT/tmp/regress_proc_tree"
+    else
+        echo "failed to build regress_proc_tree" >&2
+        status=1
+    fi
+
     # Waits of over a minute without a tty: nobody ends them. Takes that long.
     echo
     echo "########## idle for over a minute ##########"

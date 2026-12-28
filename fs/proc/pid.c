@@ -877,7 +877,7 @@ static int proc_pid_root_readlink(struct proc_entry *entry, char *buf) {
 
 // /proc/<pid>/net: the process's network namespace's view, the one view
 // here (fs/proc/net.c); Go's procfs and node_exporter read it there
-extern struct proc_children proc_net_children;
+extern struct proc_children proc_pid_net_children;
 
 
 // /proc/<pid>/io: calls to and bytes through the read and write syscalls
@@ -1012,7 +1012,7 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     {"smaps_rollup", .show = proc_pid_smaps_rollup_show},
     {"stat", .show = proc_pid_stat_show},
     {"statm", .show = proc_pid_statm_show},
-    {"net", S_IFDIR, .children = &proc_net_children},
+    {"net", S_IFDIR, .children = &proc_pid_net_children},
     {"coredump_filter", .show = proc_pid_coredump_filter_show},
     {"cpuset", .show = proc_pid_cpuset_show},
     {"gid_map", .show = proc_pid_gid_map_show},
