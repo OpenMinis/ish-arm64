@@ -770,10 +770,6 @@ static int shebang_exec(struct fd *fd, const char *file, struct exec_args argv, 
 int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) {
     ISH_SIGNPOST_SCOPE_BEGIN(exec, "execve", _exec_spid);
     ISH_SIGNPOST_EVENT(exec, "execve_path", "path=%{public}s", file);
-    // New program starts fresh — clear V8 abort-in-progress flag so the
-    // fresh process's stderr isn't permanently muted from a prior abort.
-    if (current && current->group)
-        current->group->v8_aborting = false;
 
     struct fd *fd = generic_open(file, O_RDONLY, 0);
     if (IS_ERR(fd))

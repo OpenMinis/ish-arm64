@@ -716,52 +716,19 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
         case SIGNAL_KILL:
             unlock(&sighand->lock); // do_exit must be called without this lock
 #ifdef GUEST_ARM64
-            // V8's IMMEDIATE_CRASH() uses BRK #0 on ARM64 (delivers SIGTRAP).
-            // Generic recovery: unwind the current function frame and return 0
-            // to the caller. This lets V8 continue past non-fatal CHECKs.
-            if (sig == SIGTRAP_) {
+            // V8 ends itself with BRK #0 (IMMEDIATE_CRASH, SIGTRAP) or abort()
+            // after a failed CHECK or when out of memory. That is a crash like
+            // any other: the message on stderr and the signal are all the
+            // caller has to tell it from success (#37).
+            if ((sig == SIGTRAP_ || sig == SIGABRT_) && ish_exec_trace()) {
                 struct cpu_state *cpu = &current->cpu;
-                if (ish_exec_trace())
-                    fprintf(stderr, "V8_SIGTRAP: pc=0x%llx x0=0x%llx sp=%llx fp=%llx lr=%llx\n",
-                            (unsigned long long)cpu->pc,
-                            (unsigned long long)cpu->regs[0],
-                            (unsigned long long)cpu->sp,
-                            (unsigned long long)cpu->regs[29],
-                            (unsigned long long)cpu->regs[30]);
-                // Only treat as "clean exit 0" if this process has already
-                // committed to V8 abort (printed the V8 fatal preamble to
-                // stderr). Otherwise preserve normal SIGTRAP semantics so
-                // legitimate errors / debugger traps aren't masked.
-                //
-                // Required for npx: npm's inner V8 throws non-fatal CHECKs
-                // (e.g. Handle location_==nullptr during worker teardown)
-                // AFTER all side-effects have landed on disk. Exit 0 lets
-                // npx's outer shell pipeline continue to the actual install
-                // step. Without this gate npx reports failure but the
-                // install actually succeeded.
-                if (current->group && current->group->v8_aborting) {
-                    do_exit_group(0);
-                } else {
-                    do_exit_group(sig);
-                }
-                return;
-            }
-            if (sig == SIGABRT_) {
-                struct cpu_state *cpu = &current->cpu;
-                if (ish_exec_trace())
-                    fprintf(stderr, "V8_SIGABRT: pc=0x%llx sp=%llx fp=%llx lr=%llx\n",
-                            (unsigned long long)cpu->pc,
-                            (unsigned long long)cpu->sp,
-                            (unsigned long long)cpu->regs[29],
-                            (unsigned long long)cpu->regs[30]);
-                // Like SIGTRAP: v8_aborting → exit 0; otherwise preserve
-                // abort() exit semantics.
-                if (current->group && current->group->v8_aborting) {
-                    do_exit_group(0);
-                } else {
-                    do_exit_group(sig);
-                }
-                return;
+                fprintf(stderr, "V8_%s: pc=0x%llx x0=0x%llx sp=%llx fp=%llx lr=%llx\n",
+                        sig == SIGTRAP_ ? "SIGTRAP" : "SIGABRT",
+                        (unsigned long long)cpu->pc,
+                        (unsigned long long)cpu->regs[0],
+                        (unsigned long long)cpu->sp,
+                        (unsigned long long)cpu->regs[29],
+                        (unsigned long long)cpu->regs[30]);
             }
             // V8 scope corruption GPF cascade: the deep frame unwind in
             // handle_interrupt may leave a background thread with a corrupt
@@ -775,18 +742,6 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
                     do_exit_group(1 << 8);
                     return;
                 }
-            }
-            // If this process has already committed to a V8 fatal abort
-            // (printed the V8 fatal preamble to stderr), treat any
-            // subsequent fatal signal as a clean shutdown — the side
-            // effects have already landed on disk and the abort preamble
-            // is suppressed, so surfacing a non-zero exit just confuses
-            // callers. Without v8_aborting set, fall through to normal
-            // SIGSEGV semantics so legitimate user-program crashes still
-            // surface as "Segmentation fault" / non-zero exit.
-            if (sig == SIGSEGV_ && current->group && current->group->v8_aborting) {
-                do_exit_group(0);
-                return;
             }
 #endif
             do_exit_group(sig);

@@ -276,6 +276,21 @@ else
         status=1
     fi
 
+    # A crash is a crash, whatever the process printed first: stderr and the
+    # signal reach the parent.
+    echo
+    echo "########## crash status ##########"
+    if "$CC_GUEST" -static -O1 -Wall -o "$GUEST_ROOT/tmp/regress_crash_status" \
+            tests/regress/regress_crash_status.c; then
+        out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_crash_status 2>/dev/null)
+        echo "$out"
+        echo "$out" | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_crash_status"
+    else
+        echo "failed to build regress_crash_status" >&2
+        status=1
+    fi
+
     # Waits of over a minute without a tty: nobody ends them. Takes that long.
     echo
     echo "########## idle for over a minute ##########"
