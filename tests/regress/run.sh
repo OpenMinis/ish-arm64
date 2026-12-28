@@ -721,6 +721,18 @@ else
     echo "failed to build regress_hvf_discard" >&2
     status=1
 fi
+# A tmpfs can be unmounted, and getcwd() works in one.
+echo
+echo "########## umount of a tmpfs ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_tmpfs" tests/regress/regress_tmpfs.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_tmpfs 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_tmpfs"
+else
+    echo "failed to build regress_tmpfs" >&2
+    status=1
+fi
 # IP_RECVERR / IPV6_RECVERR accepted (glibc's resolver over UDP).
 echo
 echo "########## setsockopt IP_RECVERR ##########"

@@ -89,7 +89,7 @@ static void tmp_dirent_init(struct tmp_dirent *dirent) {
 }
 
 // Frees the child inode on failure, so you don't need to! But be careful you don't free it yourself.
-// In other words: Takes ownership of `child`
+// When it is linked, the caller still has its own reference.
 static int tmpfs_dir_link(struct tmp_dirent *dir, const char *name, struct tmp_inode *child, struct tmp_dirent **dirent_out) {
     if (!S_ISDIR(dir->inode->stat.mode)) {
         tmp_inode_release(child);
@@ -224,27 +224,25 @@ static int tmpfs_mount(struct mount *mount) {
     return 0;
 }
 
-#if 0
-// This is the only place where a tmpfs directory tree is recursively freed.
-static void tmpfs_unmount_tree(struct tmp_inode *tree) {
-    assert(refcount_get(tree) == 1); // otherwise mount_remove should have returned EBUSY
-    if (S_ISDIR(tree->stat.mode)) {
-        struct tmp_dirent *dirent, *tmp;
-        list_for_each_entry_safe(&tree->dir.entries, dirent, tmp, dir) {
-            if (dirent->inode != NULL)
-                tmpfs_unmount_tree(dirent->inode);
-            tmp_dirent_release(dirent);
+// All of the tree goes. Nobody has any of it open: mount_remove() would have said EBUSY. Without recursion, for a guest can make it
+// as deep as it likes.
+static int tmpfs_umount(struct mount *mount) {
+    struct tmp_dirent *root = mount->data, *dirent = root;
+    for (;;) {
+        if (!list_empty(&dirent->children)) {
+            dirent = list_first_entry(&dirent->children, struct tmp_dirent, dir);
+            continue;
         }
+        struct tmp_dirent *parent = dirent->parent;
+        if (dirent != root)
+            list_remove(&dirent->dir);
+        tmp_inode_release(dirent->inode);
+        free(dirent);
+        if (dirent == root)
+            break;
+        dirent = parent;
     }
-    tmp_inode_release(tree);
-}
-#endif
-
-static int tmpfs_umount(struct mount *UNUSED(mount)) {
-    // big fat fuckin TODO
-    // struct tmp_inode *root = mount->data;
-    // tmpfs_unmount_tree(root);
-    TODO("tmpfs umount");
+    mount->data = NULL;
     return 0;
 }
 
@@ -272,15 +270,15 @@ static struct fd *tmpfs_open(struct mount *mount, const char *path, int flags, i
                 goto out_creat;
             }
             err = tmpfs_dir_link(parent, filename, inode, &dirent);
-            tmp_inode_release(inode);
-            if (err < 0) {
+            if (err < 0)
                 goto out_creat;
-            }
+            tmp_inode_release(inode);
         }
 
 out_creat:
         if (err < 0) {
-            tmp_dirent_release(dirent);
+            if (!IS_ERR(dirent))
+                tmp_dirent_release(dirent);
             dirent = ERR_PTR(err);
         }
         unlock(&parent->lock);
@@ -321,6 +319,7 @@ static int tmpfs_stat(struct mount *mount, const char *path, struct statbuf *sta
 
 static int tmpfs_close(struct fd *fd) {
     // shouldn't need locking as this is the last reference to the fd
+    tmpfs_fd_seekdir(fd, NULL);
     tmp_dirent_release(fd->tmpfs.dirent);
     fd->tmpfs.dirent = NULL;
     return 0;
@@ -343,6 +342,8 @@ static int tmpfs_mkdir(struct mount *mount, const char *path, mode_t_ mode) {
         goto out;
 
     err = tmpfs_dir_link(parent, filename, inode, NULL);
+    if (err == 0)
+        tmp_inode_release(inode);
 out:
     unlock(&parent->lock);
     tmp_dirent_release(parent);
@@ -369,6 +370,7 @@ static int tmpfs_getpath(struct fd *fd, char *buf) {
             return _ENAMETOOLONG;
         p[0] = '/';
         memcpy(&p[1], dirent->name, name_len);
+        dirent = dirent->parent;
     }
     memmove(buf, p, strlen(p) + 1);
     return 0;
