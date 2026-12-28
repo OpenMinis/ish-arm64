@@ -921,6 +921,18 @@ else
     echo "failed to build regress_fs_races" >&2
     status=1
 fi
+# open() of a FIFO, flock() and F_SETLKW begin again after a handler with SA_RESTART.
+echo
+echo "########## SA_RESTART: open, flock, fcntl ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_restart_open" tests/regress/regress_restart_open.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_restart_open 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_restart_open"
+else
+    echo "failed to build regress_restart_open" >&2
+    status=1
+fi
 # Epoll sets in epoll sets, and edges that are neither lost nor doubled.
 echo
 echo "########## nested epoll ##########"

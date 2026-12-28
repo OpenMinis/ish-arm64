@@ -239,7 +239,13 @@ void handle_interrupt(int interrupt) {
                     case 45:  // recvfrom
                     case 46:  // sendmsg
                     case 47:  // recvmsg
+                    case 2:   // open: of a FIFO, which waits for the other side
+                    case 257: // openat
+                    case 73:  // flock
                         current->syscall_restartable = true;
+                        break;
+                    case 72:  // fcntl
+                        current->syscall_restartable = _a1 == 7;   // F_SETLKW
                         break;
                 }
             }
@@ -309,7 +315,14 @@ void handle_interrupt(int interrupt) {
                     case 319: // epoll_pwait
                     case 3:   // read
                     case 4:   // write
+                    case 5:   // open: of a FIFO, which waits for the other side
+                    case 295: // openat
+                    case 143: // flock
                         current->syscall_restartable = true;
+                        break;
+                    case 55:  // fcntl
+                    case 221: // fcntl64
+                        current->syscall_restartable = _a1 == 7 || _a1 == 14;   // F_SETLKW, F_SETLKW64
                         break;
                 }
             }
@@ -443,7 +456,12 @@ void handle_interrupt(int interrupt) {
                         case 207: // recvfrom
                         case 211: // sendmsg
                         case 212: // recvmsg
+                        case 56:  // openat: of a FIFO, which waits for the other side
+                        case 32:  // flock
                             current->syscall_restartable = true;
+                            break;
+                        case 25:  // fcntl
+                            current->syscall_restartable = _a1 == 7;   // F_SETLKW
                             break;
                         default:
                             current->syscall_restartable = false;
