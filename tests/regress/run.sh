@@ -829,6 +829,18 @@ else
     echo "failed to build regress_ext_reg" >&2
     status=1
 fi
+# Atomics across 16 bytes are SIGBUS in the program that does them.
+echo
+echo "########## atomics that are not aligned ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_misaligned_atomic" tests/regress/regress_misaligned_atomic.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_misaligned_atomic 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_misaligned_atomic"
+else
+    echo "failed to build regress_misaligned_atomic" >&2
+    status=1
+fi
 # adcs/sbcs chains and mul/umulh pairs
 if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_carry" tests/regress/regress_carry.c; then
     out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_carry 2>/dev/null; echo "rc=$?")

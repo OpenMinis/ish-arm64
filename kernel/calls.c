@@ -8,6 +8,7 @@
 #include "debug.h"
 #include "kernel/calls.h"
 #include "emu/interrupt.h"
+#include "emu/tlb.h"
 #include "util/signpost.h"
 #include "kernel/sctimes.h"
 #include "kernel/memory.h"
@@ -563,6 +564,13 @@ void handle_interrupt(int interrupt) {
                     (unsigned long long)cpu->segfault_addr,
                     cpu->segfault_was_write);
 #ifdef GUEST_ARM64
+        if (guest_misaligned) {
+            // an atomic across 16 bytes (emu/tlb.c)
+            guest_misaligned = false;
+            gpf_use_precise_pc(cpu);
+            deliver_signal(current, SIGBUS_, (struct siginfo_) {.code = BUS_ADRALN_, .fault.addr = cpu->segfault_addr});
+            goto gpf_handled;
+        }
         // Instruction-fetch fault: if the guest PC itself points to
         // unmapped memory, the JIT could not even read an instruction
         // to compile. This leaves segfault_addr stale from an earlier

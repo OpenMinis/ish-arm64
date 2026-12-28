@@ -105,6 +105,9 @@ void tlb_detach(struct tlb *tlb);
 void mmu_tlbs_stale(struct mmu *mmu);
 #endif
 void tlb_free(struct tlb *tlb);
+// The access an atomic helper just refused with -1 was not aligned: SIGBUS, not
+// SIGSEGV (emu/tlb.c).
+extern __thread bool guest_misaligned;
 #ifdef GUEST_X86_64
 void tlb_stats_exit(void);
 extern void (*tlb_stats_hook)(void);
