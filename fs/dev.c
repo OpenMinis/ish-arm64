@@ -4,6 +4,7 @@
 #include "fs/mem.h"
 #include "fs/tty.h"
 #include "fs/dyndev.h"
+#include "fs/video.h"
 #include "fs/devices.h"
 #include "fs/vsock.h"
 
@@ -17,6 +18,7 @@ struct dev_ops *char_devs[256] = {
     [MISC_MAJOR] = &vsock_dev,
     [TTY_PSEUDO_MASTER_MAJOR] = &tty_dev,
     [TTY_PSEUDO_SLAVE_MAJOR] = &tty_dev,
+    [VIDEO_MAJOR] = &video_dev,
     [DYN_DEV_MAJOR] = &dyn_dev_char,
 };
 

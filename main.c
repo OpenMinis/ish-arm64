@@ -1089,5 +1089,8 @@ int main(int argc, char *const argv[]) {
     if (ish_serve_mode)
         serve_main();
 #endif
+    extern void test_video_install(void);    // tests/regress/video_host.c
+    if (getenv("ISH_TEST_VIDEO") != NULL)
+        test_video_install();
     task_run_current();
 }

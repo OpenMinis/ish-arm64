@@ -95,6 +95,10 @@ struct pid_ns;
 extern __thread struct pid_ns *proc_ns;
 dword_t proc_nr(dword_t id);
 extern struct proc_dir_entry sys_root;
+// fs/proc/video.c
+bool sys_video_devices_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next);
+bool sys_video_class_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next);
+bool sys_video_numbers_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next);
 extern struct proc_dir_entry proc_pid;
 extern struct proc_children proc_ish_children;
 

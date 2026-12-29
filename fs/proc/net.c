@@ -142,6 +142,7 @@ struct proc_children sys_class_children = PROC_CHILDREN({
     {"net", S_IFDIR, .readdir = sys_net_readdir},
     {"power_supply", S_IFDIR, .readdir = proc_readdir_none},
     {"thermal", S_IFDIR, .readdir = proc_readdir_none},
+    {"video4linux", S_IFDIR, .readdir = sys_video_class_readdir},
 });
 
 // /proc/net/if_inet6 - the host's IPv6 addresses, in Linux's format:

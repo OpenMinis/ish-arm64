@@ -5,6 +5,7 @@
 #include <inttypes.h>
 #include <string.h>
 #include "kernel/calls.h"
+#include "fs/video.h"
 #include "fs/proc.h"
 #include "fs/dev.h"
 #include "platform/platform.h"
@@ -797,7 +798,8 @@ static int proc_show_buddyinfo(struct proc_entry *UNUSED(entry), struct proc_dat
 }
 // The device drivers there are (fs/dev.c), by major number.
 static int proc_show_devices(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    proc_printf(buf, "Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n128 ptm\n136 pts\n240 ish\n\nBlock devices:\n");
+    proc_printf(buf, "Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n%s128 ptm\n136 pts\n240 ish\n\nBlock devices:\n",
+            video_has_codecs() ? " 81 video4linux\n" : "");
     return 0;
 }
 static int proc_show_pressure(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
@@ -1232,14 +1234,18 @@ static struct proc_children sys_devices_system_children = PROC_CHILDREN({
     {"cpu", S_IFDIR, .readdir = sys_cpu_readdir},
     {"node", S_IFDIR, .children = &sys_node_children},
 });
+static struct proc_children sys_virtual_children = PROC_CHILDREN({
+    {"video4linux", S_IFDIR, .readdir = sys_video_devices_readdir},
+});
 static struct proc_children sys_devices_children = PROC_CHILDREN({
     {"system", S_IFDIR, .children = &sys_devices_system_children},
+    {"virtual", S_IFDIR, .children = &sys_virtual_children},
 });
 // /sys/class/net (fs/proc/net.c)
 extern struct proc_children sys_class_children;
 static struct proc_children sys_dev_children = PROC_CHILDREN({
     {"block", S_IFDIR, .readdir = proc_readdir_none},
-    {"char", S_IFDIR, .readdir = proc_readdir_none},
+    {"char", S_IFDIR, .readdir = sys_video_numbers_readdir},
 });
 // Where the control groups are mounted.
 static struct proc_children sys_fs_children = PROC_CHILDREN({

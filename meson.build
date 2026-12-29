@@ -1903,6 +1903,7 @@ if get_option('kernel') == 'ish'
         'fs/proc/entry.c',
         'fs/proc/ish.c',
         'fs/proc/net.c',
+        'fs/proc/video.c',
         'fs/proc/root.c',
         'fs/proc/pid.c',
 
@@ -1922,6 +1923,8 @@ if get_option('kernel') == 'ish'
         'fs/lock.c',
 
         'fs/dev.c',
+        'fs/video.c',
+        'fs/video-device.c',
         'fs/mem.c',
         'fs/tty.c',
         'fs/tty-real.c',
@@ -1968,7 +1971,7 @@ if get_option('kernel') == 'ish'
     # runtime) that runs outside MSYS2 without its DLLs on PATH.
     cli_link_args = host_windows ? ['-static'] : []
     # Windows: UTF-8 process code page (platform/windows/utf8.manifest).
-    cli_res = host_windows ? import('windows').compile_resources('platform/windows/utf8.rc') : []
+    cli_res = [files('tests/regress/video_host.c'), host_windows ? import('windows').compile_resources('platform/windows/utf8.rc') : []]
     if get_option('cli').enabled() or (get_option('cli').auto() and not meson.is_cross_build())
         # AOT images are not part of ish: the CLI links them in only when
         # given (-Dcli_aot=aot_<name>.S from tools/jit_aot/gen.py).

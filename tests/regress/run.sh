@@ -1467,6 +1467,19 @@ else
     status=1
 fi
 
+# Video: decoder and encoder devices.
+echo
+echo "########## video: decoder and encoder devices ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_video" tests/regress/regress_video.c; then
+    out=$(ISH_TEST_VIDEO=1 timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_video 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_video"
+else
+    echo "failed to build regress_video" >&2
+    status=1
+fi
+
 # The network by namespace.
 echo
 echo "########## the network by namespace ##########"
