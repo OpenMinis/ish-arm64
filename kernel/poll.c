@@ -120,6 +120,10 @@ static dword_t select_common(fd_t nfds, addr_t readfds_addr, addr_t writefds_add
     poll_destroy(poll);
     if (err < 0)
         return err;
+    // One that can be read and written counts twice.
+    err = 0;
+    for (fd_t i = 0; i < nfds; i++)
+        err += !!bit_test(i, readfds) + !!bit_test(i, writefds) + !!bit_test(i, exceptfds);
 
     if (readfds_addr && user_write(readfds_addr, readfds, fdset_size))
         return _EFAULT;

@@ -856,6 +856,18 @@ else
     status=1
 fi
 
+# Waiting calls and signals, and arguments out of every range.
+echo
+echo "########## waiting calls and signals, and arguments out of every range ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_waits" tests/regress/regress_waits.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_waits 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_waits"
+else
+    echo "failed to build regress_waits" >&2
+    status=1
+fi
 # inotify events for every kind of change, signalfd, and a sigwait loop.
 echo
 echo "########## inotify / signalfd ##########"
