@@ -772,7 +772,10 @@ int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
         if (!inode_saved) {
             sqlite3_finalize(statement);
             statement = NULL;
-            int err = fakefs_rebuild(fs, root_fd);
+            // The rebuild puts hard links back. Without any it would only lose
+            // files; fake_links_init() does what is to be done then.
+            fs->moved = true;
+            int err = fs->no_hardlinks ? 0 : fakefs_rebuild(fs, root_fd);
             if (err < 0) {
                 return err;
             }

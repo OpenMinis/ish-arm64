@@ -52,6 +52,7 @@ static int fd_host_path(int fd, char *buf) {
     return fcntl(fd, F_GETPATH, buf);
 #endif
 }
+#include "fs/fake-links.h"
 
 // TODO document database
 
@@ -770,7 +771,9 @@ static struct fd *fakefs_open_(struct mount *mount, const char *path, int flags,
             if (inode == 0)
                 return ERR_PTR(_ENOENT);
         }
-        fd = realfs.open(mount, path, flags, 0666);
+        // A name in "links" is a symbolic link to the host. Whether it is one to
+        // the guest was looked at already.
+        fd = realfs.open(mount, path, fs->links != NULL ? flags & ~O_NOFOLLOW_ : flags, 0666);
         if (IS_ERR(fd))
             return fd;
     }
@@ -916,9 +919,15 @@ static int fakefs_link(struct mount *mount, const char *src, const char *dst) {
     // outside fs->lock (git makes a hard link per object), under the locks of
     // both paths
     struct path_lock pl = path_lock2(src, dst);
-    int err = realfs.link(mount, src, dst);
+    bool links = fs->links != NULL;    // see fs/fake-links.h
+    int err = links ? 0 : realfs.link(mount, src, dst);
     if (err == 0) {
         db_begin_write(fs);
+        if (links && (err = fake_links_link(mount, src, dst)) < 0) {
+            db_rollback(fs);
+            path_unlock(fs, pl);
+            return err;
+        }
         bool linked = path_link(fs, src, dst);
         db_commit(fs);
         if (!linked) {
@@ -1726,6 +1735,10 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
         // a slow disk. The row and the file go together if the path still is
         // that inode afterwards; if it was replaced meanwhile, once more with
         // the lock.
+        if (fake_links_has(fs, inode)) {
+            err = fake_links_stat(mount, inode, fake_stat);
+            goto have_stat;
+        }
         db_commit(fs);
         err = realfs.stat(mount, path, fake_stat);
         db_begin_read(fs);
@@ -1738,6 +1751,7 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
             inode = now;
             err = realfs.stat(mount, path, fake_stat);
         }
+have_stat:;
         db_commit(fs);
         host_mode = fake_stat->mode;
     }
@@ -1762,6 +1776,11 @@ static int fakefs_fstat(struct fd *fd, struct statbuf *fake_stat) {
     int err = realfs.fstat(fd, fake_stat);
     if (err < 0)
         return err;
+    if (!fd->fake_via_hook && fake_links_has(fs, fd->fake_inode)) {
+        db_begin_read(fs);
+        fake_stat->nlink = fake_links_count(fs, fd->fake_inode);
+        db_commit(fs);
+    }
     // [T-ish-hook-fd-meta] fake_inode of a hook-routed fd is the host inode.
     // Looking it up in meta.db found whatever unrelated row happened to carry
     // that number: a file in /var/minis/workspace whose host inode matched
@@ -2046,7 +2065,8 @@ static ssize_t fakefs_readlink(struct mount *mount, const char *path, char *buf,
     struct fakefs_db *fs = &mount->fakefs;
     db_begin_read(fs);
     struct ish_stat ishstat;
-    if (!path_read_stat(fs, path, &ishstat, NULL)) {
+    inode_t inode;
+    if (!path_read_stat(fs, path, &ishstat, &inode)) {
         db_rollback(fs);
         return _ENOENT;
     }
@@ -2054,7 +2074,8 @@ static ssize_t fakefs_readlink(struct mount *mount, const char *path, char *buf,
         db_rollback(fs);
         return _EINVAL;
     }
-    ssize_t err = realfs.readlink(mount, path, buf, bufsize);
+    // One with several names may be a symbolic link of the host's, into "links".
+    ssize_t err = fake_links_has(fs, inode) ? _EINVAL : realfs.readlink(mount, path, buf, bufsize);
     if (err == _EINVAL)
         err = file_readlink(mount, path, buf, bufsize);
     db_commit(fs);
@@ -2529,7 +2550,11 @@ static int fakefs_mount(struct mount *mount) {
     if (err < 0)
         return err;
 
+    fake_links_probe(mount);
     err = fake_db_init(&mount->fakefs, db_path, mount->root_fd);
+    if (err < 0)
+        return err;
+    err = fake_links_init(mount);
     if (err < 0)
         return err;
 
@@ -2541,6 +2566,7 @@ static int fakefs_mount(struct mount *mount) {
 }
 
 static int fakefs_umount(struct mount *mount) {
+    fake_links_deinit(mount);
     int err = fake_db_deinit(&mount->fakefs);
     if (err != SQLITE_OK) {
         printk("sqlite failed to close: %d\n", err);
@@ -2554,7 +2580,16 @@ static void fakefs_inode_orphaned(struct mount *mount, ino_t inode) {
     db_begin_write(fs);
     inode_try_cleanup(fs, inode);
     inode_clear_orphan(fs, inode);
+    bool gone = fake_links_has(fs, inode) && fake_links_count(fs, inode) == 0;
     db_commit(fs);
+    if (gone)
+        fake_links_remove(fs, inode);
+}
+
+static int fakefs_getpath(struct fd *fd, char *buf) {
+    if (fd->mount->fakefs.links != NULL && !fd->fake_via_hook && fake_links_getpath(fd->mount, fd, buf))
+        return 0;
+    return realfs_getpath(fd, buf);
 }
 
 const struct fs_ops fakefs = {
@@ -2577,7 +2612,7 @@ const struct fs_ops fakefs = {
     .flock = realfs_flock,
     .setattr = fakefs_setattr,
     .fsetattr = fakefs_fsetattr,
-    .getpath = realfs_getpath,
+    .getpath = fakefs_getpath,
     .utime = fakefs_utime,
     .futime = realfs_futime,
 
