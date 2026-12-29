@@ -1465,7 +1465,7 @@ void handle_interrupt(int interrupt) {
                     stuck_pc_count = 0;
             }
 #endif
-            deliver_signal(current, segv, info);
+            force_signal(segv, info);
         }
 #ifdef GUEST_ARM64
         gpf_handled:;
@@ -1521,7 +1521,7 @@ void handle_interrupt(int interrupt) {
             .code = SI_KERNEL_,
             .fault.addr = ill_ip,
         };
-        deliver_signal(current, verdict == TRAP_KILL ? SIGKILL_ : SIGILL_, info);
+        force_signal(verdict == TRAP_KILL ? SIGKILL_ : SIGILL_, info);
     } else if (interrupt == INT_BREAKPOINT) {
 #ifdef GUEST_ARM64
         {

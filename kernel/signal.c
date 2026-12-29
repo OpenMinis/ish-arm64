@@ -142,6 +142,24 @@ static void deliver_signal_unlocked(struct task *task, struct sighand *sighand, 
     }
 }
 
+static void force_signal_locked(int sig, struct siginfo_ info) {
+    struct sighand *sighand = current->sighand;
+    struct sigaction_ *action = &sighand->action[sig];
+    if (sigset_has(current->blocked, sig) || action->handler == SIG_IGN_) {
+        *action = (struct sigaction_) {.handler = SIG_DFL_};
+        sigset_del(&current->blocked, sig);
+    }
+    deliver_signal_unlocked(current, sighand, sig, info);
+}
+
+void force_signal(int sig, struct siginfo_ info) {
+    if (current->sighand == NULL)
+        return;
+    lock(&current->sighand->lock);
+    force_signal_locked(sig, info);
+    unlock(&current->sighand->lock);
+}
+
 // [T-ish-sigframe-fail-deadlock] A signal frame that cannot be written (the
 // stack or altstack is unmapped) ends in SIGSEGV, as Linux's force_sigsegv:
 // unblocked, and back to the default action when SIGSEGV itself could not be
@@ -151,12 +169,10 @@ static void deliver_signal_unlocked(struct task *task, struct sighand *sighand, 
 // once exit_group waits for that lock (Chromium's crashpad handler, killed by
 // SIGPIPE with a dead stack, left `chromium --dump-dom | grep -q` hanging).
 static void force_sigsegv_locked(int sig) {
-    struct sighand *sighand = current->sighand;
-    struct sigaction_ *segv = &sighand->action[SIGSEGV_];
-    if (sig == SIGSEGV_ || segv->handler == SIG_IGN_)
-        *segv = (struct sigaction_) {.handler = SIG_DFL_};
+    if (sig == SIGSEGV_)
+        current->sighand->action[SIGSEGV_] = (struct sigaction_) {.handler = SIG_DFL_};
     sigset_del(&current->blocked, SIGSEGV_);
-    deliver_signal_unlocked(current, sighand, SIGSEGV_, SIGINFO_NIL);
+    force_signal_locked(SIGSEGV_, SIGINFO_NIL);
 }
 
 // [T-netfs-host-call] Whether `task` has a signal pending that will end it:
@@ -641,11 +657,24 @@ static void setup_rt_sigframe(struct siginfo_ *info, struct rt_sigframe_ *frame)
 }
 #endif
 
+// `mask` is what is blocked while a handler runs, before it adds its own. Only
+// sigsuspend() and the like make it another one than current->blocked, which is
+// what the handler's return brings back.
+static void block_for_handler(const struct sigaction_ *action, int sig, sigset_t_ *mask) {
+    *mask |= action->mask;
+    // By default the signal will be blocked while in the handler, but sigaction
+    // is allowed to customize this.
+    if (!(action->flags & SA_NODEFER_))
+        sigset_add(mask, sig);
+    *mask &= ~UNBLOCKABLE_MASK;
+    current->blocked = *mask;
+}
+
 #ifdef GUEST_X86_64
 // Long mode signal delivery (arch/x86/kernel/signal_64.c): the frame goes
 // below the 128-byte red zone (or on the altstack), under the fxsave area,
 // with rsp + 8 16-byte aligned as at a function entry.
-static void setup_frame_x86_64(struct sigaction_ *action, struct siginfo_ *info) {
+static void setup_frame_x86_64(struct sigaction_ *action, struct siginfo_ *info, sigset_t_ *mask) {
     struct cpu_state *cpu = &current->cpu;
     // SA_RESTART: rewind over `syscall` and put the number back in rax
     if ((action->flags & SA_RESTART_) && current->syscall_restartable &&
@@ -677,15 +706,12 @@ static void setup_frame_x86_64(struct sigaction_ *action, struct siginfo_ *info)
     sp -= sizeof(frame);
     sp = (sp & ~(addr_t) 0xf) - 8;
 
-    if (!(action->flags & SA_NODEFER_))
-        sigset_add(&current->blocked, info->sig);
-    current->blocked |= action->mask;
-
     if (user_write(sp, &frame, sizeof(frame))) {
         printk("failed to install frame for %d at %#llx\n", info->sig, (unsigned long long) sp);
         force_sigsegv_locked(info->sig);
         return;
     }
+    block_for_handler(action, info->sig, mask);
 
     cpu->rsp = sp;
     cpu->rip = action->handler;
@@ -704,7 +730,7 @@ static void setup_frame_x86_64(struct sigaction_ *action, struct siginfo_ *info)
 }
 #endif
 
-static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
+static void receive_signal(struct sighand *sighand, struct siginfo_ *info, sigset_t_ *mask) {
     int sig = info->sig;
     STRACE("%d receiving signal %d\n", current->pid, sig);
 
@@ -756,7 +782,7 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
 
     struct sigaction_ *action = &sighand->action[info->sig];
 #ifdef GUEST_X86_64
-    setup_frame_x86_64(action, info);
+    setup_frame_x86_64(action, info, mask);
 #else
     bool need_siginfo = action->flags & SA_SIGINFO_;
 #if defined(GUEST_ARM64)
@@ -812,16 +838,9 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
         frame_size = sizeof(frame.sigframe);
     }
 
-    // set up registers for signal handler
 #if defined(GUEST_ARM64)
-    // ARM64 spec: exceptions clear the exclusive monitor
-    current->cpu.excl_addr = UINT64_MAX;
-    current->cpu.regs[0] = info->sig;
-    current->cpu.pc = sighand->action[info->sig].handler;
     addr_t sp = current->cpu.sp;  // Use addr_t (64-bit) for ARM64
 #else
-    current->cpu.eax = info->sig;
-    current->cpu.eip = sighand->action[info->sig].handler;
     dword_t sp = current->cpu.esp;
 #endif
     // Only switch to the alternate signal stack when the handler was
@@ -860,10 +879,6 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
             frame.rt_sigframe.uc.mcontext.fpstate = fpstate_addr;
         else
             frame.sigframe.sc.fpstate = fpstate_addr;
-        // the handler starts with a clean FPU, like on Linux
-        current->cpu.fcw = 0x37f;
-        current->cpu.fsw = 0;
-        current->cpu.mxcsr = 0x1f80;
     }
 #endif
     sp -= frame_size;
@@ -874,45 +889,47 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
     // align sp + 4 on a 16-byte boundary because that's what the abi says
     sp = ((sp + 4) & ~0xf) - 4;
 #endif
-#if defined(GUEST_ARM64)
-    current->cpu.sp = sp;
-#else
-    current->cpu.esp = sp;
-#endif
-
-    // Update the mask. By default the signal will be blocked while in the
-    // handler, but sigaction is allowed to customize this.
-    if (!(action->flags & SA_NODEFER_))
-        sigset_add(&current->blocked, info->sig);
-    current->blocked |= action->mask;
 
     // these have to be filled in after the location of the frame is known
     if (need_siginfo) {
         frame.rt_sigframe.pinfo = sp + offsetof(struct rt_sigframe_, info);
         frame.rt_sigframe.puc = sp + offsetof(struct rt_sigframe_, uc);
-#if defined(GUEST_ARM64)
-        // ARM64 ABI: x0=signum, x1=siginfo*, x2=ucontext*
-        current->cpu.regs[1] = frame.rt_sigframe.pinfo;
-        current->cpu.regs[2] = frame.rt_sigframe.puc;
-#else
-        current->cpu.edx = frame.rt_sigframe.pinfo;
-        current->cpu.ecx = frame.rt_sigframe.puc;
-#endif
     }
 
-    // install frame
+    // install frame. The registers are changed only after that: without a
+    // stack for this handler, SIGSEGV's may have one, and it is told where the
+    // program was.
     if (user_write(sp, &frame, frame_size)) {
         printk("failed to install frame for %d at %#x\n", info->sig, sp);
         force_sigsegv_locked(info->sig);
         return;
     }
+    block_for_handler(action, info->sig, mask);
 
+    // set up registers for signal handler
 #if defined(GUEST_ARM64)
+    // ARM64 spec: exceptions clear the exclusive monitor
+    current->cpu.excl_addr = UINT64_MAX;
+    current->cpu.pc = action->handler;
+    current->cpu.sp = sp;
+    // ARM64 ABI: x0=signum, x1=siginfo*, x2=ucontext*
+    current->cpu.regs[0] = info->sig;
+    current->cpu.regs[1] = frame.rt_sigframe.pinfo;
+    current->cpu.regs[2] = frame.rt_sigframe.puc;
     // Set LR to the signal return trampoline.
-    if (need_siginfo)
-        current->cpu.regs[30] = frame.rt_sigframe.restorer;
-    else
-        current->cpu.regs[30] = frame.sigframe.restorer;
+    current->cpu.regs[30] = frame.rt_sigframe.restorer;
+#else
+    current->cpu.eax = info->sig;
+    current->cpu.eip = action->handler;
+    current->cpu.esp = sp;
+    if (need_siginfo) {
+        current->cpu.edx = frame.rt_sigframe.pinfo;
+        current->cpu.ecx = frame.rt_sigframe.puc;
+    }
+    // the handler starts with a clean FPU, like on Linux
+    current->cpu.fcw = 0x37f;
+    current->cpu.fsw = 0;
+    current->cpu.mxcsr = 0x1f80;
 #endif
 #endif // GUEST_X86_64
 
@@ -949,6 +966,39 @@ void signal_delivery_stop(int sig, struct siginfo_ *info) {
     lock(&current->sighand->lock);
 }
 
+// Take a queued signal in `set` off a task's queue: the oldest, but one that
+// the thread raised itself, a fault, before all others. Its frame has to say
+// where the thread was. With another signal's frame made first, that was the
+// start of the other one's handler. sighand->lock is held.
+static bool take_signal(struct task *task, sigset_t_ set, struct siginfo_ *info) {
+    const sigset_t_ faults = sig_mask(SIGILL_) | sig_mask(SIGTRAP_) | sig_mask(SIGBUS_) |
+        sig_mask(SIGFPE_) | sig_mask(SIGSEGV_) | sig_mask(SIGSYS_);
+    struct sigqueue *sigqueue, *taken = NULL;
+    list_for_each_entry(&task->queue, sigqueue, queue) {
+        if (!sigset_has(set, sigqueue->info.sig))
+            continue;
+        bool fault = sigset_has(faults, sigqueue->info.sig) && sigqueue->info.code > SI_USER_;
+        if (fault || taken == NULL)
+            taken = sigqueue;
+        if (fault)
+            break;
+    }
+    if (taken == NULL)
+        return false;
+    *info = taken->info;
+    list_remove(&taken->queue);
+    free(taken);
+    // The signal stays pending only while another instance of it is
+    // queued (real-time signals). Left set, the bit made every later one
+    // look like a duplicate, so a sigwait() loop saw each signal once.
+    list_for_each_entry(&task->queue, sigqueue, queue) {
+        if (sigqueue->info.sig == info->sig)
+            return true;
+    }
+    sigset_del(&task->pending, info->sig);
+    return true;
+}
+
 void receive_signals() {
     struct sighand *sighand = current->sighand;
     if (sighand == NULL)
@@ -972,33 +1022,28 @@ void receive_signals() {
     // that changes the mask during the call. Only ignore a signal right now if
     // it was both blocked during the call and should still be blocked after
     // the call.
-    sigset_t_ blocked = current->blocked;
+    sigset_t_ mask = current->blocked;
     if (current->has_saved_mask) {
-        blocked &= current->saved_mask;
         current->has_saved_mask = false;
         current->blocked = current->saved_mask;
     }
 
-    struct sigqueue *sigqueue, *tmp;
+    // Both can change with each signal: what a handler blocks stays in the
+    // queue until it returns.
+    struct siginfo_ info;
     bool received = false;
-    list_for_each_entry_safe(&current->queue, sigqueue, tmp, queue) {
-        int sig = sigqueue->info.sig;
-        if (sigset_has(blocked, sig))
-            continue;
-        list_remove(&sigqueue->queue);
-        sigset_del(&current->pending, sig);
+    while (take_signal(current, ~(mask & current->blocked), &info)) {
         received = true;
 
-        if (current->ptrace.traced && sig != SIGKILL_) {
+        if (current->ptrace.traced && info.sig != SIGKILL_) {
             // This notifies the parent, goes to sleep, and waits for the
             // parent to tell it to continue.
             // Any signals received while waiting are left on the queue, except
             // for SIGKILL_, which causes an immediate exit.
-            signal_delivery_stop(sig, &sigqueue->info);
+            signal_delivery_stop(info.sig, &info);
         } else {
-            receive_signal(sighand, &sigqueue->info);
+            receive_signal(sighand, &info, &mask);
         }
-        free(sigqueue);
     }
 
 #if defined(GUEST_ARM64)
@@ -1077,7 +1122,7 @@ int64_t sys_rt_sigreturn() {
     // the handler's ret popped pretcode
     addr_t frame_addr = cpu->rsp - 8;
     if (user_get(frame_addr, frame)) {
-        deliver_signal(current, SIGSEGV_, SIGINFO_NIL);
+        force_signal(SIGSEGV_, SIGINFO_NIL);
         return _EFAULT;
     }
     restore_sigcontext(&frame.uc.mcontext, cpu);
@@ -1160,7 +1205,7 @@ int64_t sys_rt_sigreturn() {
     addr_t frame_addr = sp - offsetof(struct rt_sigframe_, sig);
 #endif
     if (user_get(frame_addr, frame)) {
-        deliver_signal(current, SIGSEGV_, SIGINFO_NIL);
+        force_signal(SIGSEGV_, SIGINFO_NIL);
         return _EFAULT;
     }
     restore_sigcontext(&frame.uc.mcontext, cpu);
@@ -1208,7 +1253,7 @@ int64_t sys_sigreturn() {
     addr_t frame_addr = sp - offsetof(struct sigframe_, sc);
 #endif
     if (user_get(frame_addr, frame)) {
-        deliver_signal(current, SIGSEGV_, SIGINFO_NIL);
+        force_signal(SIGSEGV_, SIGINFO_NIL);
         return _EFAULT;
     }
     restore_sigcontext(&frame.sc, cpu);
@@ -1458,29 +1503,6 @@ int_t sys_pause() {
         continue;
     unlock(&current->sighand->lock);
     return _EINTR;
-}
-
-// Take the oldest queued signal in `set` off a task's queue. sighand->lock is held.
-static bool take_signal(struct task *task, sigset_t_ set, struct siginfo_ *info) {
-    struct sigqueue *sigqueue, *tmp;
-    list_for_each_entry_safe(&task->queue, sigqueue, tmp, queue) {
-        int sig = sigqueue->info.sig;
-        if (!sigset_has(set, sig))
-            continue;
-        *info = sigqueue->info;
-        list_remove(&sigqueue->queue);
-        free(sigqueue);
-        // The signal stays pending only while another instance of it is
-        // queued (real-time signals). Left set, the bit made every later one
-        // look like a duplicate, so a sigwait() loop saw each signal once.
-        list_for_each_entry(&task->queue, sigqueue, queue) {
-            if (sigqueue->info.sig == sig)
-                return true;
-        }
-        sigset_del(&task->pending, sig);
-        return true;
-    }
-    return false;
 }
 
 // Consume a signal in `set` pending for this thread, or for `other` (NULL, or

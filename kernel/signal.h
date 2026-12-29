@@ -148,6 +148,10 @@ struct sigevent_ {
 void send_signal(struct task *task, int sig, struct siginfo_ info);
 // send a signal without regard for whether the signal is blocked or ignored
 void deliver_signal(struct task *task, int sig, struct siginfo_ info);
+// send current a signal for what it did itself, a fault: it cannot wait or be
+// ignored, the thread would only do the same again. Blocked or ignored it ends
+// the process, as Linux's force_sig_fault() does.
+void force_signal(int sig, struct siginfo_ info);
 // send a signal to current if it's not blocked or ignored, return whether that worked
 // exists specifically for sending SIGTTIN/SIGTTOU
 bool try_self_signal(int sig);

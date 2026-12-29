@@ -843,6 +843,19 @@ else
     echo "failed to build regress_timer_again" >&2
     status=1
 fi
+# A fault and another signal together, and what a handler blocks.
+echo
+echo "########## several signals at once ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_signal_order" tests/regress/regress_signal_order.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_signal_order 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_signal_order"
+else
+    echo "failed to build regress_signal_order" >&2
+    status=1
+fi
+
 # inotify events for every kind of change, signalfd, and a sigwait loop.
 echo
 echo "########## inotify / signalfd ##########"
