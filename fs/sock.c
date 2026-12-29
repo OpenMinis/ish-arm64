@@ -31,6 +31,8 @@
 #include "fs/netlink.h"
 #include "fs/xnet_internal.h"
 #include "fs/netpolicy.h"
+#include "kernel/cgroup.h"
+#include "kernel/ns.h"
 #include "fs/netns.h"
 #include "debug.h"
 #include "util/hostfd.h"
@@ -432,6 +434,9 @@ static struct fd *sock_fd_new(int sock_fd, int domain, int type, int protocol) {
     fd->socket.type = type & SOCKET_TYPE_MASK;
     fd->socket.protocol = protocol;
     fd->socket.netlink_peer_fd = -1; // [STAGE-0 PROBE] only netlink sets this
+    fd->socket.policy_receives = false;
+    fd->socket.mark = 0;
+    fd->socket.redirects = NULL;
     if (domain == AF_LOCAL_) {
         cond_init(&fd->socket.unix_got_peer);
         list_init(&fd->socket.unix_scm);
@@ -586,8 +591,133 @@ static ssize_t sock_apart_recvmsg(struct fd *sock, struct msghdr *msg, int flags
     }
 }
 
+// Destination policy (fs/netpolicy.h): the app's rule table decides whether
+// this connect / send / bind / join may go ahead, and where to, and who may
+// connect or send here. While the policy is off this is one atomic load. 0 to go
+// on, or EPERM or what the app says.
+static int sock_policy_addr(struct fd *sock, int op, int family, void *addr, uint16_t *port, bool *redirected) {
+    struct ish_netpolicy_query q = {.op = op, .family = family, .port = port != NULL ? ntohs(*port) : 0};
+    const size_t size = family == 4 ? 4 : 16;
+    memcpy(q.addr, addr, size);
+    if (sock->socket.type == SOCK_STREAM_)
+        q.proto = ISH_NETPOL_PROTO_TCP;
+    else if (sock->socket.type == SOCK_DGRAM_ &&
+            (sock->socket.protocol == 0 || sock->socket.protocol == IPPROTO_UDP))
+        q.proto = ISH_NETPOL_PROTO_UDP;
+    else
+        q.proto = ISH_NETPOL_PROTO_OTHER;
+    q.tgid = current->tgid;
+    q.process = (uint64_t) (uintptr_t) current->group;
+    memcpy(q.comm, current->comm, sizeof(q.comm));
+    q.uid = current->euid;
+    q.mark = __atomic_load_n(&sock->socket.mark, __ATOMIC_RELAXED);
+    q.netns = ns_current(NS_NET)->number;
+    q.host_fd = sock->real_fd;
+    char cgroup[MAX_PATH] = "/";
+    if (current->cgroup != NULL) {
+        struct cgroup *group = cgroup_of(current);
+        if (cgroup_path(group, &cgroup_root, cgroup, sizeof(cgroup)) < 0)
+            strcpy(cgroup, "/");
+        cgroup_release(group);
+    }
+    q.cgroup = cgroup;
+    int err = ish_netpolicy_decide(&q);
+    if (err == 0 && q.redirect && redirected != NULL) {
+        memcpy(addr, q.to_addr, size);
+        *port = htons(q.to_port);
+        *redirected = true;
+    }
+    return err;
+}
+
+struct sock_redirects {
+    unsigned next;
+    struct { struct sockaddr_in6 meant, sent; } last[8];    // or sockaddr_in
+};
+static socklen_t inet_size(const void *addr) {
+    int family = ((const struct sockaddr *) addr)->sa_family;
+    return family == AF_INET ? sizeof(struct sockaddr_in) : family == AF_INET6 ? sizeof(struct sockaddr_in6) : 0;
+}
+static bool same_place(const void *a, const void *b) {
+    if (((const struct sockaddr *) a)->sa_family != ((const struct sockaddr *) b)->sa_family)
+        return false;
+    if (((const struct sockaddr *) a)->sa_family == AF_INET) {
+        const struct sockaddr_in *x = a, *y = b;
+        return x->sin_port == y->sin_port && x->sin_addr.s_addr == y->sin_addr.s_addr;
+    }
+    const struct sockaddr_in6 *x = a, *y = b;
+    return x->sin6_port == y->sin6_port && memcmp(&x->sin6_addr, &y->sin6_addr, sizeof(x->sin6_addr)) == 0;
+}
+static int sock_redirected(struct fd *sock, const void *meant, const void *sent) {
+    if (same_place(meant, sent))
+        return 0;
+    lock(&sock->lock);
+    struct sock_redirects *redirects = sock->socket.redirects;
+    if (redirects == NULL)
+        redirects = calloc(1, sizeof(*redirects));
+    if (redirects != NULL) {
+        unsigned i = 0;
+        while (i < 8 && !(redirects->last[i].sent.sin6_family != 0 && same_place(&redirects->last[i].sent, sent)))
+            i++;
+        if (i == 8)
+            i = redirects->next++ % 8;
+        memcpy(&redirects->last[i].meant, meant, inet_size(meant));
+        memcpy(&redirects->last[i].sent, sent, inet_size(sent));
+        __atomic_store_n(&sock->socket.redirects, redirects, __ATOMIC_RELEASE);
+    }
+    unlock(&sock->lock);
+    return redirects == NULL ? _ENOMEM : 0;
+}
+// Who answers from elsewhere has the address that the guest gave. *len is the
+// address's, which stays as it is: the family does.
+static void sock_restore_peer(struct fd *sock, void *addr, socklen_t len) {
+    if (__atomic_load_n(&sock->socket.redirects, __ATOMIC_ACQUIRE) == NULL || len < sizeof(struct sockaddr_in) || len < inet_size(addr) || inet_size(addr) == 0)
+        return;
+    lock(&sock->lock);
+    for (int i = 0; i < 8; i++) {
+        if (sock->socket.redirects->last[i].sent.sin6_family != 0 && same_place(&sock->socket.redirects->last[i].sent, addr)) {
+            memcpy(addr, &sock->socket.redirects->last[i].meant, inet_size(addr));
+            break;
+        }
+    }
+    unlock(&sock->lock);
+}
+
+// The same for a host sockaddr as sockaddr_read() leaves it, which it may change.
+// Anything that is not IPv4 or IPv6 (AF_LOCAL) is not the policy's business.
+static int sock_policy(struct fd *sock, int op, void *host_sockaddr) {
+    if (!ish_netpolicy_on() || inet_size(host_sockaddr) == 0)
+        return 0;
+    struct sockaddr_in6 meant;
+    memcpy(&meant, host_sockaddr, inet_size(host_sockaddr));
+    bool redirected = false;
+    int err;
+    if (((struct sockaddr *) host_sockaddr)->sa_family == AF_INET) {
+        struct sockaddr_in *in = host_sockaddr;
+        err = sock_policy_addr(sock, op, 4, &in->sin_addr, &in->sin_port, &redirected);
+    } else {
+        struct sockaddr_in6 *in6 = host_sockaddr;
+        err = sock_policy_addr(sock, op, 6, &in6->sin6_addr, &in6->sin6_port, &redirected);
+    }
+    return err == 0 && redirected ? sock_redirected(sock, &meant, host_sockaddr) : err;
+}
+static int sock_policy_join(struct fd *sock, int family, const void *group) {
+    if (netns_apart(sock))
+        return _ENODEV;
+    uint8_t addr[16];
+    memcpy(addr, group, family == 4 ? 4 : 16);
+    return sock_policy_addr(sock, ISH_NETPOL_OP_JOIN, family, addr, NULL, NULL);
+}
+
+// Whether it matters who a datagram is from: they are looked at, or what was sent
+// went elsewhere.
+static inline bool sock_filters_datagrams(struct fd *sock) {
+    return sock->socket.type == SOCK_DGRAM_ && (sock->socket.domain == AF_INET_ || sock->socket.domain == AF_INET6_) &&
+        ((sock->socket.policy_receives && ish_netpolicy_on()) || __atomic_load_n(&sock->socket.redirects, __ATOMIC_ACQUIRE) != NULL);
+}
+
 // Receiving goes through fs/xnet.c only once the socket has used the relay.
-static ssize_t sock_host_recvmsg(struct fd *sock, struct msghdr *msg, int flags) {
+static ssize_t sock_plain_recvmsg(struct fd *sock, struct msghdr *msg, int flags) {
     if (sock->socket.type != SOCK_STREAM_ && netns_apart(sock))
         return sock_apart_recvmsg(sock, msg, flags);
     if (__atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
@@ -596,6 +726,42 @@ static ssize_t sock_host_recvmsg(struct fd *sock, struct msghdr *msg, int flags)
             return res;
     }
     return recvmsg(sock->real_fd, msg, flags);
+}
+
+// msg_name and msg_namelen work as in recvmsg(), and may be absent.
+static ssize_t sock_host_recvmsg(struct fd *sock, struct msghdr *msg, int flags) {
+    if (!sock_filters_datagrams(sock))
+        return sock_plain_recvmsg(sock, msg, flags);
+    void *name = msg->msg_name;
+    const socklen_t room = name != NULL ? msg->msg_namelen : 0;
+    const size_t control = msg->msg_controllen;
+    for (;;) {
+        struct sockaddr_storage from;
+        msg->msg_name = &from;
+        msg->msg_namelen = sizeof(from);
+        msg->msg_controllen = control;
+        ssize_t res = sock_plain_recvmsg(sock, msg, flags);
+        socklen_t len = msg->msg_namelen;
+        msg->msg_name = name;
+        msg->msg_namelen = room;
+        if (res < 0) {
+            msg->msg_controllen = control;      // the caller waits, and asks again
+            return res;
+        }
+        if (len > sizeof(from))
+            len = sizeof(from);
+        if (sock->socket.policy_receives && len > 0 && sock_policy(sock, ISH_NETPOL_OP_RECEIVE, &from) < 0) {
+            char byte;
+            if (flags & MSG_PEEK)               // it is still there
+                recv(sock->real_fd, &byte, 1, MSG_DONTWAIT);
+            continue;
+        }
+        sock_restore_peer(sock, &from, len);
+        if (name != NULL)
+            memcpy(name, &from, room < len ? room : len);
+        msg->msg_namelen = len;
+        return res;
+    }
 }
 
 // A message of a Unix socket may have descriptors with it (sys_sendmsg()). Who
@@ -633,11 +799,11 @@ static ssize_t unix_host_recv(struct fd *sock, void *buf, size_t len, int flags,
 
 static ssize_t sock_host_recvfrom(struct fd *sock, void *buf, size_t len, int flags,
         void *addr, socklen_t *addr_len) {
-    if (sock->socket.type != SOCK_STREAM_ && netns_apart(sock)) {
+    if ((sock->socket.type != SOCK_STREAM_ && netns_apart(sock)) || sock_filters_datagrams(sock)) {
         struct iovec iov = {buf, len};
         struct msghdr msg = {.msg_name = addr, .msg_namelen = addr_len != NULL ? *addr_len : 0,
                 .msg_iov = &iov, .msg_iovlen = 1};
-        ssize_t res = sock_apart_recvmsg(sock, &msg, flags);
+        ssize_t res = sock_host_recvmsg(sock, &msg, flags);
         if (res >= 0 && addr_len != NULL)
             *addr_len = msg.msg_namelen;
         return res;
@@ -670,42 +836,6 @@ static inline int sock_xnet_gate(struct fd *sock, int guest_flags) {
     if (!sock_xnet(sock))
         return 0;
     return xnet_io_gate(sock, guest_flags & MSG_DONTWAIT_);
-}
-
-// Destination policy (fs/netpolicy.h): the app's rule table decides whether
-// this connect / send / bind / join may go ahead. While the policy is off
-// this is one atomic load. 0 to go on, or EPERM.
-static int sock_policy_addr(struct fd *sock, int op, int family, const void *addr, uint16_t port) {
-    struct ish_netpolicy_query q = {.op = op, .family = family, .port = port};
-    memcpy(q.addr, addr, family == 4 ? 4 : 16);
-    if (sock->socket.type == SOCK_STREAM_)
-        q.proto = ISH_NETPOL_PROTO_TCP;
-    else if (sock->socket.type == SOCK_DGRAM_ &&
-            (sock->socket.protocol == 0 || sock->socket.protocol == IPPROTO_UDP))
-        q.proto = ISH_NETPOL_PROTO_UDP;
-    else
-        q.proto = ISH_NETPOL_PROTO_OTHER;
-    q.tgid = current->tgid;
-    q.process = (uint64_t) (uintptr_t) current->group;
-    memcpy(q.comm, current->comm, sizeof(q.comm));
-    return ish_netpolicy_check(&q) ? _EPERM : 0;
-}
-
-// The same for a host sockaddr as sockaddr_read() leaves it. Anything that
-// is not IPv4 or IPv6 (AF_LOCAL) is not the policy's business.
-static int sock_policy(struct fd *sock, int op, const void *host_sockaddr) {
-    if (!ish_netpolicy_on())
-        return 0;
-    const struct sockaddr *sa = host_sockaddr;
-    if (sa->sa_family == AF_INET) {
-        const struct sockaddr_in *in = host_sockaddr;
-        return sock_policy_addr(sock, op, 4, &in->sin_addr, ntohs(in->sin_port));
-    }
-    if (sa->sa_family == AF_INET6) {
-        const struct sockaddr_in6 *in6 = host_sockaddr;
-        return sock_policy_addr(sock, op, 6, &in6->sin6_addr, ntohs(in6->sin6_port));
-    }
-    return 0;
 }
 
 static uint32_t unix_socket_next_id() {
@@ -1044,6 +1174,8 @@ int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     if (err < 0)
         return err;
 
+    if (sock->socket.domain == AF_INET_ || sock->socket.domain == AF_INET6_)
+        sock->socket.policy_receives = ((struct sockaddr_in *) &sockaddr)->sin_port != 0;    // (at the same place in both)
     if (netns_apart(sock)) {
         err = netns_bind(sock, &sockaddr);
         if (err >= 0)
@@ -1250,7 +1382,8 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
     sockaddr_buf sockaddr = {};
     int client;
     const bool apart = netns_apart(sock);
-    const bool wants_name = sockaddr_addr != 0 || apart;
+    const bool policy = ish_netpolicy_on() && (sock->socket.domain == AF_INET_ || sock->socket.domain == AF_INET6_);
+    const bool wants_name = sockaddr_addr != 0 || apart || policy;
 accept_next:
     sockaddr_len = sizeof(sockaddr);
     do {
@@ -1269,8 +1402,8 @@ accept_next:
     int client_flags = fcntl(client, F_GETFL);
     if (client_flags >= 0 && (client_flags & O_NONBLOCK))
         fcntl(client, F_SETFL, client_flags & ~O_NONBLOCK);
-    if (apart && !netns_from(sock, sockaddr, &sockaddr_len)) {
-        // another program of the host's that tried this port
+    if ((apart && !netns_from(sock, sockaddr, &sockaddr_len)) || (policy && sock_policy(sock, ISH_NETPOL_OP_ACCEPT, sockaddr) < 0)) {
+        // another program of the host's that tried this port, or who may not
         struct linger reset = {.l_onoff = 1, .l_linger = 0};
         setsockopt(client, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
         close(client);
@@ -1482,14 +1615,18 @@ int_t sys_getpeername(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
         int xres = xnet_getpeername(sock, &xaddr, &xlen);
         if (xres < 0)
             return xres;
-        if (xres != XNET_PASS)
+        if (xres != XNET_PASS) {
+            sock_restore_peer(sock, &xaddr, xlen);
             return sock_xnet_write_addr(sockaddr_addr, sockaddr_len_addr, room, &xaddr, xlen);
+        }
     }
     if (__atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
         struct sockaddr_storage xaddr;
         socklen_t xlen;
-        if (xnet_udp_getpeername(sock, &xaddr, &xlen) != XNET_PASS)
+        if (xnet_udp_getpeername(sock, &xaddr, &xlen) != XNET_PASS) {
+            sock_restore_peer(sock, &xaddr, xlen);
             return sock_xnet_write_addr(sockaddr_addr, sockaddr_len_addr, room, &xaddr, xlen);
+        }
     }
 
     sockaddr_buf sockaddr = {};
@@ -1502,6 +1639,7 @@ int_t sys_getpeername(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
     } else if ((res = getpeername(sock->real_fd, (void *) sockaddr, &sockaddr_len)) < 0) {
         return errno_map();
     }
+    sock_restore_peer(sock, sockaddr, sockaddr_len);
 
     err = sockaddr_write(sockaddr_addr, sockaddr, room, &sockaddr_len);
     if (err < 0)
@@ -2081,6 +2219,17 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     // IP_MTU_DISCOVER has no equivalent on Darwin
     if (level == IPPROTO_IP && option == IP_MTU_DISCOVER_)
         return 0;
+    // Hosts have no packet marks, or only for root; this one is for the policy.
+    if (level == SOL_SOCKET_ && option == SO_MARK_) {
+        uint32_t mark;
+        if (value_len < sizeof(mark))
+            return _EINVAL;
+        if (!root_in(sock->socket.net->ns.user))
+            return _EPERM;
+        memcpy(&mark, value, sizeof(mark));
+        __atomic_store_n(&sock->socket.mark, mark, __ATOMIC_RELAXED);
+        return 0;
+    }
     if (level == SOL_SOCKET_ && option == SO_BINDTODEVICE_)
         return sock_bind_to_device(sock, value, value_len);
     // Joining a group is asked of the policy with the group's address
@@ -2091,9 +2240,9 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     if (ish_netpolicy_on()) {
         int err = 0;
         if (level == IPPROTO_IP && option == IP_ADD_MEMBERSHIP_ && value_len >= 4)
-            err = netns_apart(sock) ? _ENODEV : sock_policy_addr(sock, ISH_NETPOL_OP_JOIN, 4, value, 0);
+            err = sock_policy_join(sock, 4, value);
         else if (level == IPPROTO_IPV6 && option == IPV6_ADD_MEMBERSHIP_ && value_len >= 16)
-            err = netns_apart(sock) ? _ENODEV : sock_policy_addr(sock, ISH_NETPOL_OP_JOIN, 6, value, 0);
+            err = sock_policy_join(sock, 6, value);
         if (err < 0)
             return err;
     }
@@ -2208,6 +2357,11 @@ int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
             *value_p = sock->socket.type;
         else if (option == SO_PROTOCOL_)
             *value_p = sock->socket.protocol;
+    } else if (level == SOL_SOCKET_ && option == SO_MARK_) {
+        uint32_t mark = __atomic_load_n(&sock->socket.mark, __ATOMIC_RELAXED);
+        if (value_len > sizeof(mark))
+            value_len = sizeof(mark);
+        memcpy(value, &mark, value_len);
     } else if (level == SOL_SOCKET_ && option == SO_PASSCRED_) {
         if (value_len < sizeof(int32_t))
             return _EINVAL;
@@ -3193,7 +3347,7 @@ static ssize_t sock_read(struct fd *fd, void *buf, size_t size) {
     int eintr_count = 0;
     for (;;) {
         ssize_t res;
-        if (__atomic_load_n(&fd->socket.xudp, __ATOMIC_ACQUIRE) != NULL || (fd->socket.type != SOCK_STREAM_ && netns_apart(fd))) {
+        if (__atomic_load_n(&fd->socket.xudp, __ATOMIC_ACQUIRE) != NULL || (fd->socket.type != SOCK_STREAM_ && netns_apart(fd)) || sock_filters_datagrams(fd)) {
             struct iovec iov = {buf, size};
             struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
             res = sock_host_recvmsg(fd, &msg, 0);
@@ -3274,6 +3428,7 @@ static int sock_close(struct fd *fd) {
     sockrestart_forget(fd);
     vsock_release(fd);
     netns_closed(fd);
+    free(fd->socket.redirects);
     if (fd->socket.xnet != NULL)
         xnet_release(fd);
     if (fd->socket.xudp != NULL)

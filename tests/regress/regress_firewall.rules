@@ -1,0 +1,12 @@
+# What regress_firewall.c expects (ISH_NETPOLICY_RULES, fs/netpolicy.h).
+deny connect tcp 127.0.0.1 18101 by-group cgroup=/fw/in
+deny connect tcp 127.0.0.1 18102 by-user uid=1000
+deny connect tcp 127.0.0.1 18103 by-mark mark=5
+deny connect tcp 127.0.0.1 18104 by-mask mark=16/48
+redirect connect tcp 127.0.0.1 18110 tcp-elsewhere to=127.0.0.1:18111
+redirect connect,send udp 10.99.0.53 53 dns to=127.0.0.1:18112
+redirect connect,send udp 10.99.0.54 18112 same-port to=127.0.0.1
+redirect connect tcp ::1 18113 tcp6-elsewhere to=[::1]:18114
+deny accept tcp 127.0.0.1 18120 not-from-there
+deny receive udp 127.0.0.1 18121 no-datagrams
+deny in any 127.0.0.1 18122 neither

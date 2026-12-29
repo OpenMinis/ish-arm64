@@ -108,6 +108,12 @@ struct fd {
                 uid_t_ gid;
             } unix_cred;
             bool unix_passcred; // SO_PASSCRED
+            // For the policy (fs/netpolicy.h): it is bound to a port that the
+            // guest chose, so who sends to it is looked at; SO_MARK; and what
+            // was sent elsewhere than the guest said, NULL: nothing.
+            bool policy_receives;
+            uint32_t mark;
+            struct sock_redirects *redirects;
             // listen() done: /proc/net/* show LISTEN (fs/proc/net.c; the host
             // does not tell on macOS, SO_ACCEPTCONN fails there)
             bool listening;

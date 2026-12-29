@@ -1480,6 +1480,19 @@ else
     status=1
 fi
 
+# The policy of sockets, by group and both ways.
+echo
+echo "########## the policy of sockets, by group and both ways ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_firewall" tests/regress/regress_firewall.c; then
+    out=$(ISH_NETPOLICY_RULES=tests/regress/regress_firewall.rules timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_firewall 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_firewall"
+else
+    echo "failed to build regress_firewall" >&2
+    status=1
+fi
+
 # Users by namespace.
 echo
 echo "########## users by namespace ##########"

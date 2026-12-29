@@ -22,6 +22,7 @@
 #define VERDICT_ALLOW 0
 #define VERDICT_DENY 1
 #define VERDICT_LIMIT 2
+#define VERDICT_REDIRECT 3
 
 #define TAG_MAX 24
 
@@ -38,6 +39,13 @@ struct rule {
     uint32_t limit_window_ms;
     uint32_t limit_block_ms;
     char tag[TAG_MAX];
+    // redirect: where to; port 0: the same
+    uint8_t to_addr[16];
+    uint16_t to_port;
+    // For whom: cgroup NULL: any.
+    char *cgroup;
+    bool for_uid, for_mark;
+    uint32_t uid, mark, mark_mask;
     uint64_t hits;          // updated atomically
 };
 
@@ -53,12 +61,14 @@ static struct table *table;                 // under table_lock
 static pthread_rwlock_t table_lock = PTHREAD_RWLOCK_INITIALIZER;
 static ish_netpolicy_hook_t hook;           // under table_lock
 static void *hook_ctx;
+static ish_netpolicy_decider_t decider;     // under table_lock
+static void *decider_ctx;
 
-static uint64_t stat_checked, stat_denied, stat_limited, stat_logged;
+static uint64_t stat_checked, stat_denied, stat_limited, stat_redirected, stat_logged;
 
 static void update_active(void) {
     // table_lock is held for writing
-    bool on = enabled && ((table != NULL && table->count > 0) || hook != NULL);
+    bool on = enabled && ((table != NULL && table->count > 0) || hook != NULL || decider != NULL);
     __atomic_store_n(&ish_netpolicy_active, on ? 1 : 0, __ATOMIC_RELEASE);
 }
 
@@ -159,6 +169,34 @@ static bool parse_prefix(const char *text, struct rule *r) {
     return true;
 }
 
+// "address", "address:port" or "[address]:port", of the family of the rule.
+static bool parse_to(const char *text, struct rule *r) {
+    struct rule to = {0};
+    char buf[64];
+    if (strlen(text) >= sizeof(buf) || strchr(text, '/') != NULL)
+        return false;
+    strcpy(buf, text);
+    char *addr = buf, *port = NULL, *end;
+    if (buf[0] == '[') {
+        addr++;
+        if ((end = strchr(buf, ']')) == NULL || (end[1] != '\0' && end[1] != ':'))
+            return false;
+        port = end[1] == ':' ? end + 2 : NULL;
+        *end = '\0';
+    } else if ((end = strchr(buf, ':')) != NULL && strchr(end + 1, ':') == NULL) {
+        port = end + 1;
+        *end = '\0';
+    }
+    unsigned long number = 0;
+    if (port != NULL && (!parse_uint(port, 65535, &number) || number == 0))
+        return false;
+    if (!parse_prefix(addr, &to) || to.family != r->family)
+        return false;
+    memcpy(r->to_addr, to.addr, sizeof(r->to_addr));
+    r->to_port = (uint16_t) number;
+    return true;
+}
+
 static bool parse_ports(const char *text, struct rule *r) {
     if (strcmp(text, "*") == 0) {
         r->any_port = true;
@@ -202,28 +240,29 @@ static bool parse_tag(const char *text, struct rule *r) {
 }
 
 static bool parse_rule(const char *line, struct rule *r) {
-    static const char *const verdicts[] = {"allow", "deny", "limit"};
-    static const char *const op_names[] = {"connect", "send", "bind", "join"};
+    static const char *const verdicts[] = {"allow", "deny", "limit", "redirect"};
+    static const char *const op_names[] = {"connect", "send", "bind", "join", "accept", "receive", "in"};
     static const uint8_t op_bits[] = {ISH_NETPOL_OP_CONNECT, ISH_NETPOL_OP_SEND,
-            ISH_NETPOL_OP_BIND, ISH_NETPOL_OP_JOIN};
+            ISH_NETPOL_OP_BIND, ISH_NETPOL_OP_JOIN, ISH_NETPOL_OP_ACCEPT, ISH_NETPOL_OP_RECEIVE,
+            ISH_NETPOL_OP_ACCEPT | ISH_NETPOL_OP_RECEIVE};
     static const char *const proto_names[] = {"tcp", "udp", "other"};
     static const uint8_t proto_bits[] = {ISH_NETPOL_PROTO_TCP, ISH_NETPOL_PROTO_UDP,
             ISH_NETPOL_PROTO_OTHER};
 
     memset(r, 0, sizeof(*r));
     const char *cursor = line;
-    char w[64];
+    char w[256];
     if (word(&cursor, w, sizeof(w)) == NULL)
         return false;
     size_t v;
-    for (v = 0; v < 3; v++)
+    for (v = 0; v < 4; v++)
         if (strcmp(w, verdicts[v]) == 0)
             break;
-    if (v == 3)
+    if (v == 4)
         return false;
     r->verdict = (uint8_t) v;
     if (word(&cursor, w, sizeof(w)) == NULL ||
-            !parse_list(w, op_names, op_bits, 4, "all", 0xf, &r->ops))
+            !parse_list(w, op_names, op_bits, 7, "all", 0xf, &r->ops))
         return false;
     if (word(&cursor, w, sizeof(w)) == NULL ||
             !parse_list(w, proto_names, proto_bits, 3, "any", 0x7, &r->protos))
@@ -234,14 +273,51 @@ static bool parse_rule(const char *line, struct rule *r) {
         return false;
     if (word(&cursor, w, sizeof(w)) == NULL || !parse_tag(w, r))
         return false;
-    bool have_ports = false, have_window = false, have_block = false;
+    bool have_ports = false, have_window = false, have_block = false, have_to = false;
     while (word(&cursor, w, sizeof(w)) != NULL) {
         char *eq = strchr(w, '=');
-        if (eq == NULL || r->verdict != VERDICT_LIMIT)
+        if (eq == NULL)
             return false;
         *eq = '\0';
+        const char *value = eq + 1;
         unsigned long n;
-        if (!parse_uint(eq + 1, 86400, &n) || n == 0)
+        if (strcmp(w, "cgroup") == 0) {
+            size_t len = strlen(value);
+            if (*value != '/' || r->cgroup != NULL)
+                return false;
+            while (len > 0 && value[len - 1] == '/')
+                len--;
+            r->cgroup = strndup(value, len);    // "" is all of them
+            if (r->cgroup == NULL)
+                return false;
+            continue;
+        }
+        if (strcmp(w, "to") == 0) {
+            if (r->verdict != VERDICT_REDIRECT || !parse_to(value, r))
+                return false;
+            have_to = true;
+            continue;
+        }
+        if (strcmp(w, "mark") == 0) {
+            char *mask = strchr(eq + 1, '/');
+            unsigned long m = UINT32_MAX;
+            if (mask != NULL)
+                *mask++ = '\0';
+            if (!parse_uint(value, UINT32_MAX, &n) || (mask != NULL && !parse_uint(mask, UINT32_MAX, &m)))
+                return false;
+            r->for_mark = true;
+            r->mark_mask = (uint32_t) m;
+            r->mark = (uint32_t) (n & m);
+            continue;
+        }
+        if (strcmp(w, "uid") == 0) {
+            if (!parse_uint(value, UINT32_MAX, &n))
+                return false;
+            r->for_uid = true;
+            r->uid = (uint32_t) n;
+            continue;
+        }
+        if (r->verdict != VERDICT_LIMIT || !parse_uint(value, 86400, &n) || n == 0)
             return false;
         if (strcmp(w, "ports") == 0 && n <= 1024) {
             r->limit_ports = (uint16_t) n;
@@ -258,7 +334,17 @@ static bool parse_rule(const char *line, struct rule *r) {
     }
     if (r->verdict == VERDICT_LIMIT && !(have_ports && have_window && have_block))
         return false;
+    if (r->verdict == VERDICT_REDIRECT && (!have_to || r->ops & ~(ISH_NETPOL_OP_CONNECT | ISH_NETPOL_OP_SEND)))
+        return false;
     return true;
+}
+
+static void table_free(struct table *t) {
+    if (t == NULL)
+        return;
+    for (size_t i = 0; i < t->count; i++)
+        free(t->rules[i].cgroup);
+    free(t);
 }
 
 // --- the control API -------------------------------------------------------
@@ -275,7 +361,7 @@ int ish_netpolicy_set_rules(uint64_t generation, const char *const *rules, size_
         if (rules[i] == NULL || !parse_rule(rules[i], &t->rules[i])) {
             netpol_log("[Net][Policy] rules gen=%llu rejected: line %zu does not parse: %s\n",
                     (unsigned long long) generation, i, rules[i] ? rules[i] : "(null)");
-            free(t);
+            table_free(t);
             return -EINVAL;
         }
     }
@@ -285,7 +371,7 @@ int ish_netpolicy_set_rules(uint64_t generation, const char *const *rules, size_
     update_active();
     pthread_rwlock_unlock(&table_lock);
     // Readers hold the read lock for the whole check, so nobody still uses it.
-    free(old);
+    table_free(old);
     netpol_log("[Net][Policy] rules gen=%llu count=%zu\n", (unsigned long long) generation, count);
     return 0;
 }
@@ -315,6 +401,14 @@ void ish_netpolicy_set_hook(ish_netpolicy_hook_t fn, void *ctx) {
     pthread_rwlock_unlock(&table_lock);
 }
 
+void ish_netpolicy_set_decider(ish_netpolicy_decider_t fn, void *ctx) {
+    pthread_rwlock_wrlock(&table_lock);
+    decider = fn;
+    decider_ctx = ctx;
+    update_active();
+    pthread_rwlock_unlock(&table_lock);
+}
+
 // --- matching --------------------------------------------------------------
 
 static bool prefix_covers(const struct rule *r, int family, const uint8_t *addr) {
@@ -331,9 +425,21 @@ static bool prefix_covers(const struct rule *r, int family, const uint8_t *addr)
     return (r->addr[whole] & mask) == (addr[whole] & mask);
 }
 
+static bool is_for(const struct rule *r, const struct ish_netpolicy_query *q) {
+    if (r->for_uid && r->uid != q->uid)
+        return false;
+    if (r->for_mark && r->mark != (q->mark & r->mark_mask))
+        return false;
+    if (r->cgroup == NULL)
+        return true;
+    const char *path = q->cgroup != NULL ? q->cgroup : "/";
+    size_t len = strlen(r->cgroup);
+    return strncmp(path, r->cgroup, len) == 0 && (path[len] == '\0' || path[len] == '/');
+}
+
 static bool rule_matches(const struct rule *r, const struct ish_netpolicy_query *q,
         int family, const uint8_t *addr) {
-    if (!(r->ops & q->op) || !(r->protos & q->proto))
+    if (!(r->ops & q->op) || !(r->protos & q->proto) || !is_for(r, q))
         return false;
     if (q->op == ISH_NETPOL_OP_JOIN) {
         if (!r->any_port)
@@ -446,6 +552,8 @@ static const char *op_name(int op) {
         case ISH_NETPOL_OP_SEND: return "send";
         case ISH_NETPOL_OP_BIND: return "bind";
         case ISH_NETPOL_OP_JOIN: return "join";
+        case ISH_NETPOL_OP_ACCEPT: return "accept";
+        case ISH_NETPOL_OP_RECEIVE: return "receive";
     }
     return "?";
 }
@@ -459,8 +567,14 @@ static const char *proto_name(int proto) {
 }
 
 bool ish_netpolicy_check(const struct ish_netpolicy_query *q) {
+    struct ish_netpolicy_query copy = *q;
+    return ish_netpolicy_decide(&copy) < 0;
+}
+
+int ish_netpolicy_decide(struct ish_netpolicy_query *q) {
+    q->redirect = false;
     if (!ish_netpolicy_on())
-        return false;
+        return 0;
     uint8_t family = (uint8_t) q->family;
     uint8_t addr[16];
     memcpy(addr, q->addr, sizeof(addr));
@@ -481,8 +595,18 @@ bool ish_netpolicy_check(const struct ish_netpolicy_query *q) {
                 deny = true;
             } else if (r->verdict == VERDICT_LIMIT) {
                 deny = limited = limit_denies(r, table->generation, q);
+            } else if (r->verdict == VERDICT_REDIRECT) {
+                q->redirect = true;
+                q->to_port = r->to_port != 0 ? r->to_port : q->port;
+                memset(q->to_addr, 0, sizeof(q->to_addr));
+                if (r->family == 4 && q->family == 6) {     // an IPv4-mapped one
+                    memset(q->to_addr + 10, 0xff, 2);
+                    memcpy(q->to_addr + 12, r->to_addr, 4);
+                } else {
+                    memcpy(q->to_addr, r->to_addr, sizeof(q->to_addr));
+                }
             }
-            if (deny) {
+            if (deny || q->redirect) {
                 __atomic_add_fetch(&r->hits, 1, __ATOMIC_RELAXED);
                 tag = r->tag;
             }
@@ -491,14 +615,29 @@ bool ish_netpolicy_check(const struct ish_netpolicy_query *q) {
     }
     ish_netpolicy_hook_t fn = hook;
     void *ctx = hook_ctx;
+    ish_netpolicy_decider_t decide = decider;
+    void *decide_ctx = decider_ctx;
+    int err = -1;       // EPERM
     char tag_copy[TAG_MAX] = "hook";
     if (tag != NULL)
         memcpy(tag_copy, tag, TAG_MAX);
     pthread_rwlock_unlock(&table_lock);
     if (!matched && fn != NULL)
         deny = fn(q, ctx);
-    if (!deny)
-        return false;
+    if (!matched && !deny && decide != NULL) {
+        int answer = decide(q, decide_ctx);
+        deny = answer < 0;
+        if (deny)
+            err = answer;
+        else if (!(q->op & (ISH_NETPOL_OP_CONNECT | ISH_NETPOL_OP_SEND)))
+            q->redirect = false;
+    }
+    if (!deny) {
+        if (q->redirect)
+            __atomic_add_fetch(&stat_redirected, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    q->redirect = false;
 
     __atomic_add_fetch(&stat_denied, 1, __ATOMIC_RELAXED);
     if (limited)
@@ -510,12 +649,12 @@ bool ish_netpolicy_check(const struct ish_netpolicy_query *q) {
         char comm[17];
         memcpy(comm, q->comm, 16);
         comm[16] = '\0';
-        netpol_log("[Net][Policy] denied pid=%d comm=%s %s %s %s port=%u rule=%s%s -> EPERM"
+        netpol_log("[Net][Policy] denied pid=%d comm=%s %s %s %s port=%u rule=%s%s -> %s"
                 " (later denials of this process are counted, not logged)\n",
                 q->tgid, comm, op_name(q->op), proto_name(q->proto), text, q->port, tag_copy,
-                limited ? " (port-scan limit)" : "");
+                limited ? " (port-scan limit)" : "", err == -1 ? "EPERM" : "another error");
     }
-    return true;
+    return err;
 }
 
 void ish_netpolicy_stats(struct ish_netpolicy_stats *out) {
@@ -530,6 +669,7 @@ void ish_netpolicy_stats(struct ish_netpolicy_stats *out) {
     out->checked = __atomic_load_n(&stat_checked, __ATOMIC_RELAXED);
     out->denied = __atomic_load_n(&stat_denied, __ATOMIC_RELAXED);
     out->limited = __atomic_load_n(&stat_limited, __ATOMIC_RELAXED);
+    out->redirected = __atomic_load_n(&stat_redirected, __ATOMIC_RELAXED);
     out->logged = __atomic_load_n(&stat_logged, __ATOMIC_RELAXED);
 }
 
@@ -543,10 +683,10 @@ size_t ish_netpolicy_describe(char *buf, size_t size) {
     } while (0)
     if (size > 0)
         buf[0] = '\0';
-    APPEND("enabled %d\ngeneration %llu\nrules %u\nchecked %llu\ndenied %llu\nlimited %llu\nlogged %llu\n",
+    APPEND("enabled %d\ngeneration %llu\nrules %u\nchecked %llu\ndenied %llu\nlimited %llu\nredirected %llu\nlogged %llu\n",
             st.enabled ? 1 : 0, (unsigned long long) st.generation, st.rules,
             (unsigned long long) st.checked, (unsigned long long) st.denied,
-            (unsigned long long) st.limited, (unsigned long long) st.logged);
+            (unsigned long long) st.limited, (unsigned long long) st.redirected, (unsigned long long) st.logged);
     pthread_rwlock_rdlock(&table_lock);
     if (table != NULL)
         for (size_t i = 0; i < table->count; i++)
