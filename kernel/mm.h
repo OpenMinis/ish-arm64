@@ -53,8 +53,16 @@
 // latter. The effective limit lives in `anon_page_limit` below: the host
 // derives it from os_proc_available_memory() at kernel boot and installs it
 // via ish_set_anon_page_limit(), which clamps to at most this ceiling.
-// Builds whose host never calls the setter (tests, Linux) keep the ceiling.
+// Builds whose host never calls the setter keep the ceiling.
+//
+// Elsewhere no system kills the app for a fixed amount, and a page of the host's is as small as a guest's: there these pages
+// would be 512 MB, for everything that runs. The limit is half of the machine's memory then (become_first_process), which a
+// host can change, and this is only an upper bound.
+#ifdef __APPLE__
 #define ANON_MMAP_LIMIT_PAGES 131072
+#else
+#define ANON_MMAP_LIMIT_PAGES (1 << 28)
+#endif
 
 #if ANON_MMAP_LIMIT_PAGES > 0
 extern _Atomic long anon_page_count;
