@@ -1228,8 +1228,14 @@ static int flock_proxy_dir_use(const char *base) {
     return 1;
 }
 
+static char temporary[PATH_MAX];
+void realfs_set_temp_dir(const char *base) {
+    snprintf(temporary, sizeof(temporary), "%s", base);
+}
 // The first of the host's temporary folders that `suits` is content with.
 static int with_temporary(int (*suits)(const char *base)) {
+    if (temporary[0] != '\0' && suits(temporary))
+        return 1;
 #if defined(_WIN32)
     // Windows line: TMPDIR, when there is one, is usually an MSYS path the
     // host can't use, so TEMP and TMP are the candidates here (each verified).

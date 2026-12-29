@@ -56,4 +56,8 @@ ssize_t realfs_ioctl_size(int cmd);
 int realfs_ioctl(struct fd *fd, int cmd, void *arg);
 int realfs_close(struct fd *fd);
 
+// Where the emulator's own temporary files go, if not to $TMPDIR: an app may have none
+// (Android, Windows). Before anything runs.
+void realfs_set_temp_dir(const char *base);
+
 #endif
