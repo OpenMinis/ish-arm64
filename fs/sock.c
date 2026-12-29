@@ -690,11 +690,11 @@ static int unix_abstract_get(const char *name, struct fd *bind_fd, uint32_t *soc
 
     if (bind_fd != NULL && sock != NULL) {
         unlock(&unix_abstract_lock);
-        return _EEXIST;
+        return _EADDRINUSE;
     }
     if (bind_fd == NULL && sock == NULL) {
         unlock(&unix_abstract_lock);
-        return _ENOENT;
+        return _ECONNREFUSED;
     }
 
     if (sock == NULL) {
@@ -943,6 +943,10 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     err = connect(sock->real_fd, (void *) &sockaddr, sockaddr_len);
     if (err < 0) {
         int ce = errno;
+        // The guest's name was there, or sockaddr_read() had failed: only the
+        // host's socket behind it has gone with who listened.
+        if (ce == ENOENT && sock->socket.domain == AF_LOCAL_)
+            ce = ECONNREFUSED;
         // Darwin says EISCONN also when a non-blocking connect has failed.
         // Linux gives the error then, and programs ask that way (hiredis:
         // redis-cli took a refused connection for an open one).
