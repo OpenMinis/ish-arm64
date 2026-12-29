@@ -21,18 +21,21 @@ struct select_context {
     char *readfds;
     char *writefds;
     char *exceptfds;
+    // what was asked for: a hangup or an error is told in those sets only
+    const char *want_read;
+    const char *want_write;
+    const char *want_except;
 };
 static int select_event_callback(void *context, int types, union poll_fd_info info) {
     struct select_context *c = context;
-    if (types & SELECT_READ)
-        bit_set(info.fd, c->readfds);
-    if (types & SELECT_WRITE)
-        bit_set(info.fd, c->writefds);
-    if (types & SELECT_EX)
-        bit_set(info.fd, c->exceptfds);
-    if (!(types & (SELECT_READ | SELECT_WRITE | SELECT_EX)))
-        return 0;
-    return 1;
+    int found = 0;
+    if (types & SELECT_READ && bit_test(info.fd, c->want_read))
+        bit_set(info.fd, c->readfds), found = 1;
+    if (types & SELECT_WRITE && bit_test(info.fd, c->want_write))
+        bit_set(info.fd, c->writefds), found = 1;
+    if (types & SELECT_EX && bit_test(info.fd, c->want_except))
+        bit_set(info.fd, c->exceptfds), found = 1;
+    return found;
 }
 
 static dword_t select_common(fd_t nfds, addr_t readfds_addr, addr_t writefds_addr, addr_t exceptfds_addr, struct timespec *timeout_addr, const char *name) {
@@ -104,10 +107,14 @@ static dword_t select_common(fd_t nfds, addr_t readfds_addr, addr_t writefds_add
     }
     STRACE("...\n");
 
+    char want_read[fdset_alloc], want_write[fdset_alloc], want_except[fdset_alloc];
+    memcpy(want_read, readfds, fdset_size);
+    memcpy(want_write, writefds, fdset_size);
+    memcpy(want_except, exceptfds, fdset_size);
     memset(readfds, 0, fdset_size);
     memset(writefds, 0, fdset_size);
     memset(exceptfds, 0, fdset_size);
-    struct select_context context = {readfds, writefds, exceptfds};
+    struct select_context context = {readfds, writefds, exceptfds, want_read, want_write, want_except};
     int err = poll_wait(poll, select_event_callback, &context, timeout_addr);
     STRACE("%d end %s ", current->pid, name);
     for (fd_t i = 0; i < nfds; i++) {
