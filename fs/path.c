@@ -376,7 +376,7 @@ static int __path_normalize(const char *root, const char *at_path, const char *p
                 assert(path_is_normalized(possible_symlink));
                 if (mount->fs->readlink)
                     res = mount->fs->readlink(mount, possible_symlink, c, MAX_PATH - (c - out));
-                if (mount->fs != &fakefs)
+                if (!(mount->fs->flags & FS_KEEPS_NAMES_))
                     gen = 0;   // procfs (/proc/self) and the like: not for keeping
                 if (mount->fs == &procfs && res >= 0)
                     path_walk_per_task = is_magic = true;

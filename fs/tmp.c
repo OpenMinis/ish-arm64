@@ -875,6 +875,7 @@ static int tmpfs_getpath(struct fd *fd, char *buf) {
 const struct fs_ops tmpfs = {
     .anybody = true,
     .name = "tmpfs", .magic = 0x01021994,
+    .flags = FS_KEEPS_NAMES_,
     .mount = tmpfs_mount,
     .umount = tmpfs_umount,
     .statfs = tmpfs_statfs,

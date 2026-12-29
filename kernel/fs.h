@@ -208,11 +208,15 @@ bool mount_param_flag(const char *info, const char *flag);
 #define FIOCLEX_ 0x5451
 #define FIOASYNC_ 0x5452
 
+// Not Linux's: what a name in it is changes through this kernel only, so a path lookup may keep it for a moment (fs/path.c).
+#define FS_KEEPS_NAMES_ (1 << 29)
+
 // All operations are optional unless otherwise specified
 struct fs_ops {
     const char *name;
     int magic;
     bool anybody;   // who is root only in a user namespace of its own may mount it
+    int flags;
 
     int (*mount)(struct mount *mount);
     int (*umount)(struct mount *mount);

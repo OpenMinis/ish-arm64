@@ -2558,6 +2558,7 @@ static void fakefs_inode_orphaned(struct mount *mount, ino_t inode) {
 
 const struct fs_ops fakefs = {
     .name = "fake", .magic = 0x66616b65,
+    .flags = FS_KEEPS_NAMES_,
     .mount = fakefs_mount,
     .umount = fakefs_umount,
     .statfs = realfs_statfs,
