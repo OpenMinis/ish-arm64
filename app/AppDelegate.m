@@ -245,7 +245,7 @@ static void ish_install_anon_cap(void) {
 
     do_mount(&procfs, "proc", "/proc", "", 0);
     do_mount(&sysfs, "sysfs", "/sys", "", 0);
-    do_mount(&devptsfs, "devpts", "/dev/pts", "", 0);
+    do_mount(&devptsfs, "devpts", "/dev/pts", "mode=620,ptmxmode=666", 0);
 
     iosfs_init(); // let it mount any filesystems from user defaults
 

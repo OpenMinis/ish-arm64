@@ -1,6 +1,7 @@
 #ifndef TTY_H
 #define TTY_H
 
+#include "fs/devices.h"
 #include "kernel/fs.h"
 #include "fs/dev.h"
 
@@ -98,6 +99,7 @@ struct tty_driver {
     int major;
     struct tty **ttys;
     unsigned limit;
+    struct devpts *pts;     // of a pair: the mount it is in, NULL for the first (fs/pty.c)
 };
 
 #define DEFINE_TTY_DRIVER(name, driver_ops, _major, size) \
@@ -112,6 +114,8 @@ struct tty_driver_ops {
     int (*write)(struct tty *tty, const void *buf, size_t len, bool blocking);
     int (*ioctl)(struct tty *tty, int cmd, void *arg);
     void (*cleanup)(struct tty *tty);
+    // It is freed, and its place is empty.
+    void (*gone)(struct tty_driver *driver);
 };
 
 // indexed by major number
@@ -191,6 +195,9 @@ extern struct dev_ops tty_dev;
 extern struct dev_ops ptmx_dev;
 
 int ptmx_open(struct fd *fd);
+// Terminal `num` of the devpts that fd is in.
+struct tty *pty_slave_get(struct fd *fd, int num);
+static inline bool tty_is_master(struct tty *tty) { return tty->driver->major == TTY_PSEUDO_MASTER_MAJOR; }
 // Should call with a driver declared *without* DEFINE_TTY_DRIVER, as it overwrites the ttys field.
 struct tty *pty_open_fake(struct tty_driver *driver);
 

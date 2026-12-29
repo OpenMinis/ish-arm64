@@ -8,13 +8,8 @@
 #include "fs/tty.h"
 #include "fs/devices.h"
 
-extern struct tty_driver pty_master;
-extern struct tty_driver pty_slave;
-
 struct tty_driver *tty_drivers[256] = {
     [TTY_CONSOLE_MAJOR] = NULL, // will be filled in by create_stdio
-    [TTY_PSEUDO_MASTER_MAJOR] = &pty_master,
-    [TTY_PSEUDO_SLAVE_MAJOR] = &pty_slave,
 };
 
 // lock this before locking a tty
@@ -87,7 +82,7 @@ struct tty *tty_get(struct tty_driver *driver, int type, int num) {
 
 // Of a pair, the other one, for a while: it may be closed meanwhile. NULL: there is none (any more).
 static struct tty *tty_pin_other(struct tty *tty) {
-    if (tty->driver != &pty_master && tty->driver != &pty_slave)
+    if (!tty_is_master(tty) && tty->driver->ops->gone == NULL)
         return NULL;
     lock(&ttys_lock);
     struct tty *other = tty->pty.other;
@@ -144,6 +139,8 @@ void tty_release(struct tty *tty) {
         cond_destroy(&tty->produced);
         cond_destroy(&tty->consumed);
         free(tty);
+        if (driver->ops->gone)
+            driver->ops->gone(driver);
     } else {
         unlock(&tty->lock);
     }
@@ -179,7 +176,7 @@ int tty_open(struct tty *tty, struct fd *fd) {
     atomic_fetch_add(&tty->fd_count, 1);
     unlock(&tty->fds_lock);
 
-    if (!(fd->flags & O_NOCTTY_) && tty->driver != &pty_master) {
+    if (!(fd->flags & O_NOCTTY_) && !tty_is_master(tty)) {
         // Make this our controlling terminal if:
         // - the terminal doesn't already have a session
         // - we're a session leader
@@ -220,12 +217,15 @@ static int tty_device_open(int major, int minor, struct fd *fd) {
     } else {
         // The number may be anything: who may make a device names what they like.
         struct tty_driver *driver = tty_drivers[major];
-        if (driver == NULL || minor < 0 || (unsigned) minor >= driver->limit)
+        if (major == TTY_PSEUDO_SLAVE_MAJOR) {
+            tty = pty_slave_get(fd, minor);
+        } else if (major == TTY_PSEUDO_MASTER_MAJOR) {
+            return _EIO;    // A master is only had from /dev/ptmx.
+        } else if (driver == NULL || minor < 0 || (unsigned) minor >= driver->limit) {
             return _ENXIO;
-        // A master is only had from /dev/ptmx.
-        if (driver == &pty_master)
-            return _EIO;
-        tty = tty_get(driver, major, minor);
+        } else {
+            tty = tty_get(driver, major, minor);
+        }
         if (IS_ERR(tty))
             return PTR_ERR(tty);
     }
@@ -325,7 +325,7 @@ static int tty_close(struct fd *fd) {
 
     lock(&tty->lock);
     bool last = atomic_fetch_sub(&tty->fd_count, 1) == 1;
-    bool is_master = tty->driver == &pty_master;
+    bool is_master = tty_is_master(tty);
     // Who writes to it from the other side is not to wait for it.
     if (last && is_master) {
         tty->hung_up = true;
@@ -603,7 +603,7 @@ static void tty_read_into_buf(struct tty *tty, void *buf, size_t bufsize) {
 
 // Nobody has the slave open any more: read() says EIO when all is read, until somebody opens it again.
 static bool pty_is_half_closed_master(struct tty *tty) {
-    if (tty->driver != &pty_master)
+    if (!tty_is_master(tty))
         return false;
     struct tty *slave = tty->pty.other;
     lock(&slave->lock);
@@ -663,7 +663,7 @@ static ssize_t tty_read(struct fd *fd, void *buf, size_t bufsize) {
         goto error;
 
     int bufsize_extra = 0;
-    if (tty->driver == &pty_master && tty->pty.packet_mode) {
+    if (tty_is_master(tty) && tty->pty.packet_mode) {
         char *cbuf = buf;
         *cbuf++ = tty->packet_flags;
         bufsize--;
@@ -834,7 +834,7 @@ static int tty_poll(struct fd *fd) {
         if (tty->termios.lflags & ICANON_ ? tty_canon_size(tty) != (size_t) -1 : tty->bufsize > 0)
             types |= POLL_READ;
     }
-    if (tty->driver == &pty_master && tty->packet_flags != 0)
+    if (tty_is_master(tty) && tty->packet_flags != 0)
         types |= POLL_PRI;
     unlock(&tty->lock);
     if (hung_up)
@@ -982,7 +982,7 @@ static int tiocgsid(struct tty *tty, pid_t_ *sid) {
 static int tty_mode_ioctl(struct tty *in_tty, int cmd, void *arg) {
     int err = 0;
     struct tty *tty = in_tty;
-    if (in_tty->driver == &pty_master) {
+    if (tty_is_master(in_tty)) {
         tty = in_tty->pty.other;
         lock(&tty->lock);
     }
@@ -1016,7 +1016,7 @@ static int tty_mode_ioctl(struct tty *in_tty, int cmd, void *arg) {
             break;
     }
 
-    if (in_tty->driver == &pty_master)
+    if (tty_is_master(in_tty))
         unlock(&tty->lock);
     return err;
 }

@@ -104,6 +104,7 @@ reintroduces one of them fails here instead of in a user's shell.
 | The network by namespace | `CLONE_NEWNET`: a loopback of its own and nothing else, down until `ip link set lo up`; ports and abstract names that others do not see. | `regress_net_ns.c` |
 | Users by namespace | `CLONE_NEWUSER`: somebody who is not root is it in one of their own, over what belongs to that and nothing else; `uid_map`, `gid_map` and `setgroups`; mounts from outside stay as they are. | `regress_user_ns.c` |
 | `regress_cgroup.c` | control groups | Version 2: the tree and its files, membership, `clone3(CLONE_INTO_CGROUP)`, pids.max, memory.max and the choice of what has to go, cpu.max, freezing, cgroup.kill, events by poll and inotify, the namespace, a subtree given to a user |
+| `regress_devpts.c` | devpts | Each mount has terminals of its own, counted from 0, with its own options; /dev/ptmx makes them in the "pts" beside it; what is open when it is umounted goes on |
 
 ## Running
 
