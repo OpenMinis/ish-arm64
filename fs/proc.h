@@ -66,6 +66,9 @@ struct proc_dir_entry {
     // entry's task (NULL if it is gone)
     unsigned (*nlink)(struct task *task);
 
+    // It shows what is inside of a process: only for who may_look_into() that.
+    bool inside;
+
     struct proc_dir_entry *parent;
     atomic_int inode;   // given out by proc_entry_inode
 };

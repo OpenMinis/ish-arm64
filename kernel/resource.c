@@ -141,29 +141,34 @@ dword_t sys_setrlimit64(dword_t resource, addr_t rlim_addr) {
 
 dword_t sys_prlimit64(pid_t_ pid, dword_t resource, addr_t new_limit_addr, addr_t old_limit_addr) {
     STRACE("prlimit64(%d, %d)", pid, resource);
-    if (pid != 0)
-        return _EINVAL;
-
-    if (old_limit_addr != 0) {
-        struct rlimit_ rlimit;
-        int err = rlimit_get(current, resource, &rlimit);
-        if (err < 0)
-            return err;
-        STRACE(" old={cur=%#x, max=%#x}", rlimit.cur, rlimit.max);
-        if (user_put(old_limit_addr, rlimit))
-            return _EFAULT;
+    struct rlimit_ old, new;
+    if (new_limit_addr != 0 && user_get(new_limit_addr, new))
+        return _EFAULT;
+    lock(&pids_lock);
+    struct task *task = pid == 0 ? current : pid_get_task(pid);
+    int err = task == NULL ? _ESRCH : 0;
+    if (err == 0 && task->tgid != current->tgid && !superuser() &&
+            !(current->uid == task->uid && current->uid == task->euid && current->uid == task->suid &&
+              current->gid == task->gid && current->gid == task->egid && current->gid == task->sgid))
+        err = _EPERM;
+    if (err == 0)
+        err = rlimit_get(task, resource, &old);
+    if (err == 0 && new_limit_addr != 0) {
+        STRACE(" new={cur=%#x, max=%#x}", new.cur, new.max);
+        if (task->group == current->group)
+            err = check_setrlimit(resource, new);
+        else if (new.cur > new.max)
+            err = _EINVAL;
+        else if (!superuser() && new.max > old.max)
+            err = _EPERM;
+        if (err == 0)
+            err = rlimit_set(task, resource, new);
     }
-
-    if (new_limit_addr != 0) {
-        struct rlimit_ rlimit;
-        if (user_get(new_limit_addr, rlimit))
-            return _EFAULT;
-        STRACE(" new={cur=%#x, max=%#x}", rlimit.cur, rlimit.max);
-        int err = check_setrlimit(resource, rlimit);
-        if (err < 0)
-            return err;
-        return rlimit_set(current, resource, rlimit);
-    }
+    unlock(&pids_lock);
+    if (err < 0)
+        return err;
+    if (old_limit_addr != 0 && user_put(old_limit_addr, old))
+        return _EFAULT;
     return 0;
 }
 
@@ -368,10 +373,11 @@ int_t sys_sched_setaffinity(pid_t_ pid, dword_t cpusetsize, addr_t cpuset_addr) 
         return _EINVAL;
     lock(&pids_lock);
     struct task *task = pid == 0 ? current : pid_get_task(pid);
-    if (task != NULL)
+    int err = task == NULL ? _ESRCH : may_change_task(task) ? 0 : _EPERM;
+    if (err == 0)
         task->affinity = mask;
     unlock(&pids_lock);
-    return task != NULL ? 0 : _ESRCH;
+    return err;
 }
 
 #define PRIO_PROCESS_ 0
@@ -398,6 +404,8 @@ int_t sys_setpriority(int_t which, pid_t_ who, int_t prio) {
     int err = 0;
     if (task == NULL)
         err = _ESRCH;
+    else if (!may_change_task(task))
+        err = _EPERM;
     else if (prio < task->nice && !superuser())
         err = _EACCES;
     else

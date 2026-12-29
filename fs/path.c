@@ -48,6 +48,7 @@ struct path_cache_entry {
     uint64_t gen;                  // path_cache_gen snapshot the result belongs to
     int flags;                     // N_SYMLINK_FOLLOW or N_SYMLINK_NOFOLLOW
     uid_t_ euid, egid;             // who was let through
+    uint64_t groups;               // groups_key() of who asked
     bool valid;
 };
 
@@ -97,6 +98,15 @@ static inline uint64_t get_time_ns(void) {
 
 // Try to get cached normalized path
 // Returns 0 on cache hit, -1 on cache miss
+// Which other groups the caller has; root needs none of them.
+static uint64_t groups_key(void) {
+    uint64_t key = 0;
+    if (current->euid != 0)
+        for (unsigned i = 0; i < current->ngroups; i++)
+            key = (key ^ (current->groups[i] + 1ull)) * 0x100000001b3ull;
+    return key;
+}
+
 static int path_cache_get(const char *full_path, int flags, char *out, uint64_t gen) {
     uint32_t index = path_hash(full_path) % PATH_CACHE_SIZE;
     struct path_cache_entry *entry = &path_cache[index];
@@ -108,7 +118,7 @@ static int path_cache_get(const char *full_path, int flags, char *out, uint64_t 
     else if (entry->gen != gen)                                    why = &pc_miss_gen;
     else if (now - entry->timestamp > PATH_CACHE_TTL_NS)          why = &pc_miss_ttl;
     else if (entry->flags != flags)                                why = &pc_miss_flags;
-    else if (entry->euid != current->euid || entry->egid != current->egid) why = &pc_miss_flags;
+    else if (entry->euid != current->euid || entry->egid != current->egid || entry->groups != groups_key()) why = &pc_miss_flags;
     bool hit = (why == NULL);
     if (hit)
         strcpy(out, entry->normalized);
@@ -131,6 +141,7 @@ static void path_cache_set(const char *full_path, int flags, const char *normali
     entry->flags = flags;
     entry->euid = current->euid;
     entry->egid = current->egid;
+    entry->groups = groups_key();
     entry->timestamp = now;
     entry->gen = gen;   // the snapshot taken before the walk, not now
     entry->valid = true;
@@ -399,6 +410,12 @@ static int __path_normalize(const char *root, const char *at_path, const char *p
                     return __path_normalize(root, root, *expanded_path != '\0' ? expanded_path : "/", out, flags, levels + 1);
                 }
                 return __path_normalize(root, NULL, expanded_path, out, flags, levels + 1);
+            }
+
+            // a link of /proc that is not for the caller
+            if (res == _EACCES && mount != NULL && mount->fs == &procfs) {
+                mount_release(mount);
+                return _EACCES;
             }
 
             if (cached) {

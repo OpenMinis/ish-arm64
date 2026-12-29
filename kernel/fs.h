@@ -78,6 +78,13 @@ ssize_t generic_readlinkat(struct fd *at, const char *path, char *buf, size_t bu
 int generic_mkdirat(struct fd *at, const char *path, mode_t_ mode);
 
 int access_check(struct statbuf *stat, int check);
+// Whether the caller's group is `gid`, or one of its groups.
+bool in_group(uid_t_ gid);
+// Whether the caller may set `attr` of such a file.
+int attr_check(struct statbuf *stat, struct attr attr);
+// The files of a host's folder have the owners they have there, whoever of the
+// guest's made them: what may be done with them the host decides alone.
+bool fs_checks_owners(struct mount *mount);
 
 struct mount {
     const char *point;

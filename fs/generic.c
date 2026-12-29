@@ -42,6 +42,56 @@ static bool notify_stat(struct mount *mount, const char *path, struct statbuf *s
     return mount->fs->stat(mount, path, stat) >= 0;
 }
 
+// ==== What the caller may do to a directory ====
+// `path` is one in its mount, as the filesystems get it. For root all of these
+// cost nothing.
+
+static int folder_check(struct mount *mount, const char *path, struct statbuf *folder) {
+    char name[MAX_PATH];
+    strcpy(name, path);
+    char *slash = strrchr(name, '/');
+    if (slash == NULL)
+        return 0;       // where it is mounted
+    *slash = '\0';
+    int err = mount->fs->stat(mount, name, folder);
+    return err < 0 ? err : access_check(folder, AC_W | AC_X);
+}
+
+static int may_create(struct mount *mount, const char *path) {
+    struct statbuf stat;
+    // If it is there, that is the answer, which the filesystem gives.
+    if (!fs_checks_owners(mount) || mount->fs->stat(mount, path, &stat) >= 0)
+        return 0;
+    return folder_check(mount, path, &stat);
+}
+
+static int may_remove(struct mount *mount, const char *path, struct statbuf *stat) {
+    struct statbuf folder = {0};
+    int err = mount->fs->stat(mount, path, stat);
+    if (err >= 0)
+        err = folder_check(mount, path, &folder);
+    if (err >= 0 && folder.mode & S_ISVTX && current->euid != stat->uid && current->euid != folder.uid)
+        err = _EPERM;
+    return err;
+}
+
+static int may_rename(struct mount *mount, const char *src, const char *dst) {
+    if (!fs_checks_owners(mount))
+        return 0;
+    struct statbuf stat, over;
+    int err = may_remove(mount, src, &stat);
+    if (err < 0)
+        return err;
+    err = may_remove(mount, dst, &over);
+    if (err == _ENOENT)
+        err = may_create(mount, dst);
+    const char *a = strrchr(src, '/'), *b = strrchr(dst, '/');
+    // a directory that gets another one above it is written to
+    if (err >= 0 && S_ISDIR(stat.mode) && a != NULL && b != NULL && (a - src != b - dst || memcmp(src, dst, a - src) != 0))
+        err = access_check(&stat, AC_W);
+    return err;
+}
+
 struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mode) {
     // O_PATH: a name for the file, not an open file. Linux looks at no other
     // flag with it, asks for no permission on the file, and opens anything:
@@ -89,6 +139,21 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     bool existed = true;
     if (watched && flags & (O_CREAT_ | O_TRUNC_))
         existed = notify_stat(mount, path, &before);
+    // Before the host cuts it or makes a new one.
+    bool made = false;
+    if (flags & (O_CREAT_ | O_TRUNC_) && !path_only && fs_checks_owners(mount)) {
+        struct statbuf there;
+        if (mount->fs->stat(mount, path, &there) < 0) {
+            made = flags & O_CREAT_;
+            err = made ? may_create(mount, path) : 0;
+        } else if (S_ISREG(there.mode) && !(flags & O_CREAT_ && flags & O_EXCL_)) {
+            err = access_check(&there, (flags & O_WRONLY_ ? 0 : AC_R) | (flags & (O_WRONLY_ | O_RDWR_ | O_TRUNC_) ? AC_W : 0));
+        }
+        if (err < 0) {
+            mount_release(mount);
+            return ERR_PTR(err);
+        }
+    }
     struct fd *fd = mount->fs->open(mount, path, flags, mode);
     if (IS_ERR(fd)) {
         // if an error happens after this point, fd_close will release the
@@ -146,7 +211,8 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     if (flags & O_RDWR_) accmode = AC_R | AC_W;
     else if (flags & O_WRONLY_) accmode = AC_W;
     else accmode = AC_R;
-    err = path_only ? 0 : access_check(&stat, accmode);
+    // who made it has it open, whatever its mode says from then on
+    err = path_only || (made && stat.uid == current->euid) ? 0 : access_check(&stat, accmode);
     if (err < 0)
         goto error;
 
@@ -248,7 +314,7 @@ int generic_linkat(struct fd *src_at, const char *src_raw, struct fd *dst_at, co
         err = _EXDEV;
     else if (mount->fs->link == NULL)
         err = _EPERM;
-    else
+    else if ((err = may_create(mount, dst)) >= 0)
         err = mount->fs->link(mount, src, dst);
     path_cache_invalidate();
     if (watched && err == 0)
@@ -290,9 +356,11 @@ int generic_unlinkat(struct fd *at, const char *path_raw) {
     bool have_removed = watched && notify_stat(mount, path, &removed);
     struct statbuf victim;
     bool forget = xattr_victim(mount, path, &victim);
-    err = _EPERM;
-    if (mount->fs->unlink)
-        err = mount->fs->unlink(mount, path);
+    struct statbuf stat;
+    err = fs_checks_owners(mount) ? may_remove(mount, path, &stat) : 0;
+    const bool may = err >= 0;
+    if (may)
+        err = mount->fs->unlink ? mount->fs->unlink(mount, path) : _EPERM;
     if (forget && err == 0)
         xattr_store_forget(mount, victim.inode);
     // Linux answers unlink() on a directory with EISDIR; the macOS host says
@@ -300,8 +368,8 @@ int generic_unlinkat(struct fd *at, const char *path_raw) {
     // remove() - and Java's File.delete() - never deletes a directory (AGP's
     // mergeDebugJavaResource failed with "Failed to delete /tmp/tempdir_...").
     // Checked only on failure, so a successful unlink costs nothing extra.
-    if (err == _EPERM) {
-        struct statbuf stat = {};
+    if (err == _EPERM && may) {
+        stat = (struct statbuf) {};
         if (mount->fs->stat(mount, path, &stat) == 0 && S_ISDIR(stat.mode))
             err = _EISDIR;
     }
@@ -356,7 +424,7 @@ int generic_renameat2(struct fd *src_at, const char *src_raw, struct fd *dst_at,
         err = _EPERM;
     else if (noreplace && mount->fs->stat(mount, dst, &existing) == 0)
         err = _EEXIST;
-    else
+    else if ((err = may_rename(mount, src, dst)) >= 0)
         err = mount->fs->rename(mount, src, dst);
     if (noreplace)
         unlock(&noreplace_lock);
@@ -385,9 +453,9 @@ int generic_symlinkat(const char *target, struct fd *at, const char *link_raw) {
     if (watched)
         strcpy(full_path, link);
     struct mount *mount = find_mount_and_trim_path(link);
-    err = _EPERM;
-    if (mount->fs->symlink)
-        err = mount->fs->symlink(mount, target, link);
+    err = may_create(mount, link);
+    if (err >= 0)
+        err = mount->fs->symlink ? mount->fs->symlink(mount, target, link) : _EPERM;
     path_cache_invalidate();
     if (watched && err == 0)
         inotify_path_event(full_path, IN_CREATE_);
@@ -410,9 +478,9 @@ int generic_mknodat(struct fd *at, const char *path_raw, mode_t_ mode, dev_t_ de
     if (watched)
         strcpy(full_path, path);
     struct mount *mount = find_mount_and_trim_path(path);
-    err = _EPERM;
-    if (mount->fs->mknod)
-        err = mount->fs->mknod(mount, path, mode, dev);
+    err = may_create(mount, path);
+    if (err >= 0)
+        err = mount->fs->mknod ? mount->fs->mknod(mount, path, mode, dev) : _EPERM;
     path_cache_invalidate();
     if (watched && err == 0)
         inotify_path_event(full_path, IN_CREATE_);
@@ -430,9 +498,17 @@ int generic_setattrat(struct fd *at, const char *path_raw, struct attr attr, boo
     if (watched)
         strcpy(full_path, path);
     struct mount *mount = find_mount_and_trim_path(path);
-    err = _EPERM;
-    if (mount->fs->setattr)
-        err = mount->fs->setattr(mount, path, attr);
+    err = 0;
+    if (fs_checks_owners(mount)) {
+        struct statbuf stat;
+        err = mount->fs->stat(mount, path, &stat);
+        if (err >= 0)
+            err = attr_check(&stat, attr);
+        if (err >= 0 && attr.type == attr_mode && !in_group(stat.gid))
+            attr.mode &= ~S_ISGID;
+    }
+    if (err >= 0)
+        err = mount->fs->setattr ? mount->fs->setattr(mount, path, attr) : _EPERM;
     struct statbuf changed;
     if (watched && err >= 0 && notify_stat(mount, path, &changed))
         inotify_path_event(full_path, (attr.type == attr_size ? IN_MODIFY_ : IN_ATTRIB_) | (S_ISDIR(changed.mode) ? IN_ISDIR_ : 0));
@@ -441,6 +517,15 @@ int generic_setattrat(struct fd *at, const char *path_raw, struct attr attr, boo
     if (err >= 0 && attr.type != attr_size)
         path_cache_invalidate();
     return err;
+}
+
+// Its owner may set them to anything, who may write to it only to now.
+static int times_check(struct statbuf *stat, struct timespec atime, struct timespec mtime) {
+    if (current->euid == stat->uid)
+        return 0;
+    if (atime.tv_nsec != UTIME_NOW || mtime.tv_nsec != UTIME_NOW)
+        return _EPERM;
+    return access_check(stat, AC_W);
 }
 
 int generic_utime(struct fd *at, const char *path_raw, struct timespec atime, struct timespec mtime, bool follow_links) {
@@ -453,9 +538,12 @@ int generic_utime(struct fd *at, const char *path_raw, struct timespec atime, st
     if (watched)
         strcpy(full_path, path);
     struct mount *mount = find_mount_and_trim_path(path);
-    err = _EPERM;
-    if (mount->fs->utime)
-        err = mount->fs->utime(mount, path, atime, mtime);
+    struct statbuf stat;
+    err = fs_checks_owners(mount) ? mount->fs->stat(mount, path, &stat) : 0;
+    if (err >= 0 && fs_checks_owners(mount))
+        err = times_check(&stat, atime, mtime);
+    if (err >= 0)
+        err = mount->fs->utime ? mount->fs->utime(mount, path, atime, mtime) : _EPERM;
     struct statbuf changed;
     if (watched && err >= 0 && notify_stat(mount, path, &changed))
         inotify_path_event(full_path, IN_ATTRIB_ | (S_ISDIR(changed.mode) ? IN_ISDIR_ : 0));
@@ -466,7 +554,16 @@ int generic_utime(struct fd *at, const char *path_raw, struct timespec atime, st
 int generic_futime(struct fd *fd, struct timespec atime, struct timespec mtime) {
     if (fd->mount == NULL || fd->mount->fs->futime == NULL)
         return _EOPNOTSUPP;
-    int err = fd->mount->fs->futime(fd, atime, mtime);
+    int err = 0;
+    if (fs_checks_owners(fd->mount)) {
+        struct statbuf stat;
+        err = fd->mount->fs->fstat(fd, &stat);
+        if (err >= 0)
+            err = times_check(&stat, atime, mtime);
+        if (err < 0)
+            return err;
+    }
+    err = fd->mount->fs->futime(fd, atime, mtime);
     if (err >= 0 && inotify_active())
         inotify_fd_event(fd, IN_ATTRIB_);
     return err;
@@ -509,9 +606,9 @@ int generic_mkdirat(struct fd *at, const char *path_raw, mode_t_ mode) {
     if (watched)
         strcpy(full_path, path);
     struct mount *mount = find_mount_and_trim_path(path);
-    err = _EPERM;
-    if (mount->fs->mkdir)
-        err = mount->fs->mkdir(mount, path, mode);
+    err = may_create(mount, path);
+    if (err >= 0)
+        err = mount->fs->mkdir ? mount->fs->mkdir(mount, path, mode) : _EPERM;
     path_cache_invalidate();
     if (watched && err == 0)
         inotify_path_event(full_path, IN_CREATE_ | IN_ISDIR_);
@@ -533,9 +630,10 @@ int generic_rmdirat(struct fd *at, const char *path_raw) {
     struct mount *mount = find_mount_and_trim_path(path);
     struct statbuf victim;
     bool forget = xattr_victim(mount, path, &victim);
-    err = _EPERM;
-    if (mount->fs->rmdir)
-        err = mount->fs->rmdir(mount, path);
+    struct statbuf stat;
+    err = fs_checks_owners(mount) ? may_remove(mount, path, &stat) : 0;
+    if (err >= 0)
+        err = mount->fs->rmdir ? mount->fs->rmdir(mount, path) : _EPERM;
     if (forget && err == 0)
         xattr_store_forget(mount, victim.inode);
     path_cache_invalidate();

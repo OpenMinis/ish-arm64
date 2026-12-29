@@ -654,7 +654,7 @@ struct fd *proc_magic_fd(struct fd *at, const char *path_raw) {
             struct task *task = proc_get_task(&entry);
             if (task == NULL)
                 return NULL;
-            struct fdtable *files = proc_task_files(task);
+            struct fdtable *files = may_look_into(task) ? proc_task_files(task) : NULL;
             proc_put_task(task);
             struct fd *fd = NULL;
             if (files != NULL) {
@@ -930,16 +930,16 @@ PROC_NS_LINK(time_for_children, "time:[4026531834]")
 PROC_NS_LINK(user, "user:[4026531837]")
 PROC_NS_LINK(uts, "uts:[4026531838]")
 static struct proc_children proc_pid_ns_children = PROC_CHILDREN({
-    {"cgroup", S_IFLNK, .readlink = proc_pid_ns_cgroup_readlink},
-    {"ipc", S_IFLNK, .readlink = proc_pid_ns_ipc_readlink},
-    {"mnt", S_IFLNK, .readlink = proc_pid_ns_mnt_readlink},
-    {"net", S_IFLNK, .readlink = proc_pid_ns_net_readlink},
-    {"pid", S_IFLNK, .readlink = proc_pid_ns_pid_readlink},
-    {"pid_for_children", S_IFLNK, .readlink = proc_pid_ns_pid_for_children_readlink},
-    {"time", S_IFLNK, .readlink = proc_pid_ns_time_readlink},
-    {"time_for_children", S_IFLNK, .readlink = proc_pid_ns_time_for_children_readlink},
-    {"user", S_IFLNK, .readlink = proc_pid_ns_user_readlink},
-    {"uts", S_IFLNK, .readlink = proc_pid_ns_uts_readlink},
+    {"cgroup", S_IFLNK, .readlink = proc_pid_ns_cgroup_readlink, .inside = true},
+    {"ipc", S_IFLNK, .readlink = proc_pid_ns_ipc_readlink, .inside = true},
+    {"mnt", S_IFLNK, .readlink = proc_pid_ns_mnt_readlink, .inside = true},
+    {"net", S_IFLNK, .readlink = proc_pid_ns_net_readlink, .inside = true},
+    {"pid", S_IFLNK, .readlink = proc_pid_ns_pid_readlink, .inside = true},
+    {"pid_for_children", S_IFLNK, .readlink = proc_pid_ns_pid_for_children_readlink, .inside = true},
+    {"time", S_IFLNK, .readlink = proc_pid_ns_time_readlink, .inside = true},
+    {"time_for_children", S_IFLNK, .readlink = proc_pid_ns_time_for_children_readlink, .inside = true},
+    {"user", S_IFLNK, .readlink = proc_pid_ns_user_readlink, .inside = true},
+    {"uts", S_IFLNK, .readlink = proc_pid_ns_uts_readlink, .inside = true},
 });
 
 // Fixed answers: the identity for a user namespace mapping, no cpusets, no
@@ -992,35 +992,35 @@ static ssize_t proc_pid_oom_adj_pwrite(struct proc_entry *entry, struct proc_dat
 }
 
 struct proc_children proc_pid_children = PROC_CHILDREN({
-    {"auxv", .show = proc_pid_auxv_show},
+    {"auxv", .show = proc_pid_auxv_show, .inside = true},
     {"cgroup", .show = proc_pid_cgroup_show},
     {"cmdline", .show = proc_pid_cmdline_show},
     {"comm", .show = proc_pid_comm_show},
-    {"cwd", S_IFLNK, .readlink = proc_pid_cwd_readlink},
-    {"environ", S_IFREG | 0400, .show = proc_pid_environ_show},
-    {"exe", S_IFLNK, .readlink = proc_pid_exe_readlink},
-    {"fd", S_IFDIR, .readdir = proc_pid_fd_readdir},
-    {"fdinfo", S_IFDIR, .readdir = proc_pid_fdinfo_readdir},
+    {"cwd", S_IFLNK, .readlink = proc_pid_cwd_readlink, .inside = true},
+    {"environ", S_IFREG | 0400, .show = proc_pid_environ_show, .inside = true},
+    {"exe", S_IFLNK, .readlink = proc_pid_exe_readlink, .inside = true},
+    {"fd", S_IFDIR, .readdir = proc_pid_fd_readdir, .inside = true},
+    {"fdinfo", S_IFDIR, .readdir = proc_pid_fdinfo_readdir, .inside = true},
     {"limits", .show = proc_pid_limits_show},
-    {"maps", .show = proc_pid_maps_show},
-    {"mem", .pread = proc_pid_mem_pread, .pwrite = proc_pid_mem_pwrite},
+    {"maps", .show = proc_pid_maps_show, .inside = true},
+    {"mem", .pread = proc_pid_mem_pread, .pwrite = proc_pid_mem_pwrite, .inside = true},
     {"mountinfo", .show = proc_show_mountinfo},
     {"mounts", .show = proc_show_mounts},
     {"oom_score", .show = proc_pid_oom_score_show},
     {"oom_score_adj", S_IFREG | 0644, .pread = proc_pid_oom_score_adj_pread, .pwrite = proc_pid_oom_score_adj_pwrite},
-    {"root", S_IFLNK, .readlink = proc_pid_root_readlink},
-    {"smaps", .show = proc_pid_smaps_show},
-    {"smaps_rollup", .show = proc_pid_smaps_rollup_show},
+    {"root", S_IFLNK, .readlink = proc_pid_root_readlink, .inside = true},
+    {"smaps", .show = proc_pid_smaps_show, .inside = true},
+    {"smaps_rollup", .show = proc_pid_smaps_rollup_show, .inside = true},
     {"stat", .show = proc_pid_stat_show},
     {"statm", .show = proc_pid_statm_show},
     {"net", S_IFDIR, .children = &proc_pid_net_children},
     {"coredump_filter", .show = proc_pid_coredump_filter_show},
     {"cpuset", .show = proc_pid_cpuset_show},
     {"gid_map", .show = proc_pid_gid_map_show},
-    {"io", S_IFREG | 0400, .show = proc_pid_io_show},
+    {"io", S_IFREG | 0400, .show = proc_pid_io_show, .inside = true},
     {"ns", S_IFDIR, .children = &proc_pid_ns_children},
     {"oom_adj", S_IFREG | 0644, .pread = proc_pid_oom_adj_pread, .pwrite = proc_pid_oom_adj_pwrite},
-    {"personality", .show = proc_pid_personality_show},
+    {"personality", .show = proc_pid_personality_show, .inside = true},
     {"schedstat", .show = proc_pid_schedstat_show},
     {"setgroups", .show = proc_pid_setgroups_show},
     {"uid_map", .show = proc_pid_uid_map_show},
@@ -1033,7 +1033,7 @@ struct proc_dir_entry proc_pid = {NULL, S_IFDIR,
     .children = &proc_pid_children, .getname = proc_pid_getname};
 
 static struct proc_dir_entry proc_pid_fd = {NULL, S_IFLNK,
-    .getname = proc_pid_fd_getname, .readlink = proc_pid_fd_readlink};
+    .getname = proc_pid_fd_getname, .readlink = proc_pid_fd_readlink, .inside = true};
 
 static struct proc_dir_entry proc_pid_fdinfo_file = {NULL, S_IFREG,
     .getname = proc_pid_fd_getname, .show = proc_pid_fdinfo_show};

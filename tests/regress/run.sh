@@ -734,6 +734,19 @@ else
     status=1
 fi
 
+# What a plain user may do.
+echo
+echo "########## what a plain user may do ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_permissions" tests/regress/regress_permissions.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_permissions 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_permissions"
+else
+    echo "failed to build regress_permissions" >&2
+    status=1
+fi
+
 # #669: a loop whose hoisted window check failed re-entered its own block
 # forever (100% CPU, no syscalls). A livelock never returns: the timeouts are
 # the test. -O2 keeps high_base()'s loop in the shape that gets hoisted.

@@ -395,6 +395,10 @@ typedef int (*ish_fork_guard_t)(void);
 void ish_set_fork_guard(ish_fork_guard_t guard);
 
 #define superuser() (current != NULL && current->euid == 0)
+// Whether the caller may change how `task` runs (its priority, limits, CPUs).
+bool may_change_task(struct task *task);
+// Whether it may look into it: memory, environment, files. With pids_lock.
+bool may_look_into(struct task *task);
 // CAP_SETUID and CAP_SETGID
 #define may_setid() (superuser() || (current != NULL && current->kept_setid))
 

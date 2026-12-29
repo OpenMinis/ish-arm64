@@ -45,12 +45,38 @@ int access_check(struct statbuf *stat, int check) {
     // Align check with the correct bits in mode
     if (current->euid == stat->uid) {
         check <<= 6;
-    } else if (current->egid == stat->gid) {
+    } else if (in_group(stat->gid)) {
         check <<= 3;
     }
     if ((stat->mode & check) != (mode_t_) check)
         return _EACCES;
     return 0;
+}
+
+bool in_group(uid_t_ gid) {
+    if (current->egid == gid)
+        return true;
+    for (unsigned i = 0; i < current->ngroups; i++)
+        if (current->groups[i] == gid)
+            return true;
+    return false;
+}
+
+bool fs_checks_owners(struct mount *mount) {
+    return !superuser() && mount->fs != &realfs;
+}
+
+int attr_check(struct statbuf *stat, struct attr attr) {
+    if (attr.type == attr_size)
+        return access_check(stat, AC_W);
+    if (superuser())
+        return 0;
+    bool ours = current->euid == stat->uid;
+    if (attr.type == attr_uid)
+        ours = ours && attr.uid == stat->uid;
+    if (attr.type == attr_gid)
+        ours = ours && (attr.gid == stat->gid || in_group(attr.gid));
+    return ours ? 0 : _EPERM;
 }
 
 // TODO ENAMETOOLONG
@@ -940,10 +966,13 @@ static struct fd *open_dir(const char *path) {
     int err = generic_statat(AT_PWD, path, &stat, true);
     if (err < 0)
         return ERR_PTR(err);
-    if (!(stat.mode & S_IFDIR))
+    if (!S_ISDIR(stat.mode))
         return ERR_PTR(_ENOTDIR);
-
-    return generic_open(path, O_RDONLY_, 0);
+    // to go there, not to list it
+    err = access_check(&stat, AC_X);
+    if (err < 0)
+        return ERR_PTR(err);
+    return generic_open(path, O_PATH_ | O_DIRECTORY_, 0);
 }
 
 void fs_chdir(struct fs_info *fs, struct fd *fd) {
@@ -967,6 +996,13 @@ dword_t sys_chdir(addr_t path_addr) {
     return 0;
 }
 
+static int may_enter(struct fd *dir) {
+    struct statbuf stat;
+    if (dir->mount == NULL || dir->mount->fs->fstat(dir, &stat) < 0 || !S_ISDIR(stat.mode))
+        return _ENOTDIR;
+    return access_check(&stat, AC_X);
+}
+
 dword_t sys_fchdir(fd_t f) {
     STRACE("fchdir(%d)", f);
     FD_HELD dir = f_get_retained(f);
@@ -975,6 +1011,11 @@ dword_t sys_fchdir(fd_t f) {
     if (!S_ISDIR(dir->type))
         return _ENOTDIR;
     dir->refcount++;
+    int err = may_enter(dir);
+    if (err < 0) {
+        fd_close(dir);
+        return err;
+    }
     fs_chdir(current->fs, dir);
     return 0;
 }
@@ -988,6 +1029,10 @@ dword_t sys_chroot(addr_t path_addr) {
     struct fd *dir = open_dir(path);
     if (IS_ERR(dir))
         return PTR_ERR(dir);
+    if (!superuser()) {
+        fd_close(dir);
+        return _EPERM;
+    }
     lock(&current->fs->lock);
     struct fd *old = current->fs->root;
     current->fs->root = dir;
@@ -1218,7 +1263,7 @@ dword_t sys_utimensat(fd_t at_f, addr_t path_addr, addr_t times_addr, dword_t fl
     struct timespec atime;
     struct timespec mtime;
     if (times_addr == 0) {
-        atime = mtime = timespec_now(CLOCK_REALTIME);
+        atime = mtime = (struct timespec) {.tv_nsec = UTIME_NOW};
     } else {
         struct timespec_ times[2];
         if (user_get(times_addr, times))
@@ -1238,7 +1283,7 @@ dword_t sys_utimes(addr_t path_addr, addr_t times_addr) {
     struct timespec atime;
     struct timespec mtime;
     if (times_addr == 0) {
-        atime = mtime = timespec_now(CLOCK_REALTIME);
+        atime = mtime = (struct timespec) {.tv_nsec = UTIME_NOW};
     } else {
         struct timeval_ times[2];
         if (user_get(times_addr, times))
@@ -1272,7 +1317,19 @@ dword_t sys_utime(addr_t path_addr, addr_t times_addr) {
 static int generic_fsetattr(struct fd *fd, struct attr attr) {
     if (fd->mount->fs->fsetattr == NULL)
         return _EPERM;
-    int err = fd->mount->fs->fsetattr(fd, attr);
+    int err = 0;
+    // (cutting it takes a descriptor that writes, which its callers look at)
+    if (attr.type != attr_size && fs_checks_owners(fd->mount)) {
+        struct statbuf stat;
+        err = fd->mount->fs->fstat(fd, &stat);
+        if (err >= 0)
+            err = attr_check(&stat, attr);
+        if (err < 0)
+            return err;
+        if (attr.type == attr_mode && !in_group(stat.gid))
+            attr.mode &= ~S_ISGID;
+    }
+    err = fd->mount->fs->fsetattr(fd, attr);
     if (err >= 0 && inotify_active())
         inotify_fd_event(fd, attr.type == attr_size ? IN_MODIFY_ : IN_ATTRIB_);
     // as generic_setattrat: what path walks know of a directory
@@ -1334,6 +1391,14 @@ dword_t sys_chmod(addr_t path_addr, dword_t mode) {
     return sys_fchmodat(AT_FDCWD_, path_addr, mode);
 }
 
+// A program that changes hands is no longer one that runs as its owner.
+static bool loses_setid(struct statbuf *stat) {
+    return S_ISREG(stat->mode) && (stat->mode & S_ISUID || (stat->mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP));
+}
+static mode_t_ without_setid(mode_t_ mode) {
+    return mode & 07777 & ~(S_ISUID | (mode & S_IXGRP ? S_ISGID : 0));
+}
+
 dword_t sys_fchown32(fd_t f, uid_t_ owner, uid_t_ group) {
     STRACE("fchown(%d, %d, %d)", f, owner, group);
     FD_HELD fd = f_get_retained(f);
@@ -1353,6 +1418,9 @@ dword_t sys_fchown32(fd_t f, uid_t_ owner, uid_t_ group) {
         if (err < 0)
             return err;
     }
+    struct statbuf stat;
+    if (fd->mount->fs->fstat(fd, &stat) >= 0 && loses_setid(&stat) && fd->mount->fs->fsetattr != NULL)
+        return fd->mount->fs->fsetattr(fd, make_attr(mode, without_setid(stat.mode)));
     return 0;
 }
 
@@ -1390,6 +1458,9 @@ dword_t sys_fchownat(fd_t at_f, addr_t path_addr, dword_t owner, dword_t group, 
         if (err < 0)
             return err;
     }
+    struct statbuf stat;
+    if (generic_statat(at, path, &stat, follow_links) >= 0 && loses_setid(&stat))
+        return generic_setattrat(at, path, make_attr(mode, without_setid(stat.mode)), follow_links);
     return 0;
 }
 
@@ -1766,15 +1837,6 @@ static int xattr_read_name(addr_t name_addr, char *name, enum xattr_ns *ns) {
     return _ENOTSUP;
 }
 
-static bool xattr_in_group(uid_t_ gid) {
-    if (current->egid == gid)
-        return true;
-    for (unsigned i = 0; i < current->ngroups; i++)
-        if (current->groups[i] == gid)
-            return true;
-    return false;
-}
-
 // want: 4 read, 2 write, as in the mode bits.
 static bool xattr_may(const struct statbuf *st, unsigned want) {
     if (superuser())
@@ -1782,7 +1844,7 @@ static bool xattr_may(const struct statbuf *st, unsigned want) {
     unsigned bits = st->mode;
     if (current->euid == st->uid)
         bits >>= 6;
-    else if (xattr_in_group(st->gid))
+    else if (in_group(st->gid))
         bits >>= 3;
     return (bits & want) == want;
 }

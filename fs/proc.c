@@ -7,6 +7,16 @@
 #include "fs/path.h"
 
 // The same for both filesystems made of entries: /proc and /sys.
+static int proc_look_check(struct proc_entry *entry) {
+    if (!entry->meta->inside)
+        return 0;
+    lock(&pids_lock);
+    struct task *task = pid_get_task(entry->pid);
+    bool may = task == NULL || may_look_into(task);
+    unlock(&pids_lock);
+    return may ? 0 : _EACCES;
+}
+
 static int proc_lookup(struct mount *mount, const char *path, struct proc_entry *entry) {
     entry->meta = mount->fs == &sysfs ? &sys_root : &proc_root;
     char component[MAX_NAME + 1];
@@ -16,6 +26,9 @@ static int proc_lookup(struct mount *mount, const char *path, struct proc_entry 
             err = _ENOTDIR;
             break;
         }
+        err = proc_look_check(entry);
+        if (err < 0)
+            break;
 
         unsigned long index = 0;
         struct proc_entry next_entry = {0};
@@ -47,9 +60,11 @@ found:
 
 extern const struct fd_ops procfs_fdops;
 
-static struct fd *proc_open(struct mount *mount, const char *path, int UNUSED(flags), int UNUSED(mode)) {
+static struct fd *proc_open(struct mount *mount, const char *path, int flags, int UNUSED(mode)) {
     struct proc_entry entry = {0};
     int err = proc_lookup(mount, path, &entry);
+    if (err >= 0 && !(flags & O_PATH_) && (err = proc_look_check(&entry)) < 0)
+        proc_entry_cleanup(&entry);
     if (err < 0)
         return ERR_PTR(err);
     struct fd *fd = fd_create(&procfs_fdops);
@@ -274,7 +289,9 @@ static ssize_t proc_readlink(struct mount *mount, const char *path, char *buf, s
     }
 
     char target[MAX_PATH + 1];
-    err = entry.meta->readlink(&entry, target);
+    err = proc_look_check(&entry);
+    if (err >= 0)
+        err = entry.meta->readlink(&entry, target);
     proc_entry_cleanup(&entry);
     if (err < 0)
         return err;

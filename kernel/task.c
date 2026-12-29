@@ -572,3 +572,14 @@ void update_thread_name() {
     ish_diag_thread_renamed(current->pid);
 }
 
+bool may_change_task(struct task *task) {
+    return superuser() || task == current || current->euid == task->uid || current->euid == task->euid;
+}
+
+bool may_look_into(struct task *task) {
+    if (current == NULL || superuser() || task->tgid == current->tgid)
+        return true;
+    return !task->undumpable &&
+        current->euid == task->uid && current->euid == task->euid && current->euid == task->suid &&
+        current->egid == task->gid && current->egid == task->egid && current->egid == task->sgid;
+}

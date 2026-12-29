@@ -120,6 +120,18 @@ static struct shm_seg *shm_find_key(int key) {
     return NULL;
 }
 
+// Its mode has the bits of a file's: 4 to read, 2 to write.
+static bool shm_may(struct shm_seg *seg, unsigned want) {
+    if (superuser())
+        return true;
+    unsigned bits = seg->mode;
+    if (current->euid == seg->uid || current->euid == seg->cuid)
+        bits >>= 6;
+    else if (in_group(seg->gid) || in_group(seg->cgid))
+        bits >>= 3;
+    return (bits & want) == want;
+}
+
 int_t sys_shmget(int_t key, addr_t size, int_t flags) {
     STRACE("shmget(%d, %#llx, %#x)", key, (unsigned long long) size, flags);
     int err;
@@ -132,6 +144,8 @@ int_t sys_shmget(int_t key, addr_t size, int_t flags) {
                 err = _EEXIST;
             else if (size > seg->size)
                 err = _EINVAL;
+            else if (!shm_may(seg, ((unsigned) flags >> 6 | (unsigned) flags >> 3 | (unsigned) flags) & 7))
+                err = _EACCES;
             else
                 err = seg->id;
             unlock(&shm_lock);
@@ -193,6 +207,10 @@ addr_t sys_shmat(int_t id, addr_t addr, int_t flags) {
     if (PGOFFSET(addr) != 0) {
         unlock(&shm_lock);
         return _EINVAL;
+    }
+    if (!shm_may(seg, flags & SHM_RDONLY_ ? 4 : 6)) {
+        unlock(&shm_lock);
+        return _EACCES;
     }
     struct mem *mem = current->mem;
     write_wrlock(&mem->lock);
@@ -266,7 +284,15 @@ int_t sys_shmctl(int_t id, int_t cmd, addr_t buf) {
         return _EINVAL;
     }
     int err = 0;
+    if ((cmd == IPC_STAT_ || cmd == SHM_STAT_) && !shm_may(seg, 4))
+        err = _EACCES;
+    if ((cmd == IPC_SET_ || cmd == IPC_RMID_) && !superuser() && current->euid != seg->uid && current->euid != seg->cuid)
+        err = _EPERM;
+    if (err < 0)
+        cmd = -1;
     switch (cmd) {
+        case -1:
+            break;
         case IPC_STAT_:
         case SHM_STAT_:
         case SHM_STAT_ANY_: {

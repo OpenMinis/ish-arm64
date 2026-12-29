@@ -179,6 +179,8 @@ int_t sys_getgroups(dword_t size, addr_t list) {
 
 int_t sys_setgroups(dword_t size, addr_t list) {
     STRACE("setgroups(%d, %#x)", size, list);
+    if (!may_setid())
+        return _EPERM;
     if (size > MAX_GROUPS)
         return _EINVAL;
     if (user_read(list, current->groups, size * sizeof(uid_t_)))
