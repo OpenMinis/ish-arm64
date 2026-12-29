@@ -140,6 +140,8 @@ struct task {
     // and this thread releases it and fs itself, as it may still use both.
     bool files_orphaned;
     struct task *files_next_orphan;   // do_exit_group's list of them
+    // The leaked thread frees this struct itself: it outlives its reaping (task_destroy).
+    bool thread_frees;
     // [T-ish-exit-valve-progress] Set by the thread itself on entering
     // do_exit, before it queues for pids_lock. do_exit_group's safety valve
     // reads it to tell a thread that is already exiting (merely waiting its

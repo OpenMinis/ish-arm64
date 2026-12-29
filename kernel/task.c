@@ -179,7 +179,22 @@ void task_destroy(struct task *task) {
     // actual free. This way if a leaked pthread is still running, it will
     // hit zeroed fields (NULL group, NULL mem) and crash cleanly rather than
     // silently corrupting a newly-allocated task at the same address.
+    // One that the exit valve leaked is known to be running: it still has to
+    // give its memory back, whenever it wakes up, and frees the struct itself.
+    struct mm *leaked_mm = task->mm_release_deferred ? task->mm : NULL;
+    struct mem *leaked_mem = task->mem;     // it may be in the middle of using it
+    pid_t_ pid = task->pid;
     memset(task, 0, sizeof(struct task));
+    if (leaked_mm != NULL) {
+        lock_init(&task->general_lock);
+        task->pid = pid;
+        task->mm = leaked_mm;
+        task->mem = leaked_mem;
+        task->mm_release_deferred = true;
+        task->exiting = true;
+        task->thread_frees = true;
+        return;
+    }
 
     if (deferred_free_count < DEFERRED_FREE_MAX) {
         deferred_free_list[deferred_free_count++] = task;
@@ -238,7 +253,11 @@ static void task_run_tlb_cleanup(void *arg) {
     // is a __thread TLS pointer, still valid inside pthread cleanup.
     struct task *self = current;
     if (self != NULL && self->mm_release_deferred && self->mm != NULL) {
+        // task_destroy() decides by the flag who frees the struct.
+        lock(&pids_lock);
         self->mm_release_deferred = false;
+        bool frees = self->thread_frees;
+        unlock(&pids_lock);
         // [T-ish-exit-mm-general-lock] Same handoff as do_exit: unpublish the
         // mm under general_lock so a procfs reader cannot lock it after we
         // destroy it, then release outside the lock.
@@ -255,6 +274,10 @@ static void task_run_tlb_cleanup(void *arg) {
         ish_diag_add(DIAG_DEFERRED_RELEASED, 1);   // [FEAT-261027-15]
         ish_diag_event(DIAG_EV_DEFERRED_RELEASE, (int64_t) mm->refcount, 0);
         mm_release_from(mm, "cleanup_handler");
+        if (frees) {
+            current = NULL;
+            free(self);
+        }
     }
     if (self != NULL && self->files_orphaned)
         task_release_files(self);

@@ -136,7 +136,9 @@ noreturn void do_exit(int status) {
     // the group leader has finished exiting and the group struct may be
     // freed. Don't touch any shared state — just kill the host thread.
     if (current->exiting) {
-        current = NULL;
+        // The mm it was left with is given back in task_run_tlb_cleanup.
+        if (!current->mm_release_deferred)
+            current = NULL;
         pthread_exit(NULL);
     }
     // [T-ish-exit-valve-progress] From here on this thread is leaving; tell
@@ -447,7 +449,8 @@ noreturn void do_exit_group(int status) {
 #endif
     // Leaked thread woke up after group already exited — bail silently.
     if (current->exiting) {
-        current = NULL;
+        if (!current->mm_release_deferred)
+            current = NULL;
         pthread_exit(NULL);
     }
     struct tgroup *group = current->group;
