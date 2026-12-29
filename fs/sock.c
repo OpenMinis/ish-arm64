@@ -1343,6 +1343,10 @@ int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, a
     char *buffer = stackbuf;
     if (len > SOCK_MAX_COUNT)
         len = SOCK_MAX_COUNT;
+    // a message is sent whole or not at all, and none is that long
+    if (len > USER_SPAN_SMALL && sock->socket.type != SOCK_STREAM_)
+        return _EMSGSIZE;
+    len = user_span(buffer_addr, len);
     if ((size_t) len + 1 > sizeof(stackbuf)) {
         heapbuf = malloc((size_t) len + 1);
         if (heapbuf == NULL)
@@ -1495,6 +1499,7 @@ int_t sys_recvfrom(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags,
         return _EINVAL;
     if (len > SOCK_MAX_COUNT)
         len = SOCK_MAX_COUNT;
+    len = user_span(buffer_addr, len);
     dword_t room = 0;
     if (sockaddr_len_addr != 0) {
         int err = sockaddr_room(sockaddr_len_addr, &room);
@@ -2083,14 +2088,16 @@ static void scm_free(struct scm *scm) {
 
 // Memory for one piece of a message. All of them together are not more than a
 // call moves; what is beyond is cut off, as on Linux.
-static int msg_piece_alloc(struct iovec *piece, uint64_t len, size_t *left) {
+static int msg_piece_alloc(struct iovec *piece, addr_t base, uint64_t len, size_t *left) {
     piece->iov_len = 0;
     piece->iov_base = NULL;
     if ((int64_t) len < 0)
         return _EINVAL;
     if (len > *left)
         len = *left;
-    *left -= len;
+    size_t there = user_span(base, len);
+    *left = there < len ? 0 : *left - len;
+    len = there;
     piece->iov_base = malloc(len);
     if (piece->iov_base == NULL && len != 0)
         return _ENOMEM;
@@ -2159,7 +2166,10 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     msg.msg_iovlen = msg_fake.msg_iovlen;
     size_t left = SOCK_MAX_COUNT;
     for (size_t i = 0; i < (size_t) msg.msg_iovlen; i++) {
-        err = msg_piece_alloc(&msg_iov[i], msg_iov_fake64[i].len, &left);
+        err = _EMSGSIZE;        // (as in sys_sendto)
+        if ((int64_t) msg_iov_fake64[i].len > USER_SPAN_SMALL && sock->socket.type != SOCK_STREAM_)
+            goto out_free_iov;
+        err = msg_piece_alloc(&msg_iov[i], (addr_t) msg_iov_fake64[i].base, msg_iov_fake64[i].len, &left);
         if (err < 0)
             goto out_free_iov;
         err = _EFAULT;
@@ -2176,7 +2186,10 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     msg.msg_iovlen = sizeof(msg_iov) / sizeof(msg_iov[0]);
     size_t left = SOCK_MAX_COUNT;
     for (size_t i = 0; i < (size_t) msg.msg_iovlen; i++) {
-        err = msg_piece_alloc(&msg_iov[i], msg_iov_fake[i].len, &left);
+        err = _EMSGSIZE;        // (as in sys_sendto)
+        if ((int64_t) msg_iov_fake[i].len > USER_SPAN_SMALL && sock->socket.type != SOCK_STREAM_)
+            goto out_free_iov;
+        err = msg_piece_alloc(&msg_iov[i], msg_iov_fake[i].base, msg_iov_fake[i].len, &left);
         if (err < 0)
             goto out_free_iov;
         err = _EFAULT;
@@ -2482,7 +2495,7 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     size_t left = SOCK_MAX_COUNT;
     for (size_t i = 0; i < (size_t) msg.msg_iovlen; i++) {
         msg_iov_bases[i] = (addr_t)msg_iov_fake64[i].base;
-        int err = msg_piece_alloc(&msg_iov[i], msg_iov_fake64[i].len, &left);
+        int err = msg_piece_alloc(&msg_iov[i], (addr_t) msg_iov_fake64[i].base, msg_iov_fake64[i].len, &left);
         if (err < 0) {
             while (i-- > 0)
                 free(msg_iov[i].iov_base);
@@ -2498,7 +2511,7 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     msg.msg_iovlen = sizeof(msg_iov) / sizeof(msg_iov[0]);
     size_t left = SOCK_MAX_COUNT;
     for (size_t i = 0; i < (size_t) msg.msg_iovlen; i++) {
-        int err = msg_piece_alloc(&msg_iov[i], msg_iov_fake[i].len, &left);
+        int err = msg_piece_alloc(&msg_iov[i], msg_iov_fake[i].base, msg_iov_fake[i].len, &left);
         if (err < 0) {
             while (i-- > 0)
                 free(msg_iov[i].iov_base);

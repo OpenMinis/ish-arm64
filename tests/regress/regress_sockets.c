@@ -106,6 +106,8 @@ static void sockets(void) {
     socketpair(AF_UNIX, SOCK_DGRAM, 0, u);
     CALL(SYS_sendto, u[0], big + sizeof(big) - 8, 0xffffffffu, MSG_DONTWAIT, NULL, 0);
     check("sendto of 4 GB less one", r == -1);
+    CALL(SYS_sendto, u[0], big, 20 << 20, MSG_DONTWAIT, NULL, 0);
+    check("a message of 20 MB is not sent, nor a part of it", r == -1 && errno == EMSGSIZE && recv(u[1], big, 16, MSG_DONTWAIT) == -1 && errno == EAGAIN);
     struct iovec v = {"x", 1};
     struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1 << 20};
     check("sendmsg of too many pieces", FAILS(EMSGSIZE, SYS_sendmsg, u[0], &m, MSG_DONTWAIT) && FAILS(EMSGSIZE, SYS_recvmsg, u[1], &m, MSG_DONTWAIT));
