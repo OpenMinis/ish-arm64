@@ -594,6 +594,18 @@ else
     echo "failed to build or stage regress_xnet" >&2
     status=1
 fi
+# A buffer past the end of the address space is EFAULT.
+echo
+echo "########## addresses that wrap around ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_address_wraps" tests/regress/regress_address_wraps.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_address_wraps 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_address_wraps"
+else
+    echo "failed to build regress_address_wraps" >&2
+    status=1
+fi
 rm -rf "$xnet_dir"
 
 # Transparent UDP and DNS forwarding (fs/xnet.h, stage 2): the same fake

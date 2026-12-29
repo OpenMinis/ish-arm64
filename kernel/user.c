@@ -126,9 +126,17 @@ static inline int copy_page(struct mem *mem, addr_t addr, void *to, const void *
     _m; \
 })
 
+// Past the end of the address space `addr + count` is a small number, and a
+// loop up to there is over before it begins: nothing copied, and no error.
+static inline bool range_wraps(addr_t addr, size_t count) {
+    return count > (addr_t) -1 - addr;
+}
+
 // [T-ish-mem-uaf-user-write] These take an explicit `mem` snapshot (never read
 // task->mem again inside) so the whole copy runs against one validated mem.
 static int __user_read_mem(struct mem *mem, addr_t addr, void *buf, size_t count) {
+    if (range_wraps(addr, count))
+        return 1;
     char *cbuf = (char *) buf;
     addr_t p = addr;
     while (p < addr + count) {
@@ -146,6 +154,8 @@ static int __user_read_mem(struct mem *mem, addr_t addr, void *buf, size_t count
 }
 
 static int __user_write_mem(struct mem *mem, addr_t addr, const void *buf, size_t count, bool ptrace) {
+    if (range_wraps(addr, count))
+        return 1;
     const char *cbuf = (const char *) buf;
     addr_t p = addr;
     while (p < addr + count) {
