@@ -747,6 +747,19 @@ else
     status=1
 fi
 
+# Answers where no names can be made (/proc, /sys).
+echo
+echo "########## answers where no names can be made (/proc, /sys) ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_fixed_names" tests/regress/regress_fixed_names.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_fixed_names 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_fixed_names"
+else
+    echo "failed to build regress_fixed_names" >&2
+    status=1
+fi
+
 # #669: a loop whose hoisted window check failed re-entered its own block
 # forever (100% CPU, no syscalls). A livelock never returns: the timeouts are
 # the test. -O2 keeps high_base()'s loop in the shape that gets hoisted.

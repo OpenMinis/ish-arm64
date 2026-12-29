@@ -65,6 +65,17 @@ static int may_create(struct mount *mount, const char *path) {
     return folder_check(mount, path, &stat);
 }
 
+// A file system without the call, which is /proc, /sys and /dev/pts: who makes a
+// name hears that it is there, or cannot be; who takes one away, that there is
+// none, or that it stays. ("mkdir -p /proc" asks for EEXIST.)
+static int without(struct mount *mount, const char *path, bool makes) {
+    struct statbuf stat = {};
+    int err = mount->fs->stat(mount, path, &stat);
+    if (makes)
+        return err >= 0 ? _EEXIST : mount->fs == &procfs ? _ENOENT : _EPERM;
+    return err < 0 ? err : _EPERM;
+}
+
 static int may_remove(struct mount *mount, const char *path, struct statbuf *stat) {
     struct statbuf folder = {0};
     int err = mount->fs->stat(mount, path, stat);
@@ -159,6 +170,8 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
         // if an error happens after this point, fd_close will release the
         // mount, but right now we need to do it manually
         bool ask = PTR_ERR(fd) == _ENOENT && may_be_magic && mount->fs == &procfs;
+        if (PTR_ERR(fd) == _ENOENT && flags & O_CREAT_ && mount->fs->mknod == NULL && mount->fs != &procfs)
+            fd = ERR_PTR(_EACCES);
         mount_release(mount);
         if (ask) {
             struct fd *magic = proc_magic_fd(at, path_raw);
@@ -360,7 +373,7 @@ int generic_unlinkat(struct fd *at, const char *path_raw) {
     err = fs_checks_owners(mount) ? may_remove(mount, path, &stat) : 0;
     const bool may = err >= 0;
     if (may)
-        err = mount->fs->unlink ? mount->fs->unlink(mount, path) : _EPERM;
+        err = mount->fs->unlink ? mount->fs->unlink(mount, path) : without(mount, path, false);
     if (forget && err == 0)
         xattr_store_forget(mount, victim.inode);
     // Linux answers unlink() on a directory with EISDIR; the macOS host says
@@ -421,7 +434,7 @@ int generic_renameat2(struct fd *src_at, const char *src_raw, struct fd *dst_at,
     if (mount != dst_mount)
         err = _EXDEV;
     else if (mount->fs->rename == NULL)
-        err = _EPERM;
+        err = mount->fs == &procfs ? _ENOENT : without(mount, src, false);
     else if (noreplace && mount->fs->stat(mount, dst, &existing) == 0)
         err = _EEXIST;
     else if ((err = may_rename(mount, src, dst)) >= 0)
@@ -455,7 +468,7 @@ int generic_symlinkat(const char *target, struct fd *at, const char *link_raw) {
     struct mount *mount = find_mount_and_trim_path(link);
     err = may_create(mount, link);
     if (err >= 0)
-        err = mount->fs->symlink ? mount->fs->symlink(mount, target, link) : _EPERM;
+        err = mount->fs->symlink ? mount->fs->symlink(mount, target, link) : without(mount, link, true);
     path_cache_invalidate();
     if (watched && err == 0)
         inotify_path_event(full_path, IN_CREATE_);
@@ -480,7 +493,9 @@ int generic_mknodat(struct fd *at, const char *path_raw, mode_t_ mode, dev_t_ de
     struct mount *mount = find_mount_and_trim_path(path);
     err = may_create(mount, path);
     if (err >= 0)
-        err = mount->fs->mknod ? mount->fs->mknod(mount, path, mode, dev) : _EPERM;
+        err = mount->fs->mknod ? mount->fs->mknod(mount, path, mode, dev) : without(mount, path, true);
+    if (err == _EPERM && mount->fs->mknod == NULL && S_ISREG(mode))
+        err = _EACCES;
     path_cache_invalidate();
     if (watched && err == 0)
         inotify_path_event(full_path, IN_CREATE_);
@@ -608,7 +623,7 @@ int generic_mkdirat(struct fd *at, const char *path_raw, mode_t_ mode) {
     struct mount *mount = find_mount_and_trim_path(path);
     err = may_create(mount, path);
     if (err >= 0)
-        err = mount->fs->mkdir ? mount->fs->mkdir(mount, path, mode) : _EPERM;
+        err = mount->fs->mkdir ? mount->fs->mkdir(mount, path, mode) : without(mount, path, true);
     path_cache_invalidate();
     if (watched && err == 0)
         inotify_path_event(full_path, IN_CREATE_ | IN_ISDIR_);
@@ -633,7 +648,9 @@ int generic_rmdirat(struct fd *at, const char *path_raw) {
     struct statbuf stat;
     err = fs_checks_owners(mount) ? may_remove(mount, path, &stat) : 0;
     if (err >= 0)
-        err = mount->fs->rmdir ? mount->fs->rmdir(mount, path) : _EPERM;
+        err = mount->fs->rmdir ? mount->fs->rmdir(mount, path) : without(mount, path, false);
+    if (err == _EPERM && mount->fs->rmdir == NULL && mount->fs->stat(mount, path, &stat) >= 0 && !S_ISDIR(stat.mode))
+        err = _ENOTDIR;
     if (forget && err == 0)
         xattr_store_forget(mount, victim.inode);
     path_cache_invalidate();
