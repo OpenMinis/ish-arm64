@@ -56,6 +56,20 @@ static inline bool mount_cache_check(struct mount *cached, const char *path) {
             (path[n] == '/' || path[n] == '\0'));
 }
 
+// Hold mounts_lock.
+static bool has_inner_mount(struct mount *outer) {
+    size_t n = strlen(outer->point);
+    struct mount *mount;
+    // The longest come first.
+    list_for_each_entry(&mounts, mount, mounts) {
+        if (mount == outer)
+            break;
+        if (strncmp(mount->point, outer->point, n) == 0 && mount->point[n] == '/')
+            return true;
+    }
+    return false;
+}
+
 struct mount *mount_find(char *path) {
     assert(path_is_normalized(path));
 
@@ -81,8 +95,8 @@ struct mount *mount_find(char *path) {
     }
     mount->refcount++;
 
-    // Update cache
-    last_mount_cache = mount;
+    // Update cache. Not with one that has others in it: a path under it may be theirs.
+    last_mount_cache = has_inner_mount(mount) ? NULL : mount;
     mount_cache_version = global_mount_version;
 
     unlock(&mounts_lock);

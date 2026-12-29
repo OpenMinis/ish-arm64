@@ -19,6 +19,9 @@ int main(void) {
     mkdir("m", 0700);
     check("mount with relatime and noatime", mount("none", "m", "tmpfs", MS_RELATIME, NULL) == 0);
     check("one over the other", mount("none", "m", "tmpfs", MS_NOATIME | MS_NODIRATIME, NULL) == 0);
+    struct stat under, a;
+    close(open("m/new", O_CREAT | O_WRONLY, 0600));
+    check("a mount on a folder of a file system that was used before", stat("m/new", &under) == 0 && stat(".", &a) == 0 && under.st_dev != a.st_dev);
     rmdir("m"), chdir("/"), rmdir(DIR);
     printf("%d passed, %d failed\n", passed, failed);
     return failed != 0;
