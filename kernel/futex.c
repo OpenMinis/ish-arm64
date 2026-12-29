@@ -187,13 +187,13 @@ static void futex_put(struct futex *futex) {
 
 static int futex_load(struct futex *futex, dword_t *out) {
     assert(futex->mem == current->mem);
+    // (read before the lock goes: another thread may unmap it)
     read_wrlock(&current->mem->lock);
     dword_t *ptr = mem_ptr(current->mem, futex->addr, MEM_READ);
+    if (ptr != NULL)
+        *out = *ptr;
     read_wrunlock(&current->mem->lock);
-    if (ptr == NULL)
-        return 1;
-    *out = *ptr;
-    return 0;
+    return ptr == NULL;
 }
 
 // Debug: per-thread record of the futex address currently being waited on
@@ -248,7 +248,11 @@ static int64_t futex_now_ns(void) {
 
 static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
     futex_dbg_set(current->pid, uaddr, val);
+    if (timeout != NULL && timeout->tv_sec > 1000000000)
+        timeout->tv_sec = 1000000000;       // in ns this is still a number
     struct futex *futex = futex_get(uaddr);
+    if (futex == NULL)
+        return _ENOMEM;
     if (uaddr == futex_watch_addr()) {
         dword_t rv = 0xdeadbeef; void *hp = NULL;
         { dword_t *vp = mem_ptr(current->mem, uaddr, MEM_READ); if (vp) { rv = *vp; hp = vp; } }
@@ -373,9 +377,10 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
             // Check value periodically (every ~100ms instead of every 10ms)
             read_wrlock(&current->mem->lock);
             dword_t *ptr = mem_ptr(current->mem, uaddr, MEM_READ);
+            bool changed = ptr != NULL && *ptr != val;
             read_wrunlock(&current->mem->lock);
             if (ptr == NULL) { err = _EFAULT; break; }
-            if (*ptr != val) { err = 0; break; }
+            if (changed) { err = 0; break; }
             // Debug: dump all threads' state once when stalled past a short
             // gated threshold (ISH_FUTEX_DBG=<seconds>). Helps diagnose which
             // thread holds the lock the stalled thread is waiting on.
@@ -535,6 +540,45 @@ static unsigned futex_wake_queue(struct futex *futex, dword_t max) {
     return woken;
 }
 
+// Moves up to `max` waiters to the futex at addr, whose stripe is `stripe`.
+// Both stripes are the caller's.
+static unsigned futex_requeue(struct futex *futex, addr_t addr, dword_t max, unsigned stripe) {
+    struct futex_wait *wait, *tmp;
+    unsigned requeued = 0;
+    // To where they are: counted, not moved to the end, where the loop would
+    // meet them again and again.
+    if (addr == futex->addr) {
+        list_for_each_entry(&futex->queue, wait, queue) {
+            if (requeued >= max)
+                break;
+            requeued++;
+        }
+        return requeued;
+    }
+    struct futex *futex2 = futex_get_unlocked(addr);
+    if (futex2 == NULL)
+        return 0;
+    list_for_each_entry_safe(&futex->queue, wait, tmp, queue) {
+        if (requeued >= max)
+            break;
+        // The destination's count goes up first: a FUTEX_WAKE there reads it
+        // without the stripe (futex_wakelike) and would pass a waiter already
+        // on the queue by, to sleep on until its safety poll.
+        atomic_fetch_add_explicit(&futex_waiters[futex2->bucket], 1, memory_order_seq_cst);
+        list_remove(&wait->queue);
+        list_add_tail(&futex2->queue, &wait->queue);
+        atomic_fetch_sub_explicit(&futex_waiters[futex->bucket], 1, memory_order_seq_cst);
+        assert(futex->refcount > 1); // the caller keeps a reference
+        futex->refcount--;
+        futex2->refcount++;
+        wait->futex = futex2;
+        __atomic_store_n(&wait->stripe, stripe, __ATOMIC_RELEASE);
+        requeued++;
+    }
+    futex_put_unlocked(futex2);
+    return requeued;
+}
+
 static int futex_wakelike(int op, addr_t uaddr, dword_t wake_max, dword_t requeue_max, addr_t requeue_addr) {
     if (op == FUTEX_WAKE_) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);   // after the guest's write of the word
@@ -558,31 +602,7 @@ static int futex_wakelike(int op, addr_t uaddr, dword_t wake_max, dword_t requeu
     }
 
     if (op == FUTEX_REQUEUE_) {
-        struct futex *futex2 = futex_get_unlocked(requeue_addr);
-        if (futex2 != NULL) {
-            struct futex_wait *wait, *tmp;
-            unsigned requeued = 0;
-            list_for_each_entry_safe(&futex->queue, wait, tmp, queue) {
-                if (requeued >= requeue_max)
-                    break;
-                // sketchy as hell
-                // The destination's count goes up first: a FUTEX_WAKE there reads it
-                // without the stripe (futex_wakelike) and would pass a waiter already
-                // on the queue by, to sleep on until its safety poll.
-                atomic_fetch_add_explicit(&futex_waiters[futex2->bucket], 1, memory_order_seq_cst);
-                list_remove(&wait->queue);
-                list_add_tail(&futex2->queue, &wait->queue);
-                atomic_fetch_sub_explicit(&futex_waiters[futex->bucket], 1, memory_order_seq_cst);
-                assert(futex->refcount > 1); // should be true because this function keeps a reference
-                futex->refcount--;
-                futex2->refcount++;
-                wait->futex = futex2;
-                __atomic_store_n(&wait->stripe, s2, __ATOMIC_RELEASE);
-                requeued++;
-            }
-            futex_put_unlocked(futex2);
-            woken += requeued;
-        }
+        woken += futex_requeue(futex, requeue_addr, requeue_max, s2);
     }
 
     futex_put_unlocked(futex);
@@ -620,29 +640,7 @@ static int futex_cmp_requeue(addr_t uaddr, dword_t wake_max, dword_t requeue_max
     }
 
     unsigned woken = futex_wake_queue(futex, wake_max);
-    unsigned requeued = 0;
-    struct futex *futex2 = futex_get_unlocked(requeue_addr);
-    if (futex2 != NULL) {
-        struct futex_wait *wait, *tmp;
-        list_for_each_entry_safe(&futex->queue, wait, tmp, queue) {
-            if (requeued >= requeue_max)
-                break;
-            // The destination's count goes up first: a FUTEX_WAKE there reads it
-            // without the stripe (futex_wakelike) and would pass a waiter already
-            // on the queue by, to sleep on until its safety poll.
-            atomic_fetch_add_explicit(&futex_waiters[futex2->bucket], 1, memory_order_seq_cst);
-            list_remove(&wait->queue);
-            list_add_tail(&futex2->queue, &wait->queue);
-            atomic_fetch_sub_explicit(&futex_waiters[futex->bucket], 1, memory_order_seq_cst);
-            assert(futex->refcount > 1);
-            futex->refcount--;
-            futex2->refcount++;
-            wait->futex = futex2;
-            __atomic_store_n(&wait->stripe, s2, __ATOMIC_RELEASE);
-            requeued++;
-        }
-        futex_put_unlocked(futex2);
-    }
+    unsigned requeued = futex_requeue(futex, requeue_addr, requeue_max, s2);
 
     futex_put_unlocked(futex);
     futex_unlock_stripes(s1, s2);
@@ -872,11 +870,19 @@ static dword_t sys_futex_(addr_t uaddr, dword_t op, dword_t val, addr_t timeout_
         STRACE("!FUTEX_PRIVATE ");
     }
     int cmd = op & FUTEX_CMD_MASK_;
+    // A futex is a word at its place. Across the end of a page it would be
+    // read from what is behind it on the host, and an atomic operation faults.
+    if (uaddr % sizeof(dword_t) != 0)
+        return _EINVAL;
+    if ((cmd == FUTEX_REQUEUE_ || cmd == FUTEX_CMP_REQUEUE_ || cmd == FUTEX_WAKE_OP_) && uaddr2 % sizeof(dword_t) != 0)
+        return _EINVAL;
     struct timespec timeout = {0};
     if ((cmd == FUTEX_WAIT_ || cmd == FUTEX_WAIT_BITSET_) && timeout_or_val2) {
         struct timespec_ timeout_;
         if (user_get(timeout_or_val2, timeout_))
             return _EFAULT;
+        if (!timespec_take(&timeout_))
+            return _EINVAL;
         if (cmd == FUTEX_WAIT_BITSET_) {
             // FUTEX_WAIT_BITSET takes an absolute deadline; convert it to
             // relative for our futex_wait implementation. As on Linux the
@@ -914,6 +920,8 @@ static dword_t sys_futex_(addr_t uaddr, dword_t op, dword_t val, addr_t timeout_
                 struct timespec_ t;
                 if (user_get(timeout_or_val2, t))
                     return _EFAULT;
+                if (!timespec_take(&t))
+                    return _EINVAL;
                 deadline.tv_sec = t.sec;
                 deadline.tv_nsec = t.nsec;
             }

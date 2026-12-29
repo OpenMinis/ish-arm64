@@ -63,9 +63,38 @@ static void traced_thread(void) {
     check("a traced thread that has a signal can be killed", killed == 0 && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
 }
 
+static _Alignas(64) uint32_t word[16];
+static void *waiter(void *arg) {
+    (void) arg;
+    struct timespec limit = {5, 0};
+    syscall(SYS_futex, &word[0], FUTEX_WAIT_PRIVATE, 0, &limit);
+    return NULL;
+}
+static void futexes(void) {
+    char *odd = (char *) word + 1;
+    struct timespec bad = {0, 2000000000}, soon = {0, 1000000};
+    check("a futex between two words", FAILS(EINVAL, SYS_futex, odd, FUTEX_WAIT_PRIVATE, 0, &soon) && FAILS(EINVAL, SYS_futex, odd, FUTEX_WAKE_PRIVATE, 1));
+    check("FUTEX_WAKE_OP on such a one", FAILS(EINVAL, SYS_futex, word, FUTEX_WAKE_OP_PRIVATE, 1, 1L, odd, FUTEX_OP(FUTEX_OP_ADD, 1, FUTEX_OP_CMP_EQ, 0)));
+    check("a futex with a time that is none", FAILS(EINVAL, SYS_futex, word, FUTEX_WAIT_PRIVATE, 0, &bad));
+    pthread_t t[3];
+    for (int i = 0; i < 3; i++)
+        pthread_create(&t[i], NULL, waiter, NULL);
+    usleep(200000);
+    struct timespec from, to;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    CALL(SYS_futex, word, FUTEX_CMP_REQUEUE_PRIVATE, 0, (long) INT_MAX, word, 0);
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    check("three waiters moved to where they are", r == 3 && to.tv_sec - from.tv_sec < 2);
+    word[0] = 1;
+    syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT_MAX);
+    for (int i = 0; i < 3; i++)
+        pthread_join(t[i], NULL);
+}
+
 int main(void) {
     alarm(60);
     traced_thread();
+    futexes();
     printf("%d passed, %d failed\n", passed, failed);
     return failed != 0;
 }
