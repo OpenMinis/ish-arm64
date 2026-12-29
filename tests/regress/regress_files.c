@@ -53,9 +53,18 @@ static void names(void) {
     unlink("/tmp/files-link");
 }
 
+static void pipes(void) {
+    struct stat a, b;
+    int ends[2];
+    pipe(ends);
+    check("the two ends of a pipe are one inode", fstat(ends[0], &a) == 0 && fstat(ends[1], &b) == 0 && a.st_ino == b.st_ino);
+    close(ends[0]), close(ends[1]);
+}
+
 int main(void) {
     alarm(60);
     names();
+    pipes();
     printf("%d passed, %d failed\n", passed, failed);
     return failed != 0;
 }
