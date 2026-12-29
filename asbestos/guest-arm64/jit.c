@@ -1920,6 +1920,18 @@ static bool emit_simd(struct em *e, uint32_t x) {
             return false;
         }
         rd_in = op == 0x02 || op == 0x06 || op == 0x08 || (op == 0x0A && U);
+    } else if ((x & 0xFFFFCC00u) == 0x4E284800u) {                            // aese aesd aesmc aesimc
+        if (!(guest_arm64_hwcap() >> 3 & 1)) return false;
+        rd_in = !(x & 0x2000u);
+    } else if ((x & 0xFFFFCC00u) == 0x5E280800u) {                            // sha1h sha1su1 sha256su0
+        unsigned op = (x >> 12) & 3;
+        if (op == 3 || !(guest_arm64_hwcap() >> (op == 2 ? 6 : 5) & 1)) return false;
+        rd_in = op != 0;
+    } else if ((x & 0xFFE08C00u) == 0x5E000000u) {                            // sha1c sha1p sha1m sha1su0 sha256h sha256h2 sha256su1
+        unsigned op = (x >> 12) & 7;
+        if (op == 7 || !(guest_arm64_hwcap() >> (op >= 4 ? 6 : 5) & 1)) return false;
+        rd_in = true;
+        hm = V_M;
     } else {
         return false;
     }
