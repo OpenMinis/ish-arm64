@@ -481,7 +481,9 @@ int path_normalize(struct fd *at, const char *path, char *out, int flags) {
         int err = generic_getpath(at, at_path);
         if (err < 0)
             return err;
-        assert(path_is_normalized(at_path));
+        // A socket, a pipe, an eventfd: what they are called is no path.
+        if (!path_is_normalized(at_path))
+            return _ENOTDIR;
     }
 
     // Build full input path for cache lookup

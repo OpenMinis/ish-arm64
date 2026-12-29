@@ -88,6 +88,11 @@ dword_t sys_old_getrlimit32(dword_t resource, addr_t rlim_addr) {
 }
 
 static int check_setrlimit(int resource, struct rlimit_ new_limit) {
+    if (new_limit.cur > new_limit.max)
+        return _EINVAL;
+    // Not even root gets more files than this (Linux's fs.nr_open).
+    if (resource == RLIMIT_NOFILE_ && new_limit.max > 1 << 20)
+        return _EPERM;
     if (superuser())
         return 0;
     struct rlimit_ old_limit;

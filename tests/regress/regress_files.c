@@ -68,11 +68,29 @@ static void devices(void) {
     unlink("/tmp/files-device");
 }
 
+static void descriptors(void) {
+    int f = open("/dev/null", O_RDONLY);
+    check("fcntl(F_DUPFD) from below zero", FAILS(EINVAL, SYS_fcntl, f, F_DUPFD, -1));
+    check("fcntl(F_DUPFD_CLOEXEC) past the limit", FAILS(EINVAL, SYS_fcntl, f, F_DUPFD_CLOEXEC, 1 << 30));
+    check("dup3 to below zero", FAILS(EBADF, SYS_dup3, f, -1, 0) && FAILS(EBADF, SYS_dup3, f, INT_MIN, 0));
+    check("dup3 past the limit", FAILS(EBADF, SYS_dup3, f, 1 << 30, 0));
+    check("close_range behind the table", CALL(SYS_close_range, 1u << 31, ~0u, 0) == 0 && CALL(SYS_close_range, 1u << 31, ~0u, 4) == 0);
+    check("the file is still open", fcntl(f, F_GETFD) == 0);
+    int e = eventfd(0, 0);
+    struct stat st;
+    check("a path from an eventfd", FAILS(ENOTDIR, SYS_openat, e, "x", O_RDONLY) && fstatat(e, "x", &st, 0) == -1 && errno == ENOTDIR);
+    struct statx sx;
+    check("statx of no path in the folder one is in", CALL(SYS_statx, AT_FDCWD, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &sx) == 0 && S_ISDIR(sx.stx_mode));
+    close(e);
+    close(f);
+}
+
 int main(void) {
     alarm(60);
     names();
     pipes();
     devices();
+    descriptors();
     printf("%d passed, %d failed\n", passed, failed);
     return failed != 0;
 }

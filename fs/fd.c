@@ -161,12 +161,14 @@ struct fdtable *fdtable_copy(struct fdtable *table) {
 }
 
 static int fdtable_expand(struct fdtable *table, fd_t max) {
-    unsigned size = max + 1;
+    if (max < 0)
+        return _EBADF;
+    unsigned size = (unsigned) max + 1;
     if (size > rlimit(RLIMIT_NOFILE_))
         return _EMFILE;
     if (table->size >= size)
         return 0;
-    return fdtable_resize(table, max + 1);
+    return fdtable_resize(table, size);
 }
 
 struct fd *fdtable_get(struct fdtable *table, fd_t f) {
@@ -555,10 +557,10 @@ dword_t sys_close_range(uint32_t first, uint32_t last, uint32_t flags) {
     if (first > last)
         return _EINVAL;
     lock(&current->files->lock);
-    fd_t lim = current->files->size;
-    if ((fd_t)last >= lim) last = lim - 1;
+    // Compared as they are, unsigned: 1 << 31 is behind the table, not before.
+    uint32_t lim = current->files->size;
     int err = 0;
-    for (fd_t f = (fd_t)first; f <= (fd_t)last; f++) {
+    for (uint32_t f = first; f < lim && f <= last; f++) {
         if (current->files->files[f] == NULL) continue;
         if (flags & CLOSE_RANGE_CLOEXEC_) {
             // Mark CLOEXEC instead of actually closing.
