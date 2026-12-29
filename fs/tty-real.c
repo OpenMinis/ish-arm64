@@ -10,17 +10,29 @@
 #include "kernel/calls.h"
 #include "fs/tty.h"
 #include "fs/devices.h"
+#include "platform/platform.h"
 
 // Only /dev/tty1 will be connected, the rest will go to a black hole.
 #define REAL_TTY_NUM 1
 
 void real_tty_reset_term(void);
 
+// Android and platform/nt have no pthread_cancel(): there the reader is told
+// to stop, and its read() is interrupted.
+#if defined(__ANDROID__) || defined(PLATFORM_NT)
+#define NO_PTHREAD_CANCEL 1
+static _Atomic bool real_tty_stopping;
+#endif
+
 static void *real_tty_read_thread(void *_tty) {
     struct tty *tty = _tty;
     char ch;
     for (;;) {
         int err = read(STDIN_FILENO, &ch, 1);
+#if NO_PTHREAD_CANCEL
+        if (real_tty_stopping)
+            return NULL;
+#endif
         if (err != 1) {
             printk("tty read returned %d\n", err);
             if (err < 0)
@@ -170,7 +182,12 @@ static void real_tty_cleanup(struct tty *tty) {
     if (tty->num != REAL_TTY_NUM)
         return;
     real_tty_reset_term();
+#if NO_PTHREAD_CANCEL
+    real_tty_stopping = true;
+    pthread_kill(tty->thread, platform_interrupt_signal());
+#else
     pthread_cancel(tty->thread);
+#endif
 }
 
 struct tty_driver_ops real_tty_ops = {

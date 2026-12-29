@@ -6,6 +6,9 @@
 #ifdef _WIN32
 #include <malloc.h>
 #endif
+#ifdef __ANDROID__
+#include <sys/mman.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
@@ -579,16 +582,29 @@ struct block_chunk {
 };
 // Windows has no posix_memalign, and its aligned memory a free() of its own.
 static struct block_chunk *chunk_new(void) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PLATFORM_NT)
     return _aligned_malloc(BLOCK_CHUNK, BLOCK_CHUNK);
+#elif defined(__ANDROID__)
+    // What malloc returns has a tag in its top byte there, and the marks on
+    // links between blocks are bits 63 and 62 (fiber_ret_chain).
+    char *memory = mmap(NULL, 2 * BLOCK_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED)
+        return NULL;
+    size_t before = -(uintptr_t) memory & (BLOCK_CHUNK - 1);
+    if (before != 0)
+        munmap(memory, before);
+    munmap(memory + before + BLOCK_CHUNK, BLOCK_CHUNK - before);
+    return (struct block_chunk *) (memory + before);
 #else
     void *memory;
     return posix_memalign(&memory, BLOCK_CHUNK, BLOCK_CHUNK) == 0 ? memory : NULL;
 #endif
 }
 static void chunk_delete(struct block_chunk *chunk) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PLATFORM_NT)
     _aligned_free(chunk);
+#elif defined(__ANDROID__)
+    munmap(chunk, BLOCK_CHUNK);
 #else
     free(chunk);
 #endif
@@ -649,10 +665,42 @@ static inline unsigned arena_class(size_t size) {
     return BLOCK_FINE_CLASSES + (unsigned) ((size - BLOCK_FINE_MAX + (1 << BLOCK_COARSE_SHIFT) - 1) >> BLOCK_COARSE_SHIFT);
 }
 
+// Blocks with no chunk: throwaway ones, and those past the classes.
+#ifdef __ANDROID__   // without a tag, like chunk_new()'s
+struct lone_block {
+    size_t mapped;
+    char block[] __attribute__((aligned(16)));
+};
+static void *lone_alloc(size_t size) {
+    size += sizeof(struct lone_block);
+    struct lone_block *b = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (b == MAP_FAILED)
+        return NULL;
+    b->mapped = size;
+    return b->block;
+}
+static void lone_free(void *block) {
+    struct lone_block *b = container_of(block, struct lone_block, block);
+    munmap(b, b->mapped);
+}
+static void *lone_realloc(void *block, size_t old_size, size_t size) {
+    void *bigger = lone_alloc(size);
+    if (bigger != NULL) {
+        memcpy(bigger, block, old_size);
+        lone_free(block);
+    }
+    return bigger;
+}
+#else
+static void *lone_alloc(size_t size) { return malloc(size); }
+static void lone_free(void *block) { free(block); }
+static void *lone_realloc(void *block, size_t UNUSED(old_size), size_t size) { return realloc(block, size); }
+#endif
+
 struct fiber_block *fiber_block_alloc(struct asbestos *asbestos, size_t size) {
     struct fiber_block *block;
     if (asbestos == NULL || size > BLOCK_CLASS_MAX) {
-        block = malloc(size);
+        block = lone_alloc(size);
         if (block == NULL)
             return NULL;
         block->home_class = 0;
@@ -668,7 +716,7 @@ struct fiber_block *fiber_block_alloc(struct asbestos *asbestos, size_t size) {
 
 void fiber_block_release(struct fiber_block *block) {
     if (block->home_class == 0)
-        free(block);
+        lone_free(block);
     else
         arena_give(block, block->home_class);
 }
@@ -722,7 +770,7 @@ void asbestos_mem_drop(void *p) {
 
 struct fiber_block *fiber_block_realloc(struct fiber_block *block, size_t old_size, size_t new_size) {
     if (block->home_class == 0) {
-        struct fiber_block *bigger = realloc(block, new_size);
+        struct fiber_block *bigger = lone_realloc(block, old_size, new_size);
         if (bigger != NULL)
             bigger->home_class = 0;
         return bigger;

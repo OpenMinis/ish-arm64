@@ -11,22 +11,29 @@
 #include "platform/platform.h"
 #include "debug.h"
 
-static void read_proc_line(const char *file, const char *name, char *buf) {
+// False when the file cannot be read: an Android app may not open /proc/stat.
+static bool read_proc_line(const char *file, const char *name, char *buf) {
     FILE *f = fopen(file, "r");
-    if (f == NULL) ERRNO_DIE(file);
+    if (f == NULL) {
+#if defined(__ANDROID__)
+        return false;
+#endif
+        ERRNO_DIE(file);
+    }
     do {
         fgets(buf, 1234, f);
         if (feof(f))
             die("could not find proc line %s", name);
     } while (!(strncmp(name, buf, strlen(name)) == 0 && buf[strlen(name)] == ' '));
     fclose(f);
+    return true;
 }
 
 struct cpu_usage get_cpu_usage() {
     struct cpu_usage usage = {};
     char buf[1234];
-    read_proc_line("/proc/stat", "cpu", buf);
-    sscanf(buf, "cpu %"SCNu64" %"SCNu64" %"SCNu64" %"SCNu64"\n", &usage.user_ticks, &usage.system_ticks, &usage.idle_ticks, &usage.nice_ticks);
+    if (read_proc_line("/proc/stat", "cpu", buf))
+        sscanf(buf, "cpu %"SCNu64" %"SCNu64" %"SCNu64" %"SCNu64"\n", &usage.user_ticks, &usage.system_ticks, &usage.idle_ticks, &usage.nice_ticks);
     return usage;
 }
 
