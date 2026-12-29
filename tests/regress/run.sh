@@ -606,6 +606,19 @@ else
     echo "failed to build regress_address_wraps" >&2
     status=1
 fi
+
+# Ranges past the end of the address space.
+echo
+echo "########## ranges past the end of the address space ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_address_ranges" tests/regress/regress_address_ranges.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_address_ranges 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_address_ranges"
+else
+    echo "failed to build regress_address_ranges" >&2
+    status=1
+fi
 rm -rf "$xnet_dir"
 
 # Transparent UDP and DNS forwarding (fs/xnet.h, stage 2): the same fake

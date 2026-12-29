@@ -721,6 +721,13 @@ static int vma_trace_hits_file(addr_t addr, addr_t len) {
     return found;
 }
 
+// How many pages `len` bytes from `addr` on are; false if they go past the end of the
+// address space.
+static bool pages_of(addr_t addr, addr_t len, pages_t *pages) {
+    *pages = PAGE(len) + (PGOFFSET(len) != 0);
+    return PAGE(addr) < MEM_PAGES && *pages <= MEM_PAGES - PAGE(addr);
+}
+
 int_t sys_munmap(addr_t addr, addr_t len) {
     STRACE("munmap(0x%llx, 0x%llx)", (unsigned long long)addr, (unsigned long long)len);
     if (vma_trace_hits_file(addr, len))
@@ -733,10 +740,8 @@ int_t sys_munmap(addr_t addr, addr_t len) {
                     (unsigned long long)addr, (unsigned long long)len);
         }
     }
-    pages_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
-    if (PGOFFSET(addr) != 0)
-        return _EINVAL;
-    if (len == 0)
+    pages_t pages;
+    if (PGOFFSET(addr) != 0 || len == 0 || !pages_of(addr, len, &pages))
         return _EINVAL;
 #if MMAP_FAST
     if (mmap_fast_on() && pages <= 0x1000) {
@@ -932,7 +937,9 @@ int_t sys_mprotect(addr_t addr, addr_t len, int_t prot) {
         return _EINVAL;
     if (prot & ~P_RWX)
         return _EINVAL;
-    pages_t pages = PAGE_ROUND_UP(len);
+    pages_t pages;
+    if (!pages_of(addr, len, &pages))
+        return len == 0 ? 0 : _ENOMEM;
     write_wrlock(&current->mem->lock);
     int err = pt_set_flags(current->mem, PAGE(addr), pages, prot);
     write_wrunlock(&current->mem->lock);
@@ -940,12 +947,13 @@ int_t sys_mprotect(addr_t addr, addr_t len, int_t prot) {
 }
 
 
-dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice) {
-    STRACE("madvise(0x%llx, 0x%x, %d)", (unsigned long long)addr, len, advice);
+dword_t sys_madvise(addr_t addr, addr_t len, dword_t advice) {
+    STRACE("madvise(0x%llx, 0x%llx, %d)", (unsigned long long)addr, (unsigned long long)len, advice);
     if (advice == 4 && vma_trace_hits_file(addr, len))
-        fprintf(stderr, "[vma] madvise(0x%llx, 0x%x, DONTNEED) [file-backed] pid=%d\n",
-                (unsigned long long)addr, len, current->pid);
-    if (PGOFFSET(addr) != 0)
+        fprintf(stderr, "[vma] madvise(0x%llx, 0x%llx, DONTNEED) [file-backed] pid=%d\n",
+                (unsigned long long)addr, (unsigned long long)len, current->pid);
+    pages_t pages;
+    if (PGOFFSET(addr) != 0 || !pages_of(addr, len, &pages))
         return _EINVAL;
     // Linux returns ENOMEM if any page in the range is not part of a mapping.
     // This is load-bearing, not pedantry: musl's pthread_getattr_np probes the
@@ -957,12 +965,15 @@ dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice) {
     // Lazy reservations count as mapped — natively they'd be PROT_NONE VMAs.
     {
         read_wrlock(&current->mem->lock);
-        for (page_t page = PAGE(addr); page < PAGE(addr) + PAGE_ROUND_UP(len); page++) {
-            if (mem_pt(current->mem, page) == NULL &&
-                    mem_find_reservation(current->mem, page) == NULL) {
+        for (page_t page = PAGE(addr); page < PAGE(addr) + pages; page++) {
+            if (mem_pt(current->mem, page) != NULL)
+                continue;
+            struct mem_reservation *r = mem_find_reservation(current->mem, page);
+            if (r == NULL) {
                 read_wrunlock(&current->mem->lock);
                 return _ENOMEM;
             }
+            page = r->start + r->pages - 1;     // all of it counts as mapped
         }
         read_wrunlock(&current->mem->lock);
     }
@@ -1020,7 +1031,7 @@ dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice) {
         //        page to emulate the dirty-page revert: that reintroduced a
         //        ~60k-synchronous-read exit hang (claude printed its version
         //        then never returned, main thread parked in sys_madvise→pread).
-        addr_t end = addr + len;
+        addr_t end = addr + ((addr_t) pages << PAGE_BITS);
         bool any = false;
         for (addr_t p = addr; p < end; p += PAGE_SIZE) {
             read_wrlock(&current->mem->lock);
@@ -1055,8 +1066,15 @@ dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice) {
                 read_wrlock(&current->mem->lock);   // it changed: the page the slow way
             }
             struct pt_entry *pt = mem_pt(current->mem, PAGE(p));
+            if (pt == NULL) {       // gigabytes may be reserved, and nothing be there
+                page_t next = PAGE(p);
+                mem_next_page(current->mem, &next);
+                p = ((addr_t) next << PAGE_BITS) - PAGE_SIZE;
+                read_wrunlock(&current->mem->lock);
+                continue;
+            }
             struct data *d = pt_data(pt);
-            bool skip = pt == NULL || (!(pt->flags & P_ANONYMOUS) && d != NULL && d->fd != NULL);
+            bool skip = !(pt->flags & P_ANONYMOUS) && d != NULL && d->fd != NULL;
             if (skip) {
                 read_wrunlock(&current->mem->lock);
                 continue;
