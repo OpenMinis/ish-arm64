@@ -566,7 +566,7 @@ void handle_interrupt(int interrupt) {
 #ifdef GUEST_ARM64
         gpf_use_precise_pc(cpu);
 #endif
-        deliver_signal(current, SIGBUS_, (struct siginfo_) {.code = BUS_ADRERR_, .fault.addr = cpu->segfault_addr});
+        force_signal(SIGBUS_, (struct siginfo_) {.code = BUS_ADRERR_, .fault.addr = cpu->segfault_addr});
     } else if (interrupt == INT_GPF) {
         if (ish_exec_trace())
             fprintf(stderr, "INT_GPF pid=%d pc=0x%llx fault=0x%llx write=%d\n",
@@ -578,7 +578,7 @@ void handle_interrupt(int interrupt) {
         // A page that is there and may not be touched at all: nothing below has a better idea.
         if (mem_no_access(current->mem, cpu->segfault_addr)) {
             struct siginfo_ refused = {.code = SEGV_ACCERR_, .fault.addr = cpu->segfault_addr};
-            deliver_signal(current, SIGSEGV_, refused);
+            force_signal(SIGSEGV_, refused);
             goto gpf_handled;
         }
 #endif
@@ -587,12 +587,12 @@ void handle_interrupt(int interrupt) {
             // an atomic across 16 bytes (emu/tlb.c)
             guest_misaligned = false;
             gpf_use_precise_pc(cpu);
-            deliver_signal(current, SIGBUS_, (struct siginfo_) {.code = BUS_ADRALN_, .fault.addr = cpu->segfault_addr});
+            force_signal(SIGBUS_, (struct siginfo_) {.code = BUS_ADRALN_, .fault.addr = cpu->segfault_addr});
             goto gpf_handled;
         }
         if ((cpu->pc & 3) != 0) {
             // a jump to where no instruction can begin
-            deliver_signal(current, SIGBUS_, (struct siginfo_) {.code = BUS_ADRALN_, .fault.addr = cpu->pc});
+            force_signal(SIGBUS_, (struct siginfo_) {.code = BUS_ADRALN_, .fault.addr = cpu->pc});
             goto gpf_handled;
         }
         // Instruction-fetch fault: if the guest PC itself points to
