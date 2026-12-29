@@ -18,7 +18,11 @@ struct tlb_entry {
     uintptr_t gen;
 #endif
 };
+#ifdef ENGINE_DYNARMIC
+#define TLB_BITS 1  // unused: the engine has a table per address space
+#else
 #define TLB_BITS 13  // 8192 entries
+#endif
 #define TLB_SIZE (1 << TLB_BITS)
 struct fiber_block;
 struct fiber_frame;
@@ -50,7 +54,11 @@ struct tlb {
 
     // Persistent block cache across syscalls (avoids re-lookup after every interrupt)
     // Size defined by FIBER_CACHE_SIZE in asbestos.h
+#ifdef ENGINE_DYNARMIC
+    struct fiber_block *block_cache[1];
+#else
     struct fiber_block *block_cache[1 << 12];  // must match FIBER_CACHE_SIZE
+#endif
     unsigned block_cache_gen; // tracks asbestos->invalidate_gen for invalidation
 
     // Persistent fiber_frame (avoids malloc/free + ret_cache zeroing per syscall)

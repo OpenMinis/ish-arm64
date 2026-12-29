@@ -1,5 +1,6 @@
 #include "emu/cpu.h"
 #include "emu/tlb.h"
+#include "util/cas16.h"
 #include "kernel/task.h"
 #include "kernel/memory.h"
 #include "kernel/hvf.h"
@@ -44,6 +45,7 @@ void tlb_refresh(struct tlb *tlb, struct mmu *mmu) {
         // Address space changed (execve); block cache and ret_cache are invalid
         memset(tlb->block_cache, 0, sizeof(tlb->block_cache));
         tlb->block_cache_gen = 0;
+#ifndef ENGINE_DYNARMIC // it moves its frame to the new address space itself
         if (tlb->frame != NULL) {
             // Pokers (mem_poke_readers, world_poke) read tlb->frame under the
             // tlbs lock of the mmu this TLB is listed on: take it out, let one
@@ -58,6 +60,7 @@ void tlb_refresh(struct tlb *tlb, struct mmu *mmu) {
 #endif
             free(frame);
         }
+#endif
     }
     tlb->mmu = mmu;
 #if ISH_SBA
@@ -566,7 +569,7 @@ static int misaligned_atomic(char *ptr, uint64_t value, uint32_t size, uint32_t 
     uint64_t mask = size == 3 ? UINT64_MAX : (1ull << (8 * bytes)) - 1;
     __uint128_t *whole = (__uint128_t *) (ptr - at), now = 0;
     // Only to see what is there: it is 0 already, or stays as it is.
-    __atomic_compare_exchange_n(whole, &now, now, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    cas16(whole, &now, now);
     for (;;) {
         uint64_t old = (uint64_t) (now >> (8 * at)) & mask;
         *old_out = old;
@@ -574,7 +577,7 @@ static int misaligned_atomic(char *ptr, uint64_t value, uint32_t size, uint32_t 
             return 0;
         __uint128_t after = now & ~((__uint128_t) mask << (8 * at));
         after |= (__uint128_t) (rmw_value(old, value & mask, size, op) & mask) << (8 * at);
-        if (__atomic_compare_exchange_n(whole, &now, after, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        if (cas16(whole, &now, after))
             return 0;
     }
 }
@@ -753,8 +756,7 @@ __no_instrument int c_atomic_cas128(struct tlb *tlb, addr_t addr,
         return -1;
     __uint128_t exp = ((__uint128_t)exp_hi << 64) | (__uint128_t)exp_lo;
     __uint128_t des = ((__uint128_t)des_hi << 64) | (__uint128_t)des_lo;
-    __atomic_compare_exchange_n((__uint128_t *)ptr, &exp, des,
-                                false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    cas16(ptr, &exp, des);
     // exp is updated to the actual old value on failure (and unchanged =
     // old value on success).
     *old_lo = (uint64_t)exp;
@@ -853,8 +855,7 @@ __no_instrument int c_stxp_cas(struct tlb *tlb, addr_t addr,
         return -1;
     __uint128_t exp = ((__uint128_t)exp2 << 64) | (__uint128_t)exp1;
     __uint128_t des = ((__uint128_t)new2 << 64) | (__uint128_t)new1;
-    return __atomic_compare_exchange_n((__uint128_t *)ptr, &exp, des,
-                                       false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
+    return cas16(ptr, &exp, des) ? 0 : 1;
 }
 
 // LDP/STP helper functions for pair loads/stores

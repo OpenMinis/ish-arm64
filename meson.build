@@ -1,6 +1,7 @@
 project('ish', 'c',
     default_options: ['default_library=static', 'c_std=gnu11', 'warning_level=2'])
 cc = meson.get_compiler('c')
+fs = import('fs')
 
 if cc.get_id() == 'clang'
     add_project_arguments('-Wimplicit-fallthrough', '-Wtautological-constant-in-range-compare', language: 'c')
@@ -198,6 +199,11 @@ if guest_x86_family
     if ish_xjit
         emu_src += 'asbestos/guest-x86/xjit.c'
     endif
+elif get_option('engine') == 'dynarmic'
+    if guest_arch != 'arm64'
+        error('-Dengine=dynarmic runs ARM64 guests only')
+    endif
+    emu_src += ['dynarmic/engine.c', 'dynarmic/dyn.cpp', 'asbestos/guest-arm64/crypto_helpers.c', offsets]
 elif guest_arch == 'arm64'
     emu_src += [
         'asbestos/asbestos.c',
@@ -224,7 +230,25 @@ elif guest_arch == 'arm64'
     endif
 endif
 
-libish_emu = library('ish_emu', emu_src, include_directories: includes)
+if get_option('engine') == 'dynarmic'
+    add_languages('cpp', native: false)
+    # GPLv3 and 0BSD (dynarmic) with BSL, MIT and BSD parts: deps/dynarmic/externals
+    dynarmic_src = meson.current_source_dir() / 'deps/dynarmic'
+    dynarmic_out = get_option('dynarmic_build')
+    if not fs.is_dir(dynarmic_out)
+        error('-Dengine=dynarmic needs -Ddynarmic_build=<the folder deps/build-dynarmic.sh built in>')
+    endif
+    dynarmic = declare_dependency(
+        compile_args: ['-I' + dynarmic_src / 'src', '-I' + dynarmic_src / 'externals/mcl/include'],
+        link_args: [dynarmic_out / 'src/dynarmic/libdynarmic.a', dynarmic_out / 'externals/mcl/src/libmcl.a',
+            dynarmic_out / 'externals/fmt/libfmt.a', dynarmic_out / 'externals/zydis/libZydis.a',
+            dynarmic_out / 'externals/zydis/zycore/libZycore.a', '-lstdc++'])
+    dependencies += dynarmic
+    libish_emu = library('ish_emu', emu_src, include_directories: includes, dependencies: dynarmic,
+        override_options: ['cpp_std=c++20'], c_args: ['-mcx16'], cpp_args: ['-mcx16'])
+else
+    libish_emu = library('ish_emu', emu_src, include_directories: includes)
+endif
 
 # The gadgets once more, as copyable templates (ISH_GADGET_TEMPLATES). Nothing
 # references them by name, so they are link_whole'd into ish below.
@@ -1793,7 +1817,7 @@ libfakefs = library('fakefs',
 subdir('deps')
 
 if get_option('kernel') == 'ish'
-    if get_option('engine') != 'asbestos'
+    if get_option('engine') == 'unicorn'
         error('Only asbestos is supported with ish kernel')
     endif
 

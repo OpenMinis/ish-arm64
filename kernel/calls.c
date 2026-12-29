@@ -603,6 +603,18 @@ void handle_interrupt(int interrupt) {
             force_signal(SIGBUS_, (struct siginfo_) {.code = BUS_ADRALN_, .fault.addr = cpu->pc});
             goto gpf_handled;
         }
+#ifdef ENGINE_DYNARMIC
+        // This engine asks the kernel for the page before it gives up (stacks have grown, reservations are
+        // filled, copies made), and reports the instruction, the address and the registers as hardware
+        // does. So this is what Linux would raise a signal for: the guesses below, which map a page or
+        // skip the load, are for an engine that knows less.
+        struct siginfo_ info = {
+            .code = mem_segv_reason(current->mem, cpu->segfault_addr),
+            .fault.addr = cpu->segfault_addr,
+        };
+        force_signal(SIGSEGV_, info);
+        goto gpf_handled;
+#endif
         // Instruction-fetch fault: if the guest PC itself points to
         // unmapped memory, the JIT could not even read an instruction
         // to compile. This leaves segfault_addr stale from an earlier

@@ -10,6 +10,7 @@
 #define FIBER_CACHE_SIZE (1 << 12)  // 4096 entries
 #define FIBER_PAGE_HASH_SIZE (1 << 14)  // ~4-5 blocks per bucket on big programs; invalidation walks a bucket
 
+#ifndef ENGINE_DYNARMIC   // dynarmic/engine.c has its own
 struct asbestos {
     // there is one asbestos per address space
     struct mmu *mmu;
@@ -75,6 +76,7 @@ struct asbestos {
     struct list all_link;
 #endif
 };
+#endif
 
 // this is roughly the average number of instructions in a basic block according to anonymous sources
 // times 4, roughly the average number of gadgets/parameters in an instruction, according to anonymous sources
@@ -182,5 +184,14 @@ void asbestos_mem_drop(void *p);   // at asbestos_free: the chunks take the rest
 void asbestos_invalidate_range(struct asbestos *asbestos, page_t start, page_t end);
 void asbestos_invalidate_page(struct asbestos *asbestos, page_t page);
 void asbestos_invalidate_all(struct asbestos *asbestos);
+
+#ifdef ENGINE_DYNARMIC
+// The mappings of these pages changed; pages 0 means any may have.
+void asbestos_mapping_changed(struct asbestos *asbestos, page_t start, pages_t pages);
+// Pages that held nothing hold something now.
+void asbestos_pages_mapped(struct asbestos *asbestos, page_t start, pages_t pages);
+// Before the whole address space is unmapped for good.
+void asbestos_detach_threads(struct asbestos *asbestos);
+#endif
 
 #endif

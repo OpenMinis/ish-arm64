@@ -149,7 +149,9 @@ void cpu() {
     OFFSET(TLB, tlb, block_cache);      // inline indirect-branch target cache
     OFFSET(TLB, tlb, block_cache_gen);
     OFFSET(MMU, mmu, asbestos);
+#ifndef ENGINE_DYNARMIC
     OFFSET(ASBESTOS, asbestos, invalidate_gen);
+#endif
     MACRO(TLB_BITS);
     OFFSET(TLB_ENTRY, tlb_entry, page);
     OFFSET(TLB_ENTRY, tlb_entry, page_if_writable);

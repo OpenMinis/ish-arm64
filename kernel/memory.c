@@ -31,7 +31,7 @@
 
 // increment the change count
 static void mem_changed(struct mem *mem);
-#if ISH_OPT
+#if ISH_OPT || defined(ENGINE_DYNARMIC)
 static void mem_changed_range(struct mem *mem, page_t start, pages_t pages);
 #else
 #define mem_changed_range(mem, start, pages) mem_changed(mem)
@@ -299,6 +299,7 @@ static bool fm_eager(void) {
 // ARM64: 4-level page table for 48-bit address space
 // ============================================================
 
+#ifndef ENGINE_DYNARMIC
 static void mem_poke_readers(void *arg) {
     struct mmu *mmu = &((struct mem *) arg)->mmu;
     mmu_tlbs_lock(mmu);
@@ -313,6 +314,7 @@ static void mem_poke_readers(void *arg) {
     mmu_tlbs_unlock(mmu);
     // (threads in a hypervisor VM don't hold the lock while the guest runs)
 }
+#endif
 
 void mem_init(struct mem *mem) {
     mem->pgdir = calloc(1, sizeof(struct pt_node));
@@ -367,8 +369,10 @@ void mem_init(struct mem *mem) {
     // so a loop never comes back until something pokes it: Julia's threads
     // spinning on a runtime mutex kept the lock from the mprotect of the
     // thread that held that mutex, and all of them hung for good.
+#ifndef ENGINE_DYNARMIC   // that one looks at lock.writers by itself
     mem->lock.writer_waits = mem_poke_readers;
     mem->lock.writer_waits_arg = mem;
+#endif
 }
 
 int pt_map_lazy(struct mem *mem, page_t start, pages_t pages, unsigned flags) {
@@ -459,6 +463,9 @@ void mem_destroy(struct mem *mem) {
            current ? current->pid : -1, (void *) mem,
            (unsigned long long) MM_OF_MEM(mem)->seq, mem->lock.val, mem->lock.pid);
     write_wrlock(&mem->lock);
+#ifdef ENGINE_DYNARMIC
+    asbestos_detach_threads(mem->mmu.asbestos);
+#endif
     mem_retired_release(mem);
     mem->dying = true;   // asbestos_free() drops every block at once (pt_unmap_always)
 #if ISH_SBA
@@ -1220,6 +1227,9 @@ int pt_map_data(struct mem *mem, page_t start, pages_t pages, struct data *data,
         data->sba = mem->sba;
         sba_open(mem, start, pages);
     }
+#endif
+#ifdef ENGINE_DYNARMIC
+    asbestos_pages_mapped(mem->mmu.asbestos, start, pages);
 #endif
     return 0;
 }
@@ -2674,8 +2684,17 @@ static void mem_changed(struct mem *mem) {
     mem_changed_range(mem, 0, ~(pages_t) 0);
 }
 #else
+#ifdef ENGINE_DYNARMIC
+static void mem_changed(struct mem *mem) {
+    mem_changed_range(mem, 0, 0);   // any of them
+}
+static void mem_changed_range(struct mem *mem, page_t start, pages_t pages) {
+    __atomic_add_fetch(&mem->mmu.changes, 1, __ATOMIC_SEQ_CST);
+    asbestos_mapping_changed(mem->mmu.asbestos, start, pages);
+#else
 static void mem_changed(struct mem *mem) {
     __atomic_add_fetch(&mem->mmu.changes, 1, __ATOMIC_SEQ_CST);
+#endif
     ish_diag_add(DIAG_MEM_CHANGED, 1);   // [FEAT-261027-15]
 #ifdef GUEST_64BIT
     mmu_tlbs_stale(&mem->mmu);
@@ -3291,7 +3310,7 @@ bool mem_find_host_addr(struct mem *mem, uintptr_t host, addr_t *addr) {
 
 size_t real_page_size;
 __attribute__((constructor)) static void get_real_page_size() {
-    real_page_size = sysconf(_SC_PAGESIZE);
+    real_page_size = platform_page_size();
 }
 
 void mem_coredump(struct mem *mem, const char *file) {

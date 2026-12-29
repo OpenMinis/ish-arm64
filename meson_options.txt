@@ -2,7 +2,10 @@ option('log', type: 'string', value: '')
 option('nolog', type: 'string', value: '')
 option('log_handler', type: 'string', value: 'dprintf')
 
-option('engine', type: 'combo', choices: ['asbestos', 'unicorn'], value: 'asbestos')
+option('engine', type: 'combo', choices: ['asbestos', 'unicorn', 'dynarmic'], value: 'asbestos',
+       description: 'dynarmic: ARM64 guest on x86-64 hosts, by translation (needs executable memory)')
+option('dynarmic_build', type: 'string', value: '',
+       description: 'With engine=dynarmic: the build folder of deps/build-dynarmic.sh')
 option('kernel', type: 'combo', choices: ['ish', 'linux'], value: 'ish')
 option('kconfig', type: 'array', value: [])
 
