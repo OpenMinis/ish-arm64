@@ -1,6 +1,5 @@
 #include <stdlib.h>
 #include <string.h>
-#include <signal.h>
 #include <time.h>
 #include "util/timer.h"
 #include "misc.h"
@@ -16,6 +15,7 @@ struct timer *timer_firing(void) {
 // Fill the block before it goes back to malloc: a stale user then reads
 // TIMER_DEAD_MAGIC (or whatever reused the block), never a live-looking timer.
 static void timer_poison_free(struct timer *timer) {
+    cond_destroy(&timer->changed);
     memset(timer, 0xde, sizeof(*timer));
     timer->magic = TIMER_DEAD_MAGIC;
     free(timer);
@@ -30,6 +30,8 @@ struct timer *timer_new(clockid_t clockid, timer_callback_t callback, void *data
     timer->active = false;
     timer->thread_running = false;
     lock_init(&timer->lock);
+    cond_init(&timer->changed);
+    timer->sets = 0;
     timer->dead = false;
     timer->magic = TIMER_LIVE_MAGIC;
     return timer;
@@ -47,7 +49,7 @@ void timer_free(struct timer *timer) {
     timer->active = false;
     if (timer->thread_running) {
         timer->dead = true;
-        pthread_kill(timer->thread, SIGUSR1);
+        notify(&timer->changed);
         unlock(&timer->lock);
     } else {
         unlock(&timer->lock);
@@ -66,25 +68,24 @@ void timer_retarget(struct timer *timer, void *from, void *to) {
 
 static void *timer_thread(void *param) {
     struct timer *timer = param;
-    // Rearming and freeing a timer interrupt its nanosleep with SIGUSR1,
-    // which the creating thread may have had blocked (see task_thread).
-    sigset_t wake;
-    sigemptyset(&wake);
-    sigaddset(&wake, SIGUSR1);
-    pthread_sigmask(SIG_UNBLOCK, &wake, NULL);
     lock(&timer->lock);
     while (true) {
         struct timespec remaining = timespec_subtract(timer->end, timespec_now(timer->clockid));
         while (timer->active && timespec_positive(remaining)) {
-            unlock(&timer->lock);
-            nanosleep(&remaining, NULL);
-            lock(&timer->lock);
+            // Not a sleep that a signal interrupts: one that came just before it was lost, and the timer went by its old time.
+            if (remaining.tv_sec > 24 * 60 * 60)
+                remaining.tv_sec = 24 * 60 * 60;
+            wait_for_ignore_signals(&timer->changed, &timer->lock, &remaining);
             remaining = timespec_subtract(timer->end, timespec_now(timer->clockid));
         }
         if (timer->active) {
+            unsigned sets = timer->sets;
             firing = timer;
             timer->callback(timer->data);
             firing = NULL;
+            // The program may have had its signal and set the timer again while the callback was without the lock.
+            if (timer->sets != sets)
+                continue;
         }
         if (timer->active && timespec_positive(timer->interval)) {
             timer->start = timer->end;
@@ -119,8 +120,9 @@ int timer_set(struct timer *timer, struct timer_spec spec, struct timer_spec *ol
     timer->end = timespec_add(timer->start, spec.value);
     timer->interval = spec.interval;
     timer->active = !timespec_is_zero(spec.value);
+    timer->sets++;
     if (timer->thread_running) {
-        pthread_kill(timer->thread, SIGUSR1);
+        notify(&timer->changed);
     } else if (timer->active) {
         timer->thread_running = true;
         ish_diag_add(DIAG_TIMER_THREADS_LIVE, 1);   // [FIX-261031-04] ended in timer_thread

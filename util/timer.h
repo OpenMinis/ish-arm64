@@ -64,6 +64,7 @@ static inline struct timespec timespec_normalize(struct timespec ts) {
     return ts;
 }
 
+// Called with the timer's lock, which it may let go of for a while.
 typedef void (*timer_callback_t)(void *data);
 struct timer {
     clockid_t clockid;
@@ -77,6 +78,8 @@ struct timer {
     timer_callback_t callback;
     void *data;
     lock_t lock;
+    cond_t changed;     // what the thread waits for: set again, or to go
+    unsigned sets;      // how many times it was set
 
     bool dead; // set by timer_free, the thread will free the timer if this is set when it finishes
     // [INV-261109-03] TIMER_LIVE_MAGIC from timer_new until it is freed; the

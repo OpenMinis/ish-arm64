@@ -831,6 +831,18 @@ else
     echo "failed to build regress_eventfd" >&2
     status=1
 fi
+# setitimer() in the handler, called off, and changed by another thread.
+echo
+echo "########## a timer set again as its signal comes ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_timer_again" tests/regress/regress_timer_again.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_timer_again 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_timer_again"
+else
+    echo "failed to build regress_timer_again" >&2
+    status=1
+fi
 # inotify events for every kind of change, signalfd, and a sigwait loop.
 echo
 echo "########## inotify / signalfd ##########"
