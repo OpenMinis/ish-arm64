@@ -1794,6 +1794,7 @@ if get_option('kernel') == 'ish'
         'kernel/hvf.c',
         'kernel/pmu.c',
         'kernel/user.c',
+        'asbestos/recover.c',
         'kernel/vdso.c', vdso,
         'kernel/task.c',
         'kernel/diag.c',

@@ -5,7 +5,8 @@
 #include <string.h>
 #include "kernel/calls.h"
 #include "fs/fd.h"
-#ifndef _WIN32
+#include "asbestos/recover.h"
+#if !defined(_WIN32) && !defined(PLATFORM_NT)   // a mapped file cannot be cut there
 #include <setjmp.h>
 #include <stdatomic.h>
 #ifndef __APPLE__   // <signal.h> has it there
@@ -18,14 +19,13 @@
 // is a fault like others (mem_page_is_lost). A system call that was given such
 // an address has to say EFAULT, but the access is the host's here, and ended
 // the whole process: write(fd, map, n) after ftruncate(file, 0).
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(PLATFORM_NT)   // a mapped file cannot be cut there
 struct file_copy {
     const char *guest;   // the side that may be gone
     size_t size;
     jmp_buf back;
 };
 static __thread struct file_copy *volatile file_copy;
-static struct sigaction sigbus_before;
 
 // Runs in place of the memcpy, and not in the handler: that has returned, so
 // the signal mask and the alternate stack are as they were.
@@ -35,47 +35,14 @@ static _Noreturn void file_copy_failed(void) {
     _longjmp(copy->back, 1);
 }
 
-static bool go_on_at(void *context, void (*function)(void)) {
-    ucontext_t *uc = context;
-#if defined(__APPLE__) && defined(__aarch64__)
-    uc->uc_mcontext->__ss.__pc = (uintptr_t) function;
-#elif defined(__APPLE__) && defined(__x86_64__)
-    uc->uc_mcontext->__ss.__rsp = ((uc->uc_mcontext->__ss.__rsp - 128) & ~(uint64_t) 15) - 8;
-    uc->uc_mcontext->__ss.__rip = (uintptr_t) function;
-#elif defined(__linux__) && defined(__aarch64__)
-    uc->uc_mcontext.pc = (uintptr_t) function;
-#elif defined(__linux__) && defined(__x86_64__)
-    uc->uc_mcontext.gregs[REG_RSP] = ((uc->uc_mcontext.gregs[REG_RSP] - 128) & ~15ll) - 8;
-    uc->uc_mcontext.gregs[REG_RIP] = (intptr_t) function;
-#else
-    (void) uc, (void) function;
-    return false;
-#endif
-    return true;
-}
-
-static void sigbus(int sig, siginfo_t *info, void *context) {
+bool user_copy_fault(int sig, void *addr, void *context) {
     struct file_copy *copy = file_copy;
-    if (copy != NULL && (uintptr_t) info->si_addr - (uintptr_t) copy->guest < copy->size && go_on_at(context, file_copy_failed))
-        return;
-    // Not ours: whoever was here before (main.c, or the app) knows what to do.
-    if (sigbus_before.sa_flags & SA_SIGINFO) {
-        sigbus_before.sa_sigaction(sig, info, context);
-    } else if (sigbus_before.sa_handler != SIG_DFL && sigbus_before.sa_handler != SIG_IGN) {
-        sigbus_before.sa_handler(sig);
-    } else {
-        signal(sig, SIG_DFL);   // happens again, and ends the process
-    }
+    return sig == SIGBUS && copy != NULL && (uintptr_t) addr - (uintptr_t) copy->guest < copy->size &&
+            fault_go_on_at(context, file_copy_failed);
 }
 
 void user_expect_lost_pages(void) {
-    static atomic_flag done = ATOMIC_FLAG_INIT;
-    if (atomic_flag_test_and_set(&done))
-        return;
-    sigaction(SIGBUS, NULL, &sigbus_before);
-    struct sigaction action = {.sa_sigaction = sigbus, .sa_flags = SA_SIGINFO | SA_ONSTACK};
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGBUS, &action, NULL);
+    cpu_catch_faults(SIGBUS);
 }
 
 // guest is to or from. Nonzero if the page is gone.
@@ -91,12 +58,13 @@ static __attribute__((noinline)) int copy_file_page(void *to, const void *from, 
     return 0;
 }
 #else
+bool user_copy_fault(int UNUSED(sig), void *UNUSED(addr), void *UNUSED(context)) { return false; }
 void user_expect_lost_pages(void) {}
 #endif
 
 // Memory that is no file's cannot be gone: it is copied as it is.
 static inline int copy_page(struct mem *mem, addr_t addr, void *to, const void *from, size_t size, const void *guest) {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(PLATFORM_NT)   // a mapped file cannot be cut there
     struct pt_entry *pt = mem_pt(mem, PAGE(addr));
     if (pt != NULL && pt->data->fd != NULL)
         return copy_file_page(to, from, size, guest);

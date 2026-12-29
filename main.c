@@ -28,6 +28,7 @@
 #include "kernel/task.h"
 #include "emu/cpu.h"
 #include "emu/tlb.h"
+#include "asbestos/recover.h"
 #include "fs/xnet.h"
 #include "fs/netpolicy.h"
 #define ISH_INTERNAL

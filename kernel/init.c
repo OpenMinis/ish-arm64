@@ -8,9 +8,11 @@
 #include "fs/fd.h"
 #include "fs/real.h"
 #include "fs/tty.h"
+#include "kernel/mm.h"
 #include "kernel/calls.h"
 #include "kernel/init.h"
 #include "kernel/ns.h"
+#include "asbestos/recover.h"
 #include "kernel/personality.h"
 #include "platform/platform.h"
 
@@ -33,6 +35,10 @@ static void establish_signal_handlers() {
     sigaddset(&sigact.sa_mask, platform_interrupt_signal());
     sigaction(platform_interrupt_signal(), &sigact, NULL);
     signal(SIGPIPE, SIG_IGN);
+#if defined(GUEST_ARM64) && defined(ENGINE_ASBESTOS)
+    cpu_catch_faults(SIGSEGV);
+    cpu_catch_faults(SIGBUS);
+#endif
 }
 
 // copied from include/asm-generic/resource.h in the kernel

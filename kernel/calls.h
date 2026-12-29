@@ -23,6 +23,8 @@ int must_check user_write_task(struct task *task, addr_t addr, const void *buf, 
 int must_check user_write_task_ptrace(struct task *task, addr_t addr, const void *buf, size_t count);
 // A file is mapped from now on, which may be cut while it is.
 void user_expect_lost_pages(void);
+// Its part of a handler of SIGBUS (asbestos/recover.c).
+bool user_copy_fault(int sig, void *addr, void *context);
 int must_check user_read_string(addr_t addr, char *buf, size_t max);
 int must_check user_write_string(addr_t addr, const char *buf);
 size_t user_span(addr_t addr, size_t count);
