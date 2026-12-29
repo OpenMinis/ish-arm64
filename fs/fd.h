@@ -132,12 +132,12 @@ struct fd {
         struct {
             int num;
         } devpts;
-        struct {
-            struct tmp_dirent *dirent;
-            struct tmp_dirent *dir_pos;
-        } tmpfs;
         void *fs_data;
     };
+
+    // fs/tmp.c: its name there, and where a listing is. (Not with the above: a
+    // device has a name, too.)
+    struct { struct tmp_name *name, *at; } tmpfs;
 
     // fs/inode data
     struct mount *mount;

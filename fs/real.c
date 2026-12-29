@@ -1227,12 +1227,13 @@ static int flock_proxy_dir_use(const char *base) {
     return 1;
 }
 
-static void flock_proxy_dir_init(void) {
+// The first of the host's temporary folders that `suits` is content with.
+static int with_temporary(int (*suits)(const char *base)) {
 #if defined(_WIN32)
     // Windows line: TMPDIR, when there is one, is usually an MSYS path the
     // host can't use, so TEMP and TMP are the candidates here (each verified).
-    if (flock_proxy_dir_use(getenv("TEMP")) || flock_proxy_dir_use(getenv("TMP")))
-        return;
+    if (suits(getenv("TEMP")) || suits(getenv("TMP")))
+        return 1;
 #else
     // Every candidate is verified: TMPDIR may be unset (a process started from a
     // background context gets no environment at all) or may name a directory the
@@ -1240,18 +1241,40 @@ static void flock_proxy_dir_init(void) {
     // ish-flock somewhere iOS refuses to create it. That left every flock()
     // failing with ENOENT, which apk reports as
     // "Unable to lock database: No such file or directory".
-    if (flock_proxy_dir_use(getenv("TMPDIR")))
-        return;
+    if (suits(getenv("TMPDIR")))
+        return 1;
 #endif
 #if defined(__APPLE__)
     char buf[PATH_MAX];
     if (confstr(_CS_DARWIN_USER_TEMP_DIR, buf, sizeof(buf)) > 0
-            && flock_proxy_dir_use(buf))
-        return;
+            && suits(buf))
+        return 1;
 #endif
-    if (flock_proxy_dir_use("/tmp"))
-        return;
-    flock_dir[0] = '\0';
+    if (suits("/tmp"))
+        return 1;
+    return 0;
+}
+
+static void flock_proxy_dir_init(void) {
+    if (!with_temporary(flock_proxy_dir_use))
+        flock_dir[0] = '\0';
+}
+
+static __thread char *temporary_buf;
+static __thread size_t temporary_size;
+static int temporary_use(const char *base) {
+    if (base == NULL || *base == '\0' || strlen(base) >= temporary_size || access(base, W_OK | X_OK) < 0)
+        return 0;
+    strcpy(temporary_buf, base);
+    size_t len = strlen(base);
+    while (len > 1 && temporary_buf[len - 1] == '/')
+        temporary_buf[--len] = '\0';
+    return 1;
+}
+bool realfs_temporary(const char *wanted, char *buf, size_t size) {
+    temporary_buf = buf;
+    temporary_size = size;
+    return temporary_use(wanted) || with_temporary(temporary_use);
 }
 
 // iOS purges an app's temporary directory while the app is running, taking

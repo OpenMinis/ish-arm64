@@ -851,6 +851,19 @@ else
     echo "failed to build regress_tmpfs" >&2
     status=1
 fi
+
+# What a tmpfs can do.
+echo
+echo "########## what a tmpfs can do ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_tmpfs_files" tests/regress/regress_tmpfs_files.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_tmpfs_files 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_tmpfs_files"
+else
+    echo "failed to build regress_tmpfs_files" >&2
+    status=1
+fi
 # IP_RECVERR / IPV6_RECVERR accepted (glibc's resolver over UDP).
 echo
 echo "########## setsockopt IP_RECVERR ##########"

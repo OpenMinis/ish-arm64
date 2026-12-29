@@ -1721,7 +1721,7 @@ static inline int fast_fstat64(struct cpu_state *cpu) {
     // Fast path condition: fd is realfs (not adhoc, not procfs, etc.)
     // An adhoc descriptor (a pipe: its stat is fd->stat, inode included)
     // takes the slow path
-    if (fd->ops != &realfs_fdops || is_adhoc_fd(fd))
+    if (fd->ops != &realfs_fdops || is_adhoc_fd(fd) || fd->mount == NULL || fd->mount->fs->fstat != realfs_fstat)
         return -1;  // Fall back to slow path
 
     // Direct host fstat call (bypass generic layers)
