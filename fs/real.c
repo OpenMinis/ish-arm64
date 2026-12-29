@@ -1226,6 +1226,12 @@ int realfs_mount(struct mount *mount) {
     return 0;
 }
 
+// (fakefs, which mounts by realfs_mount(), too, keeps its folder to the end.)
+static int realfs_umount(struct mount *mount) {
+    close(mount->root_fd);
+    return 0;
+}
+
 int realfs_fsync(struct fd *fd) {
     int err = fsync(fd->real_fd);
     if (err < 0)
@@ -1340,6 +1346,7 @@ int realfs_ioctl(struct fd *fd, int cmd, void *arg) {
 const struct fs_ops realfs = {
     .name = "real", .magic = 0x7265616c,
     .mount = realfs_mount,
+    .umount = realfs_umount,
     .statfs = realfs_statfs,
 
     .open = realfs_open,
