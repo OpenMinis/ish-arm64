@@ -506,7 +506,19 @@ int task_start(struct task *task) {
     static pthread_once_t reaper_once = PTHREAD_ONCE_INIT;
     pthread_once(&reaper_once, reaper_start);
 #endif
+#ifndef _WIN32
+    // Not before task_thread() unblocks it: the handler has thread variables,
+    // and on macOS a thread's first use of one calls malloc(), which the
+    // signal may have interrupted doing the same.
+    sigset_t wake, before;
+    sigemptyset(&wake);
+    sigaddset(&wake, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &wake, &before);
+#endif
     int err = pthread_create(&task->thread, &task_thread_attr, task_thread, task);
+#ifndef _WIN32
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+#endif
     if (err != 0)
         return err == EAGAIN ? _EAGAIN : _ENOMEM;
     return 0;
