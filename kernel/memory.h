@@ -358,6 +358,8 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags);
 int pt_copy_on_write(struct mem *src, struct mem *dst, page_t start, page_t pages);
 
 // Must call with mem read-locked.
+// Whether the page is mapped without any permission.
+bool mem_no_access(struct mem *mem, addr_t addr);
 void *mem_ptr(struct mem *mem, addr_t addr, int type);
 int mem_segv_reason(struct mem *mem, addr_t addr);
 // Whether addr is in a mapping of a file, and behind the file's last page: the

@@ -2972,6 +2972,9 @@ have_entry:
             watch_record_memptr(addr);
         }
     }
+    // The host's page has no permissions either: touching it would end the whole process.
+    if (entry != NULL && !(entry->flags & P_RWX))
+        return NULL;
     if (entry != NULL && (type == MEM_WRITE || type == MEM_WRITE_PTRACE)) {
         // if page is unwritable, well tough luck
         if (type != MEM_WRITE_PTRACE && !(entry->flags & P_WRITE))
@@ -3177,6 +3180,14 @@ static struct mmu_ops mem_mmu_ops = {
     .translate = mem_mmu_translate,
     .translate_write_nofault = mem_mmu_translate_write_nofault,
 };
+
+bool mem_no_access(struct mem *mem, addr_t addr) {
+    read_wrlock(&mem->lock);
+    struct pt_entry *pt = mem_pt(mem, PAGE(addr));
+    bool none = pt != NULL && !(pt->flags & P_RWX);
+    read_wrunlock(&mem->lock);
+    return none;
+}
 
 int mem_segv_reason(struct mem *mem, addr_t addr) {
     struct pt_entry *pt = mem_pt(mem, PAGE(addr));

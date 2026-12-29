@@ -563,6 +563,14 @@ void handle_interrupt(int interrupt) {
                     (unsigned long long)cpu->pc,
                     (unsigned long long)cpu->segfault_addr,
                     cpu->segfault_was_write);
+#if defined(GUEST_ARM64)
+        // A page that is there and may not be touched at all: nothing below has a better idea.
+        if (mem_no_access(current->mem, cpu->segfault_addr)) {
+            struct siginfo_ refused = {.code = SEGV_ACCERR_, .fault.addr = cpu->segfault_addr};
+            deliver_signal(current, SIGSEGV_, refused);
+            goto gpf_handled;
+        }
+#endif
 #ifdef GUEST_ARM64
         if (guest_misaligned) {
             // an atomic across 16 bytes (emu/tlb.c)
