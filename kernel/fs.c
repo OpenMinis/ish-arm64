@@ -1157,6 +1157,10 @@ dword_t sys_flock(fd_t f, dword_t operation) {
     FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
+    // shared, exclusive or none, each with or without waiting; not two, nor nothing
+    dword_t which = operation & ~4;
+    if (which != 1 && which != 2 && which != 8)
+        return _EINVAL;
     // TODO: POSIX doesn't allow flock to fail in this way. The check is here
     // because a segfault is worse.
     if (fd->mount->fs->flock == NULL)
