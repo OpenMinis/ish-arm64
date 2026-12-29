@@ -81,13 +81,74 @@ static void program(void) {
     waitpid(child, &st, 0);
     check("a part of a program that is only zeroes", WIFEXITED(st) && WEXITSTATUS(st) == 9);
 
+    // One that begins between two instructions. More than once: the second
+    // time its translation may be there already.
+    elf.e.e_entry += 2;
+    f = open("/tmp/bad-programs-elf", O_WRONLY | O_TRUNC);
+    write(f, &elf, sizeof(elf));
+    close(f);
+    bad = 0;
+    for (int i = 0; i < 4; i++) {
+        child = fork();
+        if (child == 0) {
+            execl("/tmp/bad-programs-elf", "x", NULL);
+            _exit(1);
+        }
+        waitpid(child, &st, 0);
+        bad += !WIFSIGNALED(st) || WTERMSIG(st) != SIGBUS;
+    }
+    check("a program that begins between two instructions", bad == 0);
     unlink("/tmp/bad-programs-elf");
+#endif
+}
+
+#if defined(__aarch64__)
+static void say_which(int sig) { _exit(100 + sig); }
+// one instruction in a process of its own, with x0 and x1 at `at`: its signal
+static int ends(uint32_t word, void *at) {
+    static uint32_t *m;
+    if (m == NULL)
+        m = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    m[0] = word, m[1] = 0xd65f03c0;
+    __builtin___clear_cache((char *) m, (char *) (m + 2));
+    pid_t child = fork();
+    if (child == 0) {
+        signal(SIGILL, say_which), signal(SIGBUS, say_which), signal(SIGSEGV, say_which);
+        register void *x0 asm("x0") = at;
+        register void *x1 asm("x1") = at;
+        asm volatile("blr %2" : "+r"(x0), "+r"(x1) : "r"(m) : "memory", "x2", "x3", "x4", "x5", "x30", "v0", "v1", "v2");
+        _exit(0);
+    }
+    int st = 0;
+    waitpid(child, &st, 0);
+    return !WIFEXITED(st) ? -1 : WEXITSTATUS(st) > 100 ? WEXITSTATUS(st) - 100 : WEXITSTATUS(st);
+}
+#endif
+static void instructions(void) {
+#if defined(__aarch64__)
+    char *m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint32_t none[] = {
+        0x0a028020, 0x0b028020, 0x0bc20020, 0x0b221420, 0x12400000, 0x9240fc00, 0x32800000, 0x52c00000, 0x13208000, 0x93000000, 0x13828020,   // logic, sums, shifts
+        0x1a020420, 0x1a420000, 0x1a820820, 0x1ac20020, 0x5ac00c20, 0x1b220020, 0x5b020020,                                                     // with carry, choices, products
+        0x0e080420, 0x0e003c20, 0x0e205820 | 1 << 22, 0x0ee28420, 0x0e020820, 0x0f404420 | 1 << 22, 0x2e024020, 0x2e424020, 0x0e420020, 0x1e224020, // vectors
+        0x08217c02, 0x08207c21,                                                                                                                // casp from an odd register
+    };
+    int bad = 0;
+    for (unsigned i = 0; i < sizeof(none) / sizeof(none[0]); i++)
+        if (ends(none[i], m) != SIGILL)
+            printf("%08x: %d\n", none[i], ends(none[i], m)), bad++;
+    check("words that are no instructions", bad == 0);
+    bad = 0;
+    for (int i = 0; i < 4; i++)     // casp w2, w3, w4, w5, [x1]
+        bad += ends(0x08227c24, m + 13) != SIGBUS || ends(0x08227c24, m + 4096 - 4) != SIGBUS || ends(0x08227c24, NULL) != SIGSEGV || ends(0x08227c24, m) != 0;
+    check("casp of words: not aligned, nowhere, and right", bad == 0);
 #endif
 }
 
 int main(void) {
     alarm(60);
     program();
+    instructions();
     printf("%d passed, %d failed\n", passed, failed);
     return failed != 0;
 }

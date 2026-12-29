@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "asbestos/guest-arm64/reserved.h"
 #include "asbestos/gen.h"
 #ifdef ISH_JIT
 #include "asbestos/guest-arm64/jit.h"
@@ -1105,12 +1106,21 @@ int gen_step(struct gen_state *state, struct tlb *tlb) {
     state->orig_ip_extra = 0;
     state->tlb = tlb;
 
+    // (handle_interrupt() sees where it is, and makes it SIGBUS)
+    if (state->ip & 3) {
+        gen_interrupt(state, INT_GPF);
+        return 0;
+    }
     uint32_t insn;
     if (!arm64_read_insn(&state->ip, tlb, &insn)) {
         gen_interrupt(state, INT_GPF);
         return 0;
     }
     state->last_insn = insn;
+    if (arm64_reserved(insn)) {
+        gen_interrupt(state, INT_UNDEFINED);
+        return 0;
+    }
 
 #ifndef DISABLE_DECREF_FUSION
     // Peephole: fuse CPython's inlined Py_DECREF fast path into one gadget.

@@ -590,6 +590,11 @@ void handle_interrupt(int interrupt) {
             deliver_signal(current, SIGBUS_, (struct siginfo_) {.code = BUS_ADRALN_, .fault.addr = cpu->segfault_addr});
             goto gpf_handled;
         }
+        if ((cpu->pc & 3) != 0) {
+            // a jump to where no instruction can begin
+            deliver_signal(current, SIGBUS_, (struct siginfo_) {.code = BUS_ADRALN_, .fault.addr = cpu->pc});
+            goto gpf_handled;
+        }
         // Instruction-fetch fault: if the guest PC itself points to
         // unmapped memory, the JIT could not even read an instruction
         // to compile. This leaves segfault_addr stale from an earlier

@@ -57,6 +57,7 @@ static int fnmatch(const char *p, const char *s, int flags) {
 #include <unistd.h>
 #include "kernel/diag.h"
 #include "util/macopt.h"
+#include "asbestos/guest-arm64/reserved.h"
 #include "asbestos/guest-arm64/jit.h"
 #include "asbestos/guest-arm64/aot.h"
 #include "asbestos/asbestos.h"
@@ -1681,6 +1682,7 @@ static bool emit_simd(struct em *e, uint32_t x) {
     int hm = -1;   // host register for Vm; -1: a two-register form (bits 20:16 are kept)
     bool scalar = (x & 0xDE000000u) == 0x5E000000u;   // 01x1111x: the scalar classes
     if (!scalar && (x & 0x9FF80400u) == 0x0F000400u) {                        // modified immediate (movi/mvni/orr/bic/fmov)
+        if (x & 0x800u) return false;                                          // fmov of halves: not every host has them
         unsigned cmode = (x >> 12) & 15;
         rd_in = (cmode & 1) && cmode < 12;                                     // orr / bic
         if (rd_in) vload(e, V_D, rd);
@@ -2451,6 +2453,8 @@ static bool emit_insn1(struct em *e, uint32_t x, uint64_t pc, unsigned spos, boo
     int wrote = -1;
     e->locked = 0;
     *has_mem = false;
+    if (arm64_reserved(x))      // the second of two that the translator took together
+        return false;
     if (x == NOP || (x & 0xFFFFF01Fu) == 0xD503201Fu)     // hints
         return true;
     if ((x & 0xFFFFF0FFu) == 0xD50330BFu) {                // dmb: same barrier on the host
@@ -6274,6 +6278,10 @@ static inline unsigned stream_bucket(int mod, uint64_t off, addr_t addr) {
 // The module and offset of ip, for a file-backed mapping (anonymous code is
 // its own module at base 0: made and remade too often to keep).
 static bool stream_locate(addr_t ip, int *mod, uint64_t *off, uint64_t *base) {
+    // There are no instructions at an odd address, only the fault. Compared
+    // word by word (stream_verify()) such a page has no end.
+    if (ip & 3)
+        return false;
     *mod = jit_locate(ip, off, base);
     return *mod >= 0 && *base != 0;
 }
