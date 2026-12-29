@@ -394,7 +394,12 @@ static int proc_show_osrelease(struct proc_entry *UNUSED(entry), struct proc_dat
 
 SYSCTL_TEXT(core_pattern, "core")
 SYSCTL_TEXT(dmesg_restrict, "0")
-SYSCTL_TEXT(domainname, "(none)")
+static int proc_show_domainname(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    struct uname uts;
+    do_uname(&uts);
+    proc_printf(buf, "%s\n", uts.domain);
+    return 0;
+}
 SYSCTL_TEXT(kptr_restrict, "1")
 SYSCTL_TEXT(msgmax, "8192")
 SYSCTL_TEXT(msgmnb, "16384")

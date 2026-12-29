@@ -9,6 +9,7 @@
 #include "fs/tty.h"
 #include "kernel/fs.h"
 #include "kernel/vdso.h"
+#include "kernel/ns.h"
 #include "util/sync.h"
 #include "fs/path.h"
 
@@ -647,6 +648,18 @@ struct fd *proc_magic_fd(struct fd *at, const char *path_raw) {
         if (mount->fs == &procfs) {
             mount_release(mount);
             int pid, tid, fd_no, len = 0;
+            char kind[20] = "";
+            if ((sscanf(trimmed, "/%d/ns/%19[a-z_]%n", &pid, kind, &len) == 2 && trimmed[len] == '\0') ||
+                    (sscanf(trimmed, "/%d/task/%d/ns/%19[a-z_]%n", &tid, &pid, kind, &len) == 3 && trimmed[len] == '\0')) {
+                int type = ns_type_by_name(kind);
+                struct task *task = type < 0 ? NULL : proc_get_task(&(struct proc_entry) {.pid = pid});
+                if (task == NULL)
+                    return NULL;
+                struct ns *ns = may_look_into(task) ? ns_of(task, type) : NULL;
+                proc_put_task(task);
+                struct fd *fd = ns != NULL ? ns_open(ns) : NULL;
+                return IS_ERR(fd) ? NULL : fd;
+            }
             if (!(sscanf(trimmed, "/%d/fd/%d%n", &pid, &fd_no, &len) == 2 && trimmed[len] == '\0') &&
                     !(sscanf(trimmed, "/%d/task/%d/fd/%d%n", &pid, &tid, &fd_no, &len) == 3 && trimmed[len] == '\0'))
                 return NULL;
@@ -911,16 +924,28 @@ static int proc_pid_io_show(struct proc_entry *entry, struct proc_data *buf) {
     return 0;
 }
 
-// /proc/<pid>/ns: the one namespace of each kind there is, numbered as Linux
-// numbers the initial ones. Programs compare them between processes (nsenter,
-// podman, systemd-detect-virt) and tell a container by a difference.
+// /proc/<pid>/ns: programs compare them between processes (nsenter, podman,
+// systemd-detect-virt) and tell a container by a difference. Opened they are a
+// file for setns() (proc_magic_fd).
+static int proc_pid_ns_readlink(struct proc_entry *entry, char *buf) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    struct ns *ns = ns_of(task, ns_type_by_name(entry->meta->name));
+    proc_put_task(task);
+    if (ns == NULL)
+        return _ESRCH;
+    sprintf(buf, "%s:[%u]", ns->type->name, ns->number);
+    ns_release(ns);
+    return 0;
+}
+// Of these there is only the one that Linux begins with.
 #define PROC_NS_LINK(file, text) \
     static int proc_pid_ns_##file##_readlink(struct proc_entry *UNUSED(entry), char *buf) { \
         strcpy(buf, text); \
         return 0; \
     }
 PROC_NS_LINK(cgroup, "cgroup:[4026531835]")
-PROC_NS_LINK(ipc, "ipc:[4026531839]")
 PROC_NS_LINK(mnt, "mnt:[4026531841]")
 PROC_NS_LINK(net, "net:[4026531840]")
 PROC_NS_LINK(pid, "pid:[4026531836]")
@@ -928,10 +953,9 @@ PROC_NS_LINK(pid_for_children, "pid:[4026531836]")
 PROC_NS_LINK(time, "time:[4026531834]")
 PROC_NS_LINK(time_for_children, "time:[4026531834]")
 PROC_NS_LINK(user, "user:[4026531837]")
-PROC_NS_LINK(uts, "uts:[4026531838]")
 static struct proc_children proc_pid_ns_children = PROC_CHILDREN({
     {"cgroup", S_IFLNK, .readlink = proc_pid_ns_cgroup_readlink, .inside = true},
-    {"ipc", S_IFLNK, .readlink = proc_pid_ns_ipc_readlink, .inside = true},
+    {"ipc", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
     {"mnt", S_IFLNK, .readlink = proc_pid_ns_mnt_readlink, .inside = true},
     {"net", S_IFLNK, .readlink = proc_pid_ns_net_readlink, .inside = true},
     {"pid", S_IFLNK, .readlink = proc_pid_ns_pid_readlink, .inside = true},
@@ -939,7 +963,7 @@ static struct proc_children proc_pid_ns_children = PROC_CHILDREN({
     {"time", S_IFLNK, .readlink = proc_pid_ns_time_readlink, .inside = true},
     {"time_for_children", S_IFLNK, .readlink = proc_pid_ns_time_for_children_readlink, .inside = true},
     {"user", S_IFLNK, .readlink = proc_pid_ns_user_readlink, .inside = true},
-    {"uts", S_IFLNK, .readlink = proc_pid_ns_uts_readlink, .inside = true},
+    {"uts", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
 });
 
 // Fixed answers: the identity for a user namespace mapping, no cpusets, no

@@ -11,6 +11,7 @@
 #include "fs/path.h"
 #include "util/timer.h"
 #include "kernel/calls.h"
+#include "kernel/ns.h"
 #include "kernel/diag.h"
 #include "kernel/pmu.h"
 #include "kernel/sctimes.h"
@@ -95,15 +96,19 @@ void task_release_files(struct task *task) {
     lock(&task->general_lock);
     struct fdtable *files = task->files;
     struct fs_info *fs = task->fs;
+    struct nsproxy *ns = task->nsproxy;
     bool orphaned = task->files_orphaned;
     task->files = NULL;
     task->fs = NULL;
+    task->nsproxy = NULL;
     task->files_orphaned = false;
     unlock(&task->general_lock);
     if (files != NULL)
         (orphaned ? fdtable_release_orphan : fdtable_release)(files);
     if (fs != NULL)
         fs_info_release(fs);
+    if (ns != NULL)
+        nsproxy_release(ns);
 }
 
 noreturn void do_exit(int status) {

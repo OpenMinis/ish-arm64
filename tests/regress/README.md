@@ -98,6 +98,7 @@ reintroduces one of them fails here instead of in a user's shell.
 | AES, SHA1, SHA2, SHA512 and PMULL | Over pseudo-random registers, against a real ARM64 processor, also with one register in all places. | `regress_crypto.c` |
 | AES, SHA1, SHA2, SHA512 and PMULL | Over pseudo-random registers, against a real ARM64 processor, also with one register in all places, and in the kernel's own C, as on a host without them (`ISH_HOST_CRYPTO=0`). | `regress_crypto.c` |
 | `/proc` directories that shared a table | An entry of `/proc` points to its one parent directory, but `/proc/net` and `/proc/<pid>/net` had the same table of entries (75d52f0b), and so had `/proc/sys/net/ipv6/conf/{all,default,lo}`. Looking into one and then into another was an assertion failure in `proc_lookup`, which ended all of ish: `cat /proc/net/route /proc/self/net/route`, `claude -p` 9 times in 10. A table each now. The test also walks all of `/proc` and `/sys`, so the next shared table fails there. | `regress_proc_tree.c` |
+| Namespaces | `clone()`, `unshare()` and `setns()` with `CLONE_NEWUTS` and `CLONE_NEWIPC`, and the files in `/proc/<pid>/ns`: there were none, and a host name could not be set. | `regress_namespaces.c` |
 
 ## Running
 

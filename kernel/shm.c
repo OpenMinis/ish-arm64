@@ -12,12 +12,15 @@
 // interlock for its data directory (shmget + shmat + IPC_STAT's nattch, then
 // IPC_RMID), before the mmap'ed shared memory it actually works in.
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <assert.h>
 #include "debug.h"
 #include "kernel/calls.h"
+#include "kernel/clone.h"
+#include "kernel/ns.h"
 #include "kernel/errno.h"
 #include "kernel/task.h"
 #include "kernel/mm.h"
@@ -83,9 +86,41 @@ struct shm_seg {
     struct list segs;
 };
 
-static lock_t shm_lock = LOCK_INITIALIZER;
-static struct list shm_segs = LIST_INITIALIZER(shm_segs);
-static int shm_next_id = 1;
+static lock_t shm_lock = LOCK_INITIALIZER;     // of all namespaces
+struct ipc_ns {
+    struct ns ns;
+    struct list segs;
+    int next_id;
+};
+static struct ipc_ns first_ipc = {
+    .ns = {.refcount = 1, .number = 4026531839u, .type = &ipc_ns_type},
+    .segs = LIST_INITIALIZER(first_ipc.segs),
+    .next_id = 1,
+};
+static struct ns *ipc_ns_copy(struct ns *UNUSED(old)) {
+    struct ipc_ns *new = calloc(1, sizeof(*new));
+    if (new == NULL)
+        return NULL;
+    ns_init(&new->ns, &ipc_ns_type);
+    list_init(&new->segs);
+    new->next_id = 1;
+    return &new->ns;
+}
+// The segments go with the namespace; who has one attached keeps the memory.
+static void ipc_ns_free(struct ns *ns) {
+    struct ipc_ns *ipc = (struct ipc_ns *) ns;
+    lock(&shm_lock);
+    struct shm_seg *seg, *tmp;
+    list_for_each_entry_safe(&ipc->segs, seg, tmp, segs) {
+        list_remove(&seg->segs);
+        data_release(seg->data);
+        free(seg);
+    }
+    unlock(&shm_lock);
+    free(ipc);
+}
+const struct ns_type ipc_ns_type = {"ipc", CLONE_NEWIPC_, &first_ipc.ns, ipc_ns_copy, ipc_ns_free};
+#define shm_ns ((struct ipc_ns *) ns_current(NS_IPC))
 
 static uint64_t seg_nattch(struct shm_seg *seg) {
     unsigned refs = atomic_load_explicit(&seg->data->refcount, memory_order_relaxed);
@@ -95,7 +130,7 @@ static uint64_t seg_nattch(struct shm_seg *seg) {
 // Segments marked for deletion with nothing attached go away.
 static void shm_gc(void) {
     struct shm_seg *seg, *tmp;
-    list_for_each_entry_safe(&shm_segs, seg, tmp, segs) {
+    list_for_each_entry_safe(&shm_ns->segs, seg, tmp, segs) {
         if (seg->rmid && atomic_load_explicit(&seg->data->refcount, memory_order_relaxed) == 1) {
             list_remove(&seg->segs);
             data_release(seg->data);   // the last reference: the host memory goes
@@ -106,7 +141,7 @@ static void shm_gc(void) {
 
 static struct shm_seg *shm_find_id(int id) {
     struct shm_seg *seg;
-    list_for_each_entry(&shm_segs, seg, segs)
+    list_for_each_entry(&shm_ns->segs, seg, segs)
         if (seg->id == id)
             return seg;
     return NULL;
@@ -114,7 +149,7 @@ static struct shm_seg *shm_find_id(int id) {
 
 static struct shm_seg *shm_find_key(int key) {
     struct shm_seg *seg;
-    list_for_each_entry(&shm_segs, seg, segs)
+    list_for_each_entry(&shm_ns->segs, seg, segs)
         if (seg->key == key && !seg->rmid)
             return seg;
     return NULL;
@@ -176,9 +211,9 @@ int_t sys_shmget(int_t key, addr_t size, int_t flags) {
         return _ENOMEM;
     }
     data->refcount = 1;   // the segment's own
-    seg->id = shm_next_id++;
-    if (shm_next_id < 0)
-        shm_next_id = 1;
+    seg->id = shm_ns->next_id++;
+    if (shm_ns->next_id < 0)
+        shm_ns->next_id = 1;
     seg->key = key;
     seg->size = size;
     seg->pages = pages;
@@ -188,7 +223,7 @@ int_t sys_shmget(int_t key, addr_t size, int_t flags) {
     seg->mode = (unsigned) flags & 0777;
     seg->cpid = current->pid;
     seg->ctime = time(NULL);
-    list_add(&shm_segs, &seg->segs);
+    list_add(&shm_ns->segs, &seg->segs);
     err = seg->id;
     unlock(&shm_lock);
     return err;
@@ -251,7 +286,7 @@ int_t sys_shmdt(addr_t addr) {
     struct shm_seg *seg = NULL;
     if (pt != NULL && pt->data != NULL && pt->offset == 0) {
         struct shm_seg *s;
-        list_for_each_entry(&shm_segs, s, segs)
+        list_for_each_entry(&shm_ns->segs, s, segs)
             if (s->data == pt->data) {
                 seg = s;
                 break;
@@ -339,6 +374,18 @@ int_t sys_shmctl(int_t id, int_t cmd, addr_t buf) {
 }
 
 #else   // 32-bit guests reach these through ipc(), which does not route here
+
+static struct ns first_ipc = {.refcount = 1, .number = 4026531839u, .type = &ipc_ns_type};
+static struct ns *ipc_ns_copy(struct ns *UNUSED(old)) {
+    struct ns *new = malloc(sizeof(*new));
+    if (new != NULL)
+        ns_init(new, &ipc_ns_type);
+    return new;
+}
+static void ipc_ns_free(struct ns *ns) {
+    free(ns);
+}
+const struct ns_type ipc_ns_type = {"ipc", CLONE_NEWIPC_, &first_ipc, ipc_ns_copy, ipc_ns_free};
 
 int_t sys_shmget(int_t key, addr_t size, int_t flags) { return _ENOSYS; }
 addr_t sys_shmat(int_t id, addr_t addr, int_t flags) { return (addr_t) _ENOSYS; }

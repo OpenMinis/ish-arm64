@@ -321,6 +321,9 @@ struct uname {
 void do_uname(struct uname *uts);
 dword_t sys_uname(addr_t uts_addr);
 dword_t sys_sethostname(addr_t hostname_addr, dword_t hostname_len);
+dword_t sys_setdomainname(addr_t addr, dword_t len);
+dword_t sys_unshare(dword_t flags);
+dword_t sys_setns(fd_t f, dword_t flags);
 
 // sysinfo struct - architecture specific sizes
 #if defined(GUEST_64BIT)

@@ -11,6 +11,8 @@
 #include "kernel/diag.h"
 #include "fs/fd.h"
 #include "kernel/calls.h"
+#include "kernel/clone.h"
+#include "kernel/ns.h"
 #include "fs/tty.h"
 #include "kernel/mm.h"
 #include "kernel/ptrace.h"
@@ -145,31 +147,6 @@ static void fork_rate_wait(struct task *task) {
     atomic_fetch_add(&fork_rate_sleep_ns, (uint64_t) wait_ns);
 }
 
-#define CSIGNAL_ 0x000000ff
-#define CLONE_VM_ 0x00000100
-#define CLONE_FS_ 0x00000200
-#define CLONE_FILES_ 0x00000400
-#define CLONE_SIGHAND_ 0x00000800
-#define CLONE_PTRACE_ 0x00002000
-#define CLONE_VFORK_ 0x00004000
-#define CLONE_PARENT_ 0x00008000
-#define CLONE_THREAD_ 0x00010000
-#define CLONE_NEWNS_ 0x00020000
-#define CLONE_SYSVSEM_ 0x00040000
-#define CLONE_SETTLS_ 0x00080000
-#define CLONE_PARENT_SETTID_ 0x00100000
-#define CLONE_CHILD_CLEARTID_ 0x00200000
-#define CLONE_DETACHED_ 0x00400000
-#define CLONE_UNTRACED_ 0x00800000
-#define CLONE_CHILD_SETTID_ 0x01000000
-#define CLONE_NEWCGROUP_ 0x02000000
-#define CLONE_NEWUTS_ 0x04000000
-#define CLONE_NEWIPC_ 0x08000000
-#define CLONE_NEWUSER_ 0x10000000
-#define CLONE_NEWPID_ 0x20000000
-#define CLONE_NEWNET_ 0x40000000
-#define CLONE_NS_FLAGS (CLONE_NEWNS_|CLONE_NEWCGROUP_|CLONE_NEWUTS_|CLONE_NEWIPC_|CLONE_NEWUSER_|CLONE_NEWPID_|CLONE_NEWNET_)
-#define CLONE_IO_ 0x80000000
 #define IMPLEMENTED_FLAGS (CLONE_VM_|CLONE_FILES_|CLONE_FS_|CLONE_SIGHAND_|CLONE_SYSVSEM_|CLONE_VFORK_|CLONE_THREAD_|\
         CLONE_SETTLS_|CLONE_CHILD_SETTID_|CLONE_PARENT_SETTID_|CLONE_CHILD_CLEARTID_|CLONE_DETACHED_)
 
@@ -218,13 +195,17 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
         task_set_mm(task, mm_copy(mm));
     }
 
+    err = nsproxy_fork(task, flags);
+    if (err < 0)
+        goto fail_free_mem;
+
     if (flags & CLONE_FILES_) {
         task->files->refcount++;
     } else {
         task->files = fdtable_copy(task->files);
         if (IS_ERR(task->files)) {
             err = PTR_ERR(task->files);
-            goto fail_free_mem;
+            goto fail_free_ns;
         }
     }
 
@@ -298,6 +279,8 @@ fail_free_fs:
     fs_info_release(task->fs);
 fail_free_files:
     fdtable_release(task->files);
+fail_free_ns:
+    nsproxy_release(task->nsproxy);
 fail_free_mem:
     mm_release(task->mm);
     return err;
@@ -305,12 +288,8 @@ fail_free_mem:
 
 dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t ctid) {
     STRACE("clone(0x%x, 0x%x, 0x%x, 0x%x, 0x%x)", flags, stack, ptid, tls, ctid);
-    if (flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS) {
-        // No namespaces here: EINVAL is what Linux says when it is built
-        // without them, and sandboxes (bwrap) try one and say so themselves,
-        // so that is not worth a line on the terminal.
-        if (flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS & ~CLONE_NS_FLAGS)
-            FIXME("unimplemented clone flags 0x%x", flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS);
+    if (flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS & ~CLONE_NS_FLAGS) {
+        FIXME("unimplemented clone flags 0x%x", flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS & ~CLONE_NS_FLAGS);
         return _EINVAL;
     }
     if (flags & CLONE_SIGHAND_ && !(flags & CLONE_VM_))

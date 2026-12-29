@@ -10,6 +10,7 @@
 #include "fs/tty.h"
 #include "kernel/calls.h"
 #include "kernel/init.h"
+#include "kernel/ns.h"
 #include "kernel/personality.h"
 
 int mount_root(const struct fs_ops *fs, const char *source) {
@@ -80,6 +81,7 @@ static struct task *construct_task(struct task *parent) {
     task->sighand = sighand_new();
     task->files = fdtable_new(3); // why is there a 3 here
 
+    task->nsproxy = nsproxy_of(parent);
     task->fs = fs_info_new();
     task->fs->umask = 0022;
     // we'll need to have current set to do the open call

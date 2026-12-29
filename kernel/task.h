@@ -48,6 +48,7 @@ struct task {
 
     struct fdtable *files;
     struct fs_info *fs;
+    struct nsproxy *nsproxy; // kernel/ns.h; NULL once it is on its way out
 
     // locked by sighand->lock
     struct sighand *sighand;
