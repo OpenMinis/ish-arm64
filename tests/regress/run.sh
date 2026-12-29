@@ -1320,6 +1320,30 @@ else
     status=1
 fi
 
+# A mounted folder of the host's: links in it do not lead the host out of it.
+echo
+echo "########## inside of a mounted folder ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_realfs_inside" tests/regress/regress_realfs_inside.c; then
+    beside=$(mktemp -d)
+    mkdir -p "$beside/in" "$beside/out/dir"
+    echo outside > "$beside/out/secret"
+    ln -s outside "$beside/out/l"
+    for name in victim mode size time; do echo keep > "$beside/out/$name"; done
+    touch -t 202001010000 "$beside/out/time"
+    # (a link's own time, and that of the last access, may change)
+    listing() { ls -l "$beside/out" | awk 'NR > 1 {print $1, $5, $6, $7, $8, $9, $10, $11}'; }
+    before=$(listing)
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/sh -c "mkdir -p /mnt/in; mount -t real '$beside/in' /mnt/in; exec /tmp/regress_realfs_inside /mnt/in '$beside/out'" 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    [ "$(listing)" = "$before" ] || { echo "FAIL: the folder beside it was changed:"; listing; status=1; }
+    rm -rf "$beside"
+    rm -f "$GUEST_ROOT/tmp/regress_realfs_inside"
+else
+    echo "failed to build regress_realfs_inside" >&2
+    status=1
+fi
+
 echo
 echo "########## cp regressions ##########"
 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/sh /tmp/regress_cp.sh ${FAKEFS_PATH:+"$FAKEFS_PATH"} || status=1

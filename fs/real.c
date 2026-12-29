@@ -23,6 +23,9 @@
 #include <sys/un.h>
 #endif
 #include <sys/statvfs.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <poll.h>
 
 #include "debug.h"
@@ -104,6 +107,162 @@ static int open_flags_fake_from_real(int flags) {
     return fake_flags;
 }
 
+// ==== Inside of the mounted folder ====
+// The walk of a path has gone through all links, as the guest sees them. One
+// that the host still finds on the way was put there since, and could lead to
+// anything on the host: none is followed. Only fakefs has some in its folder
+// that are for the host, to what the app shows there (fakefs_bind_mount()).
+//
+// Not on Windows yet: a folder's descriptor is a path in platform/windows, so
+// what is opened by it goes all the way again.
+#ifdef _WIN32
+#define stays_inside(mount) false
+#else
+#define stays_inside(mount) ((mount)->fs == &realfs)
+#endif
+
+static bool has_steps(struct mount *mount, const char *rel) {
+    return stays_inside(mount) && strchr(rel, '/') != NULL;
+}
+
+#if !defined(O_NOFOLLOW_ANY)
+static int open_step_by_step(int root, const char *rel, int flags, int mode) {
+    int folder = root;
+    const char *slash;
+    while (folder >= 0 && (slash = strchr(rel, '/')) != NULL) {
+        char name[MAX_NAME + 1];
+        size_t len = slash - rel;
+        int next = -1;
+        if (len >= sizeof(name)) {
+            errno = ENAMETOOLONG;
+        } else {
+            memcpy(name, rel, len);
+            name[len] = '\0';
+            next = openat(folder, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        }
+        int err = errno;
+        if (folder != root)
+            close(folder);
+        errno = err;
+        folder = next;
+        rel = slash + 1;
+    }
+    if (folder < 0)
+        return -1;
+    int fd = openat(folder, rel, flags | O_NOFOLLOW, mode);
+    int err = errno;
+    if (folder != root)
+        close(folder);
+    errno = err;
+    return fd;
+}
+#endif
+
+#if defined(O_NOFOLLOW_ANY)
+static int open_no_links(int root, const char *rel, int flags, int mode) {
+    return openat(root, rel, (flags & ~O_NOFOLLOW) | O_NOFOLLOW_ANY, mode);
+}
+#elif defined(__linux__) && !defined(__ANDROID__)
+// (An app on Android is ended for a call that is not on its list.)
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+#define RESOLVE_NO_SYMLINKS_ 4
+static int open_no_links(int root, const char *rel, int flags, int mode) {
+    struct { uint64_t flags, mode, resolve; } how = {.resolve = RESOLVE_NO_SYMLINKS_};
+    // since Linux 5.6, and only where a sandbox lets it through
+    static _Atomic int has_it;
+    if (has_it == 0) {
+        how.flags = O_PATH | O_CLOEXEC;
+        int fd = syscall(SYS_openat2, root, ".", &how, sizeof(how));
+        has_it = fd >= 0 ? 1 : -1;
+        if (fd >= 0)
+            close(fd);
+    }
+    if (has_it < 0)
+        return open_step_by_step(root, rel, flags, mode);
+    how.flags = (unsigned) flags | O_NOFOLLOW;
+    how.mode = flags & O_CREAT ? mode & 07777 : 0;
+    return syscall(SYS_openat2, root, rel, &how, sizeof(how));
+}
+#else
+#define open_no_links open_step_by_step
+#endif
+
+static int host_open(struct mount *mount, const char *path, int flags, int mode) {
+    if (!stays_inside(mount))
+        return openat(mount->root_fd, fix_path(path), flags, mode);
+    return open_no_links(mount->root_fd, fix_path(path), flags, mode);
+}
+
+// The folder that `path` is in, and *name: what it is called there. -1 and
+// errno, or to be given back with folder_done(). What is done with the name
+// must not follow it either: LINK_ITSELF.
+static int folder_of(struct mount *mount, const char *path, const char **name) {
+    const char *rel = *name = fix_path(path);
+    if (!has_steps(mount, rel))
+        return mount->root_fd;
+    char folder[MAX_PATH];
+    const char *slash = strrchr(rel, '/');
+    memcpy(folder, rel, slash - rel);
+    folder[slash - rel] = '\0';
+    *name = slash + 1;
+    return open_no_links(mount->root_fd, folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+}
+static void folder_done(struct mount *mount, int folder) {
+    int err = errno;
+    if (folder >= 0 && folder != mount->root_fd)
+        close(folder);
+    errno = err;
+}
+#define LINK_ITSELF(mount) (stays_inside(mount) ? AT_SYMLINK_NOFOLLOW : 0)
+
+static int host_stat(struct mount *mount, const char *path, struct stat *stat) {
+    const char *name = fix_path(path);
+#if defined(AT_SYMLINK_NOFOLLOW_ANY)
+    static _Atomic bool unknown;    // to an older system
+    if (has_steps(mount, name) && !unknown) {
+        int err = fstatat(mount->root_fd, name, stat, AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY);
+        if (err >= 0 || errno != EINVAL)
+            return err;
+        unknown = true;
+    }
+#endif
+    int folder = folder_of(mount, path, &name);
+    if (folder < 0)
+        return -1;
+    int err = fstatat(folder, name, stat, AT_SYMLINK_NOFOLLOW);
+    folder_done(mount, folder);
+    return err;
+}
+
+static int host_chmod(struct mount *mount, int folder, const char *name, mode_t mode) {
+#if defined(__linux__)
+    // Linux has no chmod() that does not follow a link, but a name for the file
+    // itself, once it is open.
+    if (stays_inside(mount)) {
+        int fd = openat(folder, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0)
+            return -1;
+        struct stat stat;
+        char self[32];
+        snprintf(self, sizeof(self), "/proc/self/fd/%d", fd);
+        int err = fstat(fd, &stat);
+        if (err >= 0 && S_ISLNK(stat.st_mode)) {
+            errno = EOPNOTSUPP;
+            err = -1;
+        }
+        if (err >= 0)
+            err = chmod(self, mode);
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return err;
+    }
+#endif
+    return fchmodat(folder, name, mode, LINK_ITSELF(mount));
+}
+
 // Map well-known /dev paths to device numbers. Returns 0 if not recognized.
 static dev_t_ realfs_devnum_for_path(const char *path) {
     if (strncmp(path, "/dev/", 5) != 0)
@@ -142,15 +301,15 @@ struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mod
     bool sct = sctimes_enabled();
     if (sct)
         sctimes_begin(&sct_m);
-    int fd_no = openat(mount->root_fd, fix_path(path), real_flags, mode);
+    int fd_no = host_open(mount, path, real_flags, mode);
     // ENXIO: a FIFO opened for writing with no reader on the host side (or
     // a device nobody drives, which generic_openat sorts out). With a reader
     // there for as long as it takes, the open goes through; fifo_open then
     // waits for a real one.
     if (fd_no < 0 && errno == ENXIO && nonblock_extra) {
-        int reader = openat(mount->root_fd, fix_path(path), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        int reader = host_open(mount, path, O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
         if (reader >= 0) {
-            fd_no = openat(mount->root_fd, fix_path(path), real_flags, mode);
+            fd_no = host_open(mount, path, real_flags, mode);
             int err = errno;
             close(reader);
             errno = err;
@@ -269,7 +428,7 @@ static void copy_stat(struct statbuf *fake_stat, struct stat *real_stat) {
 
 int realfs_stat(struct mount *mount, const char *path, struct statbuf *fake_stat) {
     struct stat real_stat;
-    if (fstatat(mount->root_fd, fix_path(path), &real_stat, AT_SYMLINK_NOFOLLOW) < 0)
+    if (host_stat(mount, path, &real_stat) < 0)
         return errno_map();
     copy_stat(fake_stat, &real_stat);
     // Override mode/rdev for well-known device paths backed by placeholder files
@@ -756,7 +915,18 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
 }
 
 ssize_t realfs_readlink(struct mount *mount, const char *path, char *buf, size_t bufsize) {
-    ssize_t size = readlinkat(mount->root_fd, fix_path(path), buf, bufsize);
+    const char *name = fix_path(path);
+    if (has_steps(mount, name)) {
+        // The walk of every path asks this about each step, and few are links.
+        struct stat stat;
+        if (host_stat(mount, path, &stat) < 0)
+            return errno_map();
+        if (!S_ISLNK(stat.st_mode))
+            return _EINVAL;
+    }
+    int folder = folder_of(mount, path, &name);
+    ssize_t size = folder < 0 ? -1 : readlinkat(folder, name, buf, bufsize);
+    folder_done(mount, folder);
     if (size < 0)
         return errno_map();
     return size;
@@ -806,14 +976,22 @@ int realfs_getpath(struct fd *fd, char *buf) {
 }
 
 int realfs_link(struct mount *mount, const char *src, const char *dst) {
-    int res = linkat(mount->root_fd, fix_path(src), mount->root_fd, fix_path(dst), 0);
+    const char *src_name, *dst_name;
+    int src_folder = folder_of(mount, src, &src_name);
+    int dst_folder = src_folder < 0 ? -1 : folder_of(mount, dst, &dst_name);
+    int res = dst_folder < 0 ? -1 : linkat(src_folder, src_name, dst_folder, dst_name, 0);
+    folder_done(mount, src_folder);
+    folder_done(mount, dst_folder);
     if (res < 0)
         return errno_map();
     return res;
 }
 
 int realfs_unlink(struct mount *mount, const char *path) {
-    int res = unlinkat(mount->root_fd, fix_path(path), 0);
+    const char *name;
+    int folder = folder_of(mount, path, &name);
+    int res = folder < 0 ? -1 : unlinkat(folder, name, 0);
+    folder_done(mount, folder);
     if (res < 0)
         return errno_map();
     fakefs_record_change(path, FAKEFS_CHANGE_OP_UNLINK);
@@ -821,7 +999,10 @@ int realfs_unlink(struct mount *mount, const char *path) {
 }
 
 int realfs_rmdir(struct mount *mount, const char *path) {
-    int err = unlinkat(mount->root_fd, fix_path(path), AT_REMOVEDIR);
+    const char *name;
+    int folder = folder_of(mount, path, &name);
+    int err = folder < 0 ? -1 : unlinkat(folder, name, AT_REMOVEDIR);
+    folder_done(mount, folder);
     if (err < 0)
         return errno_map();
     fakefs_record_change(path, FAKEFS_CHANGE_OP_UNLINK);
@@ -829,7 +1010,12 @@ int realfs_rmdir(struct mount *mount, const char *path) {
 }
 
 int realfs_rename(struct mount *mount, const char *src, const char *dst) {
-    int err = renameat(mount->root_fd, fix_path(src), mount->root_fd, fix_path(dst));
+    const char *src_name, *dst_name;
+    int src_folder = folder_of(mount, src, &src_name);
+    int dst_folder = src_folder < 0 ? -1 : folder_of(mount, dst, &dst_name);
+    int err = dst_folder < 0 ? -1 : renameat(src_folder, src_name, dst_folder, dst_name);
+    folder_done(mount, src_folder);
+    folder_done(mount, dst_folder);
     if (err < 0)
         return errno_map();
     /* Source is gone, destination appeared. Emit two events; the Swift
@@ -840,7 +1026,10 @@ int realfs_rename(struct mount *mount, const char *src, const char *dst) {
 }
 
 int realfs_symlink(struct mount *mount, const char *target, const char *link) {
-    int err = symlinkat(target, mount->root_fd, fix_path(link));
+    const char *name;
+    int folder = folder_of(mount, link, &name);
+    int err = folder < 0 ? -1 : symlinkat(target, folder, name);
+    folder_done(mount, folder);
     if (err < 0)
         return errno_map();
     return err;
@@ -854,26 +1043,17 @@ int realfs_symlink(struct mount *mount, const char *target, const char *link) {
 // closed leaves the same node. It is bound from inside the parent directory,
 // so only the last component has to fit in sun_path.
 static int realfs_mknod_socket(struct mount *mount, const char *path, mode_t_ mode) {
-    const char *rel = fix_path(path);
-    const char *slash = strrchr(rel, '/');
-    const char *name = slash ? slash + 1 : rel;
+    const char *name;
+    int dir_fd = folder_of(mount, path, &name);
+    if (dir_fd < 0)
+        return errno_map();
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
-    if (strlen(name) >= sizeof(addr.sun_path))
+    if (strlen(name) >= sizeof(addr.sun_path)) {
+        folder_done(mount, dir_fd);
         return _ENAMETOOLONG;
+    }
     strcpy(addr.sun_path, name);
 
-    int dir_fd = mount->root_fd;
-    if (slash != NULL) {
-        char dir[MAX_PATH];
-        size_t dir_len = (size_t) (slash - rel);
-        if (dir_len >= sizeof(dir))
-            return _ENAMETOOLONG;
-        memcpy(dir, rel, dir_len);
-        dir[dir_len] = '\0';
-        dir_fd = openat(mount->root_fd, dir_len ? dir : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dir_fd < 0)
-            return errno_map();
-    }
     int sock = host_socket(AF_UNIX, SOCK_STREAM, 0);
     int err = 0;
     if (sock < 0) {
@@ -886,9 +1066,8 @@ static int realfs_mknod_socket(struct mount *mount, const char *path, mode_t_ mo
         close(sock);
     }
     if (err == 0)
-        fchmodat(dir_fd, name, mode & 07777 & ~S_IFMT, 0);
-    if (dir_fd != mount->root_fd)
-        close(dir_fd);
+        host_chmod(mount, dir_fd, name, mode & 07777 & ~S_IFMT);
+    folder_done(mount, dir_fd);
     return err;
 }
 #endif
@@ -900,11 +1079,16 @@ int realfs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev_t_ UNU
         return realfs_mknod_socket(mount, path, mode);
 #endif
     if (S_ISFIFO(mode)) {
-        lock_fchdir(mount->root_fd);
-        err = mkfifo(fix_path(path), mode & ~S_IFMT);
+        const char *name;
+        int folder = folder_of(mount, path, &name);
+        if (folder < 0)
+            return errno_map();
+        lock_fchdir(folder);
+        err = mkfifo(name, mode & ~S_IFMT);
         unlock_fchdir();
+        folder_done(mount, folder);
     } else if (S_ISREG(mode)) {
-        err = openat(mount->root_fd, fix_path(path), O_CREAT|O_EXCL|O_RDONLY|O_CLOEXEC, mode & ~S_IFMT);
+        err = host_open(mount, path, O_CREAT|O_EXCL|O_RDONLY|O_CLOEXEC, mode & ~S_IFMT);
         if (err >= 0)
             err = close(err);
     } else {
@@ -916,7 +1100,7 @@ int realfs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev_t_ UNU
 }
 
 int realfs_truncate(struct mount *mount, const char *path, off_t_ size) {
-    int fd = openat(mount->root_fd, fix_path(path), O_RDWR | O_CLOEXEC);
+    int fd = host_open(mount, path, O_RDWR | O_CLOEXEC, 0);
     if (fd < 0)
         return errno_map();
     int err = 0;
@@ -929,28 +1113,29 @@ int realfs_truncate(struct mount *mount, const char *path, off_t_ size) {
 }
 
 int realfs_setattr(struct mount *mount, const char *path, struct attr attr) {
-    path = fix_path(path);
-    int root = mount->root_fd;
-    int err;
+    if (attr.type == attr_size)
+        return realfs_truncate(mount, path, attr.size);
+    const char *name;
+    int folder = folder_of(mount, path, &name);
+    if (folder < 0)
+        return errno_map();
+    int err = -1;
     switch (attr.type) {
         case attr_uid:
-            err = fchownat(root, path, attr.uid, -1, 0);
-            if (err < 0 && errno == EPERM)
-                return 0; // silently ignore, we're not root on host
+            err = fchownat(folder, name, attr.uid, -1, LINK_ITSELF(mount));
             break;
         case attr_gid:
-            err = fchownat(root, path, attr.gid, -1, 0);
-            if (err < 0 && errno == EPERM)
-                return 0;
+            err = fchownat(folder, name, attr.gid, -1, LINK_ITSELF(mount));
             break;
         case attr_mode:
-            err = fchmodat(root, path, attr.mode, 0);
+            err = host_chmod(mount, folder, name, attr.mode);
             break;
-        case attr_size:
-            return realfs_truncate(mount, path, attr.size);
         default:
             TODO("other attrs");
     }
+    folder_done(mount, folder);
+    if (err < 0 && errno == EPERM && attr.type != attr_mode)
+        return 0;   // silently ignore, we're not root on host
     if (err < 0)
         return errno_map();
     return err;
@@ -986,7 +1171,10 @@ int realfs_fsetattr(struct fd *fd, struct attr attr) {
 int realfs_utime(struct mount *mount, const char *path, struct timespec atime, struct timespec mtime) {
     struct timespec times[2] = {atime, mtime};
     // (the path is resolved: a symlink there is meant itself)
-    int err = utimensat(mount->root_fd, fix_path(path), times, AT_SYMLINK_NOFOLLOW);
+    const char *name;
+    int folder = folder_of(mount, path, &name);
+    int err = folder < 0 ? -1 : utimensat(folder, name, times, AT_SYMLINK_NOFOLLOW);
+    folder_done(mount, folder);
     if (err < 0)
         return errno_map();
     return 0;
@@ -999,7 +1187,10 @@ int realfs_futime(struct fd *fd, struct timespec atime, struct timespec mtime) {
 }
 
 int realfs_mkdir(struct mount *mount, const char *path, mode_t_ mode) {
-    int err = mkdirat(mount->root_fd, fix_path(path), mode);
+    const char *name;
+    int folder = folder_of(mount, path, &name);
+    int err = folder < 0 ? -1 : mkdirat(folder, name, mode);
+    folder_done(mount, folder);
     if (err < 0)
         return errno_map();
     return 0;
