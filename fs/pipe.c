@@ -50,10 +50,6 @@ int_t sys_pipe2(addr_t pipe_addr, int_t flags) {
     err = fp[1] = pipe_f_create(p[1], flags, inode);
     if (fp[1] < 0)
         goto close_fake_0;
-    // Both ends are one pipe.
-    struct fd *ends[2] = {f_get(fp[0]), f_get(fp[1])};
-    if (ends[0] != NULL && ends[1] != NULL)
-        ends[1]->stat.inode = ends[0]->stat.inode;
 
     err = _EFAULT;
     if (user_put(pipe_addr, fp))

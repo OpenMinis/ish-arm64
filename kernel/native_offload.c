@@ -482,7 +482,8 @@ static const char *get_guest_cwd(void) {
     if (!current->fs || !current->fs->pwd)
         return NULL;
     static char guest_cwd[MAX_PATH];
-    int err = current->fs->pwd->mount->fs->getpath(current->fs->pwd, guest_cwd);
+    FD_HELD pwd = fs_pwd(current->fs);
+    int err = pwd->mount->fs->getpath(pwd, guest_cwd);
     if (err < 0) return NULL;
     return guest_cwd;
 }
@@ -533,7 +534,8 @@ static char *get_host_cwd(void) {
     if (!current->fs || !current->fs->pwd)
         return NULL;
     char guest_cwd[MAX_PATH];
-    int err = current->fs->pwd->mount->fs->getpath(current->fs->pwd, guest_cwd);
+    FD_HELD pwd = fs_pwd(current->fs);
+    int err = pwd->mount->fs->getpath(pwd, guest_cwd);
     if (err < 0) return NULL;
 
     char *host_cwd = malloc(PATH_MAX);

@@ -938,7 +938,7 @@ dword_t sys_execveat(fd_t at_f, addr_t filename_addr, addr_t argv_addr, addr_t e
     if (name[0] == '/' || (at_f == AT_FDCWD_ && name[0] != '\0'))
         return do_execve_user(name, argv_addr, envp_addr);
 
-    struct fd *at = at_f == AT_FDCWD_ ? current->fs->pwd : f_get(at_f);
+    FD_HELD at = at_f == AT_FDCWD_ ? fs_pwd(current->fs) : f_get_retained(at_f);
     if (at == NULL)
         return _EBADF;
     if (at->mount == NULL)

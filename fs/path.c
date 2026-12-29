@@ -459,6 +459,8 @@ int path_normalize(struct fd *at, const char *path, char *out, int flags) {
     if (strcmp(path, "") == 0)
         return _ENOENT;
 
+    // held: another thread may change them meanwhile (there is no root yet when it is opened)
+    FD_HELD own = NULL;
     // start with root or cwd, depending on whether it starts with a slash
     char root_buf[MAX_PATH];
     const char *root = NULL;
@@ -469,9 +471,13 @@ int path_normalize(struct fd *at, const char *path, char *out, int flags) {
         root = root_buf;
     lock(&current->fs->lock);
     if (path[0] == '/')
-        at = current->fs->root;
+        own = current->fs->root;
     else if (at == AT_PWD)
-        at = current->fs->pwd;
+        own = current->fs->pwd;
+    if (own != NULL)
+        fd_retain(own);
+    if (path[0] == '/' || at == AT_PWD)
+        at = own;
     unlock(&current->fs->lock);
 
     char at_path[MAX_PATH];

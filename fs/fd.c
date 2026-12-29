@@ -186,13 +186,6 @@ struct fd *f_get(fd_t f) {
     return fd;
 }
 
-// For reading, writing and the like: an O_PATH descriptor is a name, no open
-// file, and EBADF to them.
-struct fd *f_get_io(fd_t f) {
-    struct fd *fd = f_get(f);
-    return fd != NULL && fd->flags & O_PATH_ ? NULL : fd;
-}
-
 // [T-ish-poll-member-race] f_get() plus a reference taken while files->lock
 // is still held, so a concurrent close() of the number cannot free the fd
 // while the caller uses it. Release with fd_close().
@@ -205,6 +198,8 @@ struct fd *f_get_retained(fd_t f) {
     return fd;
 }
 
+// For reading, writing and the like: an O_PATH descriptor is a name, no open
+// file, and EBADF to them.
 struct fd *f_get_io_retained(fd_t f) {
     lock(&current->files->lock);
     struct fd *fd = fdtable_get(current->files, f);

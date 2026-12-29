@@ -23,6 +23,8 @@ struct fs_info *fs_info_new(void);
 struct fs_info *fs_info_copy(struct fs_info *fs);
 void fs_info_release(struct fs_info *fs);
 
+// The working directory, held: another thread may change it meanwhile.
+struct fd *fs_pwd(struct fs_info *fs);
 void fs_chdir(struct fs_info *fs, struct fd *pwd);
 // The root as a path from the real one: "/", unless there was a chroot().
 int fs_root_path(struct fs_info *fs, char *buf);

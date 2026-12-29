@@ -293,13 +293,12 @@ struct fd *fdtable_get(struct fdtable *table, fd_t f);
 
 struct fd *f_get(fd_t f);
 bool fd_is_eventfd(struct fd *fd);   // kernel/eventfd.c
-struct fd *f_get_io(fd_t f);
 struct fd *f_get_io_retained(fd_t f);  // for FD_HELD
 struct fd *f_get_retained(fd_t f);
 // A variable that holds such a reference until the function is left. For every call that may wait: another thread may close
 // the number meanwhile, and the call goes on with what it has, as in Linux.
 static inline void fd_put_held(struct fd **fd) {
-    if (*fd != NULL)
+    if (*fd != NULL && *fd != (struct fd *) -2)     // (AT_PWD, which is none)
         fd_close(*fd);
 }
 #define FD_HELD __attribute__((cleanup(fd_put_held))) struct fd *

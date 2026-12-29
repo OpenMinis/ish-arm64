@@ -14,12 +14,21 @@ struct fs_info *fs_info_new() {
     return fs;
 }
 
+struct fd *fs_pwd(struct fs_info *fs) {
+    lock(&fs->lock);
+    struct fd *pwd = fd_retain(fs->pwd);
+    unlock(&fs->lock);
+    return pwd;
+}
+
 struct fs_info *fs_info_copy(struct fs_info *fs) {
     struct fs_info *new_fs = fs_info_new();
+    lock(&fs->lock);
     new_fs->umask = fs->umask;
     new_fs->chrooted = fs->chrooted;
     new_fs->pwd = fd_retain(fs->pwd);
     new_fs->root = fd_retain(fs->root);
+    unlock(&fs->lock);
     return new_fs;
 }
 
