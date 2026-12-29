@@ -964,6 +964,7 @@ void signal_delivery_stop(int sig, struct siginfo_ *info) {
         unlock(&current->sighand->lock);
         if (got_sigkill) {
             STRACE("%d received a SIGKILL in signal delivery stop\n", current->pid);
+            current->ptrace.stopped = false;    // who asks after it now finds nobody
             unlock(&current->ptrace.lock);
             do_exit_group(SIGKILL_);
         }

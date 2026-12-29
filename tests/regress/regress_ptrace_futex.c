@@ -91,10 +91,47 @@ static void futexes(void) {
         pthread_join(t[i], NULL);
 }
 
+static void *ends_at_once(void *arg) { return arg; }
+static void tracing(void) {
+    // a child that is asked for what is not there goes on as before
+    pid_t child = fork();
+    if (child == 0) {
+        ptrace(PTRACE_TRACEME, 0, 0, 0);
+        raise(SIGUSR1);
+        _exit(3);
+    }
+    int st = -1, stopped = waitpid(child, &st, 0) == child && WIFSTOPPED(st);
+    long none = 1;
+    int bad = 0;
+    bad += CALL(SYS_ptrace, PTRACE_PEEKUSER, child, 3, none) != -1;
+    bad += CALL(SYS_ptrace, PTRACE_GETSIGINFO, child, 0, none) != -1;
+    bad += CALL(SYS_ptrace, 13, child, 0, none) != -1;      // PTRACE_SETREGS where there is one
+    bad += CALL(SYS_ptrace, 15, child, 0, none) != -1;      // PTRACE_SETFPREGS
+    CALL(SYS_ptrace, PTRACE_CONT, child, 0, 0);
+    int ended = r == 0 && waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 3;
+    check("a traced child after four bad questions", stopped && bad == 0 && ended);
+    // threads end while this one looks for a child it does not have
+    pthread_attr_t alone;
+    pthread_attr_init(&alone);
+    pthread_attr_setdetachstate(&alone, PTHREAD_CREATE_DETACHED);
+    struct timespec from, now;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    do {
+        pthread_t t;
+        for (int i = 0; i < 4; i++)
+            pthread_create(&t, &alone, ends_at_once, NULL);
+        for (int i = 0; i < 300; i++)
+            bad += !FAILS(ESRCH, SYS_ptrace, PTRACE_CONT, 1 << 20, 0, 0) && errno != EPERM;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    } while (now.tv_sec - from.tv_sec < 4);
+    check("ptrace() of nobody while threads end", bad == 0);
+}
+
 int main(void) {
     alarm(60);
     traced_thread();
     futexes();
+    tracing();
     printf("%d passed, %d failed\n", passed, failed);
     return failed != 0;
 }
