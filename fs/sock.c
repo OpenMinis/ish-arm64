@@ -1841,6 +1841,10 @@ static int sock_bind_to_device(struct fd *sock, const char *value, dword_t value
         err = setsockopt(sock->real_fd, IPPROTO_IPV6, IPV6_BOUND_IF, &index, sizeof(index));
 #else
     int err = setsockopt(sock->real_fd, SOL_SOCKET, SO_BINDTODEVICE, name, strlen(name));
+    // Who is not root may bind a socket that is not bound yet, but not unbind one.
+    // That it was not bound is all most callers mean.
+    if (err < 0 && errno == EPERM && name[0] == '\0')
+        err = 0;
 #endif
     if (err < 0)
         return errno_map();
