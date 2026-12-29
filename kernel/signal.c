@@ -11,6 +11,7 @@
 #include "kernel/diag.h"
 #include "emu/interrupt.h"
 #include "kernel/hvf.h"
+#include "kernel/ns.h"
 
 #if is_gcc(9)
 #pragma GCC diagnostic ignored "-Waddress-of-packed-member"
@@ -233,6 +234,17 @@ void send_signal(struct task *task, int sig, struct siginfo_ info) {
                 (unsigned long long)task->cpu.regs[30],
                 (unsigned long long)task->cpu.segfault_addr);
 #endif
+
+    // Who runs a pid namespace gets from inside only what it has a handler for,
+    // and from outside SIGKILL and SIGSTOP, too.
+    if (pid_ns_is_init(task) && !sigset_has(task->blocked, sig)) {
+        bool inside = current != NULL && current->pid_ns != NULL && pid_ns_is_in(current->pid_ns, task->pid_ns);
+        struct sighand *handlers = task->sighand;
+        if ((inside || (sig != SIGKILL_ && sig != SIGSTOP_)) && (handlers == NULL || handlers->action[sig].handler == SIG_DFL_))
+            return;
+    }
+    if (info.code == SI_USER_ || info.code == SI_TKILL_ || (sig == SIGCHLD_ && info.code > 0))
+        info.kill.pid = pid_nr_in(task->pid_ns, info.kill.pid);
 
     // Native offload: forward signal to the host native process
     if (native_offload_forward_signal(task, sig))
@@ -730,11 +742,22 @@ static void setup_frame_x86_64(struct sigaction_ *action, struct siginfo_ *info,
 }
 #endif
 
+// One that was blocked as it came (see send_signal): number 1 of a pid namespace
+// is ended by what it has no handler for only if it did it itself, a fault.
+static bool spares_init(struct siginfo_ *info) {
+    if (!pid_ns_is_init(current) || info->sig == SIGKILL_ || info->sig == SIGSTOP_)
+        return false;
+    bool fault = info->sig == SIGSEGV_ || info->sig == SIGBUS_ || info->sig == SIGILL_ || info->sig == SIGFPE_ || info->sig == SIGTRAP_;
+    return !(fault && info->code > 0);
+}
+
 static void receive_signal(struct sighand *sighand, struct siginfo_ *info, sigset_t_ *mask) {
     int sig = info->sig;
     STRACE("%d receiving signal %d\n", current->pid, sig);
 
     int action_type = signal_action(sighand, sig);
+    if ((action_type == SIGNAL_KILL || action_type == SIGNAL_STOP) && spares_init(info))
+        return;
     switch (action_type) {
         case SIGNAL_IGNORE:
             return;
@@ -1656,7 +1679,7 @@ static int kill_everything(dword_t sig) {
     int err = _EPERM;
     for (int i = 2; i < MAX_PID; i++) {
         struct task *task = pid_get_task(i);
-        if (task == NULL || task == current || !task_is_leader(task))
+        if (task == NULL || task == current || !task_is_leader(task) || pid_nr(i) <= 1)
             continue;
         int kill_err = kill_process(task, sig);
         if (err == _EPERM)
@@ -1669,11 +1692,19 @@ static int do_kill(pid_t_ pid, dword_t sig, pid_t_ tgid, bool thread) {
     STRACE("kill(%d, %d)", pid, sig);
     if (sig >= NUM_SIGS)
         return _EINVAL;
-    if (pid == 0)
-        pid = -current->group->pgid;
-
     int err;
     lock(&pids_lock);
+    // by the numbers of the first namespace from here on
+    if (pid == 0)
+        pid = -current->group->pgid;
+    else if (pid != -1)
+        pid = pid > 0 ? (pid_t_) pid_from(pid) : -(pid_t_) pid_from(-pid);
+    if (tgid != 0)
+        tgid = pid_from(tgid);
+    if (pid == 0) {
+        unlock(&pids_lock);
+        return _ESRCH;
+    }
 
     if (pid == -1) {
         err = kill_everything(sig);

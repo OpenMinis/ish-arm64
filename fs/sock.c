@@ -17,6 +17,7 @@
 #include <sys/ioctl.h>
 #endif
 #include "kernel/calls.h"
+#include "kernel/ns.h"
 #include "fs/fd.h"
 #include "fs/inode.h"
 #include "fs/path.h"
@@ -2041,6 +2042,7 @@ int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
             cred->uid = cred->gid = -1;
         } else {
             *cred = sock->socket.unix_peer->socket.unix_cred;
+            cred->pid = pid_nr(cred->pid);
         }
         unlock(&peer_lock);
     } else if (level == SOL_SOCKET_ && (option == 20 || option == 21 || option == SO_RCVTIMEO_ || option == SO_SNDTIMEO_)) {
@@ -2367,6 +2369,7 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
                 if (cmsg->len != sizeof(struct cmsghdr_) + sizeof(struct ucred_))
                     goto out_free_iov;
                 memcpy(&cred, cmsg->data, sizeof(cred));
+                cred.pid = pid_from(cred.pid);
                 err = _EPERM;
                 if (current->euid != 0 && (cred.pid != current->tgid ||
                         (cred.uid != current->uid && cred.uid != current->euid && cred.uid != current->suid) ||
@@ -2781,6 +2784,7 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
             c->len = sizeof(cred_msg);
             c->level = SOL_SOCKET_;
             c->type = SCM_CREDENTIALS_;
+            cred.pid = pid_nr(cred.pid);
             memcpy(c->data, &cred, sizeof(cred));
             if (have_buf && guest_controllen >= sizeof(cred_msg)) {
                 if (user_write(msg_fake.msg_control, cred_msg, sizeof(cred_msg))) {

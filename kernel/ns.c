@@ -14,6 +14,7 @@ const struct ns_type *const ns_types[NS_COUNT] = {
     [NS_UTS] = &uts_ns_type,
     [NS_IPC] = &ipc_ns_type,
     [NS_MNT] = &mnt_ns_type,
+    [NS_PID] = &pid_ns_type,
 };
 
 int ns_type_by_name(const char *name) {
@@ -105,6 +106,8 @@ struct ns *ns_current(int type) {
 }
 
 struct ns *ns_of(struct task *task, int type) {
+    if (type == NS_PID)     // not the one for its children
+        return ns_retain(task->pid_ns != NULL ? &task->pid_ns->ns : pid_ns_type.first);
     lock(&task->general_lock);
     struct ns *ns = task->nsproxy != NULL ? ns_retain(task->nsproxy->ns[type]) : NULL;
     unlock(&task->general_lock);
@@ -139,7 +142,7 @@ int nsproxy_fork(struct task *task, dword_t flags) {
         return err;
     struct nsproxy *set = nsproxy_with(task->nsproxy, flags, NULL);
     if (set == NULL)
-        return _ENOMEM;
+        return flags & CLONE_NEWPID_ && ((struct pid_ns *) task->nsproxy->ns[NS_PID])->level + 1 == PID_NS_LEVELS ? _ENOSPC : _ENOMEM;
     task->nsproxy = set;
     return 0;
 }
@@ -294,6 +297,9 @@ dword_t sys_setns(fd_t f, dword_t flags) {
         return _EINVAL;
     if (!superuser())
         return _EPERM;
+    // Its children go there: only further in.
+    if (ns->type == &pid_ns_type && !pid_ns_is_in((struct pid_ns *) ns, current->pid_ns != NULL ? current->pid_ns : (struct pid_ns *) pid_ns_type.first))
+        return _EINVAL;
     struct fs_info *fs = current->fs;
     if (ns->type == &mnt_ns_type && fs->refcount != 1)
         return _EINVAL;     // others would be taken along

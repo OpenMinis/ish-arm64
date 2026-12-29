@@ -1,16 +1,15 @@
 #include "util/list.h"
 #include "kernel/calls.h"
 #include "kernel/task.h"
+#include "kernel/ns.h"
 #include "fs/tty.h"
 
 dword_t sys_setpgid(pid_t_ id, pid_t_ pgid) {
     STRACE("setpgid(%d, %d)", id, pgid);
     int err;
-    if (id == 0)
-        id = current->pid;
-    if (pgid == 0)
-        pgid = id;
     lock(&pids_lock);
+    id = id == 0 ? current->pid : (pid_t_) pid_from(id);
+    pgid = pgid == 0 ? id : (pid_t_) pid_from(pgid);
     struct pid *pid = pid_get(id);
     err = _ESRCH;
     if (pid == NULL)
@@ -44,7 +43,9 @@ dword_t sys_setpgid(pid_t_ id, pid_t_ pgid) {
     // TODO cannot set process group of a child that has done exec
 
     if (tgroup->pgid != pgid) {
+        const dword_t old = tgroup->pgid;
         list_remove(&tgroup->pgroup);
+        pid_check(old);
         tgroup->pgid = pgid;
         // the group's list, which is not this process's own when it joins one
         list_add(&pid_get(pgid)->pgroup, &tgroup->pgroup);
@@ -65,12 +66,12 @@ pid_t_ sys_getpgid(pid_t_ pid) {
     lock(&pids_lock);
     struct task *task = current;
     if (pid != 0)
-        task = pid_get_task(pid);
+        task = pid_get_task(pid_from(pid));
     if (!task) {
         unlock(&pids_lock);
         return _ESRCH;
     }
-    pid = task->group->pgid;
+    pid = pid_nr(task->group->pgid);
     unlock(&pids_lock);
     return pid;
 }
@@ -109,6 +110,7 @@ pid_t_ task_setsid(struct task *task) {
         return _EPERM;
     }
 
+    const dword_t old_sid = group->sid, old_pgid = group->pgid;
     task_leave_session(task);
     struct pid *pid = pid_get(task->pid);
     list_add(&pid->session, &group->session);
@@ -117,6 +119,8 @@ pid_t_ task_setsid(struct task *task) {
     list_remove_safe(&group->pgroup);
     list_add(&pid->pgroup, &group->pgroup);
     group->pgid = new_sid;
+    pid_check(old_sid);
+    pid_check(old_pgid);
 
     unlock(&pids_lock);
     return new_sid;
@@ -124,13 +128,15 @@ pid_t_ task_setsid(struct task *task) {
 
 dword_t sys_setsid() {
     STRACE("setsid()");
-    return task_setsid(current);
+    pid_t_ sid = task_setsid(current);
+    return sid < 0 ? sid : (pid_t_) pid_nr(sid);
 }
 
-dword_t sys_getsid() {
-    STRACE("getsid()");
+dword_t sys_getsid(pid_t_ pid) {
+    STRACE("getsid(%d)", pid);
     lock(&pids_lock);
-    pid_t_ sid = current->group->sid;
+    struct task *task = pid == 0 ? current : pid_get_task(pid_from(pid));
+    pid_t_ sid = task == NULL ? _ESRCH : (pid_t_) pid_nr(task->group->sid);
     unlock(&pids_lock);
     return sid;
 }

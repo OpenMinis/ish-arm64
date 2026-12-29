@@ -27,7 +27,8 @@ struct task {
 
     struct tgroup *group; // immutable
     struct list group_links;
-    pid_t_ pid, tgid; // immutable
+    pid_t_ pid, tgid; // immutable; what a guest gets to see is pid_nr() of them (kernel/ns.h)
+    struct pid_ns *pid_ns; // immutable, kept by its struct pid; NULL: the first one
     uid_t_ uid, gid;
     uid_t_ euid, egid;
     uid_t_ suid, sgid;
@@ -339,12 +340,19 @@ struct pid {
     struct task *task;
     struct list session;
     struct list pgroup;
+    // In a pid namespace that is not the first: the innermost, retained, and
+    // the number in it and in each around it, by their level.
+    struct pid_ns *ns;
+#define PID_NS_LEVELS 8
+    dword_t numbers[PID_NS_LEVELS];
 };
 
 // synchronizes obtaining a pointer to a task and freeing that task
 extern lock_t pids_lock;
 // these functions must be called with pids_lock
 struct pid *pid_get(dword_t pid);
+// After a process, or a group or session of its number, is gone: it may be free.
+void pid_check(dword_t id);
 struct task *pid_get_task(dword_t pid);
 struct task *pid_get_task_zombie(dword_t id); // don't return null if the task exists as a zombie
 

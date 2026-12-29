@@ -339,7 +339,7 @@ int_t sys_shmctl(int_t id, int_t cmd, addr_t buf) {
                 },
                 .segsz = seg->size,
                 .atime = seg->atime, .dtime = seg->dtime, .ctime = seg->ctime,
-                .cpid = seg->cpid, .lpid = seg->lpid,
+                .cpid = pid_nr(seg->cpid), .lpid = pid_nr(seg->lpid),
                 .nattch = seg_nattch(seg),
             };
             if (user_put(buf, ds))

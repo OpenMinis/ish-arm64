@@ -230,6 +230,11 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
 
     struct tgroup *old_group = task->group;
     lock(&pids_lock);
+    struct pid_ns *pid_ns = (struct pid_ns *) task->nsproxy->ns[NS_PID];
+    if (pid_ns->level > 0 && (err = pid_ns_join(task, pid_ns)) < 0) {
+        unlock(&pids_lock);
+        goto fail_free_sighand;
+    }
     lock(&old_group->lock);
     if (!(flags & CLONE_THREAD_)) {
         task->group = tgroup_copy(old_group);
@@ -262,11 +267,12 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
     }
 
     err = _EFAULT;
+    pid_t_ in_child = pid_nr_in(task->pid_ns, task->pid), in_parent = pid_nr(task->pid);
     if (flags & CLONE_CHILD_SETTID_)
-        if (user_put_task(task, ctid_addr, task->pid))
+        if (user_put_task(task, ctid_addr, in_child))
             goto fail_free_sighand;
     if (flags & CLONE_PARENT_SETTID_)
-        if (user_put(ptid_addr, task->pid))
+        if (user_put(ptid_addr, in_parent))
             goto fail_free_sighand;
     if (flags & CLONE_CHILD_CLEARTID_)
         task->clear_tid = ctid_addr;
@@ -297,6 +303,9 @@ dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t c
     if (flags & CLONE_SIGHAND_ && !(flags & CLONE_VM_))
         return _EINVAL;
     if (flags & CLONE_THREAD_ && !(flags & CLONE_SIGHAND_))
+        return _EINVAL;
+    // the threads of a process are in one pid namespace
+    if (flags & CLONE_THREAD_ && (flags & CLONE_NEWPID_ || ns_current(NS_PID) != (current->pid_ns != NULL ? &current->pid_ns->ns : pid_ns_type.first)))
         return _EINVAL;
 
     // [fork-guard] Let the host layer decide whether to allow this fork. A
@@ -340,7 +349,7 @@ dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t c
     }
 
     // task might be destroyed by the time we finish, so save the pid
-    pid_t pid = task->pid;
+    pid_t pid = pid_nr(task->pid);
 
     if (current->ptrace.traced) {
         current->ptrace.trap_event = PTRACE_EVENT_FORK_;

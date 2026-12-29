@@ -172,7 +172,7 @@ static int proc_show_loadavg(struct proc_entry *UNUSED(entry), struct proc_data 
     for (int i = 0; i < 3; i++)
         n[i] = (unsigned long) (load[i] * 100 + 0.5);
     proc_printf(buf, "%lu.%02lu %lu.%02lu %lu.%02lu 1/1 %d\n",
-            n[0] / 100, n[0] % 100, n[1] / 100, n[1] % 100, n[2] / 100, n[2] % 100, current->pid);
+            n[0] / 100, n[0] % 100, n[1] / 100, n[1] % 100, n[2] / 100, n[2] % 100, proc_nr(current->pid));
     return 0;
 }
 
@@ -180,7 +180,10 @@ static int proc_readlink_self(struct proc_entry *UNUSED(entry), char *buf) {
     // Linux: the bare pid, no trailing slash. prometheus/procfs
     // (node_exporter) does strconv.Atoi(readlink("/proc/self")) and
     // panicked on "40/".
-    sprintf(buf, "%d", current->pid);
+    if (proc_nr(current->tgid) == 0)
+        return _ENOENT;     // another namespace's /proc
+    // (the first thread may have ended before the others)
+    sprintf(buf, "%d", proc_nr(current->group->leader->exiting ? current->pid : current->tgid));
     return 0;
 }
 
@@ -824,7 +827,9 @@ static int proc_show_vmstat(struct proc_entry *UNUSED(entry), struct proc_data *
 }
 // /proc/thread-self: the calling thread
 static int proc_readlink_thread_self(struct proc_entry *UNUSED(entry), char *buf) {
-    sprintf(buf, "%d/task/%d", current->tgid, current->pid);
+    if (proc_nr(current->tgid) == 0)
+        return _ENOENT;
+    sprintf(buf, "%d/task/%d", proc_nr(current->tgid), proc_nr(current->pid));
     return 0;
 }
 
@@ -893,7 +898,7 @@ static bool proc_root_readdir(struct proc_entry *UNUSED(entry), unsigned long *i
         do {
             pid++;
             task = pid <= MAX_PID ? pid_get_task(pid) : NULL;
-        } while (pid <= MAX_PID && (task == NULL || !task_is_leader(task)));
+        } while (pid <= MAX_PID && (task == NULL || !task_is_leader(task) || proc_nr(pid) == 0));
         unlock(&pids_lock);
         if (pid > MAX_PID)
             return false;
@@ -915,6 +920,7 @@ static bool proc_root_lookup(const char *name, struct proc_entry *next_entry) {
     if (*name != '\0' || pid > MAX_PID)
         return false;
     lock(&pids_lock);
+    pid = pid_from_in(proc_ns, pid);
     bool found = pid_get_task(pid) != NULL;
     unlock(&pids_lock);
     if (found)

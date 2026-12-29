@@ -14,6 +14,7 @@
 #include "kernel/memory.h"
 #include "emu/tlb.h"
 #include "kernel/hvf.h"
+#include "kernel/ns.h"
 
 __thread struct task *current;
 
@@ -31,6 +32,11 @@ struct pid *pid_get(dword_t id) {
     if (pid_empty(pid))
         return NULL;
     return pid;
+}
+
+void pid_check(dword_t id) {
+    if (id <= MAX_PID && pids[id].ns != NULL && pid_empty(&pids[id]))
+        pid_ns_leave(&pids[id]);
 }
 
 struct task *pid_get_task_zombie(dword_t id) {
@@ -76,6 +82,7 @@ struct task *task_create_(struct task *parent) {
     *task = (struct task) {};
     if (parent != NULL)
         *task = *parent;
+    task->pid_ns = NULL;    // (pid_ns_join)
     task->thread_running = false;
     task->io_rchar = task->io_wchar = task->io_syscr = task->io_syscw = 0;
 #ifdef _WIN32
@@ -174,6 +181,9 @@ void task_destroy(struct task *task) {
     cpu_poll_release(&task->cpu);
     list_remove(&task->siblings);
     pid_get(task->pid)->task = NULL;
+    if (task->pid_ns != NULL && task->pid_ns->init == task)
+        task->pid_ns->init = NULL;
+    pid_check(task->pid);
 
     // Flush old deferred frees first — they've had time to quiesce.
     flush_deferred_frees();

@@ -14,7 +14,7 @@
 #include "fs/path.h"
 
 static void proc_pid_getname(struct proc_entry *entry, char *buf) {
-    sprintf(buf, "%d", entry->pid);
+    sprintf(buf, "%d", proc_nr(entry->pid));
 }
 
 static struct task *proc_get_task(struct proc_entry *entry) {
@@ -100,18 +100,18 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     lock(&task->group->lock);
     lock(&task->sighand->lock);
 
-    proc_printf(buf, "%d ", task->pid);
+    proc_printf(buf, "%d ", proc_nr(task->pid));
     proc_printf(buf, "(%.16s) ", task->comm);
     proc_printf(buf, "%c ",
             task->zombie ? 'Z' :
             task->group->stopped ? 'T' :
             'R'); // I have no visibility into sleep state at the moment
-    proc_printf(buf, "%d ", task->parent ? task->parent->pid : 0);
-    proc_printf(buf, "%d ", task->group->pgid);
-    proc_printf(buf, "%d ", task->group->sid);
+    proc_printf(buf, "%d ", task->parent ? proc_nr(task->parent->pid) : 0);
+    proc_printf(buf, "%d ", proc_nr(task->group->pgid));
+    proc_printf(buf, "%d ", proc_nr(task->group->sid));
     struct tty *tty = task->group->tty;
     proc_printf(buf, "%d ", tty ? dev_make(tty->driver->major, tty->num) : 0);
-    proc_printf(buf, "%d ", tty ? tty->fg_group : 0);
+    proc_printf(buf, "%d ", tty ? proc_nr(tty->fg_group) : 0);
     proc_printf(buf, "%u ", 0); // flags
 
     // page faults (no data available)
@@ -207,8 +207,8 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
             task->group->stopped ? "T (stopped)" :
             task->blocking ? "S (sleeping)" : "R (running)");
     proc_printf(buf, "Tgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t%d\n",
-            task->tgid, task->pid, task->parent ? task->parent->tgid : 0,
-            task->ptrace.traced && task->parent ? task->parent->pid : 0);
+            proc_nr(task->tgid), proc_nr(task->pid), task->parent ? proc_nr(task->parent->tgid) : 0,
+            task->ptrace.traced && task->parent ? proc_nr(task->parent->pid) : 0);
     proc_printf(buf, "Uid:\t%u\t%u\t%u\t%u\n", task->uid, task->euid, task->suid, task->euid);
     proc_printf(buf, "Gid:\t%u\t%u\t%u\t%u\n", task->gid, task->egid, task->sgid, task->egid);
     struct fdtable *files = task->files;
@@ -227,6 +227,16 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
                 hwm * kb, n.resident * kb, (n.resident - n.shared) * kb, n.shared * kb);
         proc_printf(buf, "VmData:\t%8lu kB\nVmStk:\t     132 kB\nVmExe:\t       0 kB\nVmLib:\t       0 kB\nVmPTE:\t       0 kB\nVmSwap:\t       0 kB\n",
                 n.resident * kb);
+    }
+    static const char *const ns_lines[] = {"NStgid", "NSpid", "NSpgid", "NSsid"};
+    const dword_t ns_ids[] = {task->tgid, task->pid, task->group->pgid, task->group->sid};
+    for (int i = 0; i < 4; i++) {   // in this /proc's namespace, and in each further in
+        proc_printf(buf, "%s:", ns_lines[i]);
+        struct pid *pid = pid_get(ns_ids[i]);
+        unsigned from = proc_ns != NULL ? proc_ns->level : 0, last = task->pid_ns != NULL ? task->pid_ns->level : 0;
+        for (unsigned level = from; level <= last; level++)
+            proc_printf(buf, "\t%d", level == 0 ? ns_ids[i] : pid != NULL ? pid->numbers[level] : 0);
+        proc_printf(buf, "\n");
     }
     proc_printf(buf, "Threads:\t%lu\n", list_size(&task->group->threads));
     // pending signals / RLIMIT_SIGPENDING: procfs (Rust, procs) takes the
@@ -646,13 +656,14 @@ struct fd *proc_magic_fd(struct fd *at, const char *path_raw) {
         strcpy(trimmed, path);
         struct mount *mount = find_mount_and_trim_path(trimmed);
         if (mount->fs == &procfs) {
+            struct pid_ns *ns_seen = mount->data;
             mount_release(mount);
             int pid, tid, fd_no, len = 0;
             char kind[20] = "";
             if ((sscanf(trimmed, "/%d/ns/%19[a-z_]%n", &pid, kind, &len) == 2 && trimmed[len] == '\0') ||
                     (sscanf(trimmed, "/%d/task/%d/ns/%19[a-z_]%n", &tid, &pid, kind, &len) == 3 && trimmed[len] == '\0')) {
                 int type = ns_type_by_name(kind);
-                struct task *task = type < 0 ? NULL : proc_get_task(&(struct proc_entry) {.pid = pid});
+                struct task *task = type < 0 ? NULL : proc_get_task(&(struct proc_entry) {.pid = pid_from_in(ns_seen, pid)});
                 if (task == NULL)
                     return NULL;
                 struct ns *ns = may_look_into(task) ? ns_of(task, type) : NULL;
@@ -663,7 +674,7 @@ struct fd *proc_magic_fd(struct fd *at, const char *path_raw) {
             if (!(sscanf(trimmed, "/%d/fd/%d%n", &pid, &fd_no, &len) == 2 && trimmed[len] == '\0') &&
                     !(sscanf(trimmed, "/%d/task/%d/fd/%d%n", &pid, &tid, &fd_no, &len) == 3 && trimmed[len] == '\0'))
                 return NULL;
-            struct proc_entry entry = {.pid = pid, .fd = fd_no};
+            struct proc_entry entry = {.pid = pid_from_in(ns_seen, pid), .fd = fd_no};
             struct task *task = proc_get_task(&entry);
             if (task == NULL)
                 return NULL;
@@ -747,6 +758,8 @@ static int proc_pid_fdinfo_show(struct proc_entry *entry, struct proc_data *buf)
     fd->mount->fs->fstat(fd, &stat);
     proc_printf(buf, "pos:\t%lld\nflags:\t0%o\nmnt_id:\t%d\nino:\t%llu\n",
             pos, flags, fd->place != NULL ? fd->place->id : 0, (unsigned long long) stat.inode);
+    if (fd->ops->kind != NULL && strcmp(fd->ops->kind, "pidfd") == 0)
+        proc_printf(buf, "Pid:\t%d\n", proc_nr(fd->pidfd.pid));
     fd_close(fd);
     return 0;
 }
@@ -767,7 +780,7 @@ static int proc_pid_exe_readlink(struct proc_entry *entry, char *buf) {
 }
 
 static void proc_pid_task_getname(struct proc_entry *entry, char *buf) {
-    sprintf(buf, "%d", entry->pid);
+    sprintf(buf, "%d", proc_nr(entry->pid));
 }
 
 static int proc_pid_task_readlink(struct proc_entry *entry, char *buf) {
@@ -947,8 +960,17 @@ static int proc_pid_ns_readlink(struct proc_entry *entry, char *buf) {
     }
 PROC_NS_LINK(cgroup, "cgroup:[4026531835]")
 PROC_NS_LINK(net, "net:[4026531840]")
-PROC_NS_LINK(pid, "pid:[4026531836]")
-PROC_NS_LINK(pid_for_children, "pid:[4026531836]")
+static int proc_pid_ns_pid_for_children_readlink(struct proc_entry *entry, char *buf) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    lock(&task->general_lock);
+    struct ns *ns = task->nsproxy != NULL ? task->nsproxy->ns[NS_PID] : pid_ns_type.first;
+    sprintf(buf, "pid:[%u]", ns->number);
+    unlock(&task->general_lock);
+    proc_put_task(task);
+    return 0;
+}
 PROC_NS_LINK(time, "time:[4026531834]")
 PROC_NS_LINK(time_for_children, "time:[4026531834]")
 PROC_NS_LINK(user, "user:[4026531837]")
@@ -957,7 +979,7 @@ static struct proc_children proc_pid_ns_children = PROC_CHILDREN({
     {"ipc", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
     {"mnt", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
     {"net", S_IFLNK, .readlink = proc_pid_ns_net_readlink, .inside = true},
-    {"pid", S_IFLNK, .readlink = proc_pid_ns_pid_readlink, .inside = true},
+    {"pid", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
     {"pid_for_children", S_IFLNK, .readlink = proc_pid_ns_pid_for_children_readlink, .inside = true},
     {"time", S_IFLNK, .readlink = proc_pid_ns_time_readlink, .inside = true},
     {"time_for_children", S_IFLNK, .readlink = proc_pid_ns_time_for_children_readlink, .inside = true},

@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <string.h>
 #include "kernel/calls.h"
+#include "kernel/ns.h"
 #include "fs/poll.h"
 #include "fs/tty.h"
 #include "fs/devices.h"
@@ -921,6 +922,7 @@ static int tiocspgrp(struct tty *tty, pid_t_ pgid) {
     if (pgid < 0)
         goto out;
     err = _ESRCH;
+    pgid = pid_from(pgid);
     struct pid *pid = pid_get(pgid);
     if (pid == NULL)
         goto out;
@@ -954,7 +956,7 @@ static int tiocgpgrp(struct tty *tty, pid_t_ *fg_group) {
         err = _ENOTTY;
         goto error_no_ctrl_tty;
     }
-    *fg_group = slave->fg_group;
+    *fg_group = pid_nr(slave->fg_group);
     STRACE("tty group = %d\n", slave->fg_group);
 
 error_no_ctrl_tty:
@@ -969,7 +971,7 @@ static int tiocgsid(struct tty *tty, pid_t_ *sid) {
         lock(&slave->lock);
     int err = slave->session == 0 || (tty == slave && !tty_is_current(tty)) ? _ENOTTY : 0;
     if (err == 0)
-        *sid = slave->session;
+        *sid = pid_nr(slave->session);
     if (slave != tty)
         unlock(&slave->lock);
     return err;

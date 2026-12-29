@@ -2,6 +2,7 @@
 #include "kernel/calls.h"
 #include "kernel/fs.h"
 #include "fs/inode.h"
+#include "kernel/ns.h"
 
 static bool file_locks_overlap(struct file_lock *a, struct file_lock *b) {
     return a->end >= b->start && b->end >= a->start;
@@ -189,7 +190,7 @@ static int flock_from_file_lock(struct file_lock *lock, struct flock_ *flock) {
         flock->len = lock->end - lock->start + 1;
     else
         flock->len = 0;
-    flock->pid = lock->pid;
+    flock->pid = pid_nr(lock->pid);
     return 0;
 }
 

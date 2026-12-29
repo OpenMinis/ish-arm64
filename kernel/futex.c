@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include "kernel/calls.h"
+#include "kernel/ns.h"
 #include "util/hostfd.h"
 
 #define FUTEX_WAIT_ 0
@@ -751,7 +752,7 @@ static bool futex_pi_has_waiters(addr_t uaddr) {
 // One attempt to take the lock. 0 if taken, _EAGAIN with *seen set to the
 // word (FUTEX_WAITERS now set in it) if someone else owns it.
 static int futex_pi_try(addr_t uaddr, bool set_waiters, dword_t *seen) {
-    dword_t tid = current->pid & FUTEX_TID_MASK_;
+    dword_t tid = pid_nr(current->pid) & FUTEX_TID_MASK_;
     unsigned stripe = futex_stripe(uaddr);
     futex_slock(stripe);
     read_wrlock(&current->mem->lock);
@@ -825,7 +826,7 @@ static int futex_lock_pi(addr_t uaddr, struct timespec *deadline, bool realtime)
 }
 
 static int futex_unlock_pi(addr_t uaddr) {
-    dword_t tid = current->pid & FUTEX_TID_MASK_;
+    dword_t tid = pid_nr(current->pid) & FUTEX_TID_MASK_;
     unsigned stripe = futex_stripe(uaddr);
     futex_slock(stripe);
     read_wrlock(&current->mem->lock);
@@ -989,7 +990,7 @@ int_t sys_get_robust_list(pid_t_ pid, addr_t robust_list_ptr, addr_t len_ptr) {
     STRACE("get_robust_list(%d, %#x, %#x)", pid, robust_list_ptr, len_ptr);
 
     lock(&pids_lock);
-    struct task *task = pid_get_task(pid);
+    struct task *task = pid == 0 ? current : pid_get_task(pid_from(pid));
     unlock(&pids_lock);
     if (task != current)
         return _EPERM;

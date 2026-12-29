@@ -100,6 +100,7 @@ reintroduces one of them fails here instead of in a user's shell.
 | `/proc` directories that shared a table | An entry of `/proc` points to its one parent directory, but `/proc/net` and `/proc/<pid>/net` had the same table of entries (75d52f0b), and so had `/proc/sys/net/ipv6/conf/{all,default,lo}`. Looking into one and then into another was an assertion failure in `proc_lookup`, which ended all of ish: `cat /proc/net/route /proc/self/net/route`, `claude -p` 9 times in 10. A table each now. The test also walks all of `/proc` and `/sys`, so the next shared table fails there. | `regress_proc_tree.c` |
 | Namespaces | `clone()`, `unshare()` and `setns()` with `CLONE_NEWUTS` and `CLONE_NEWIPC`, and the files in `/proc/<pid>/ns`: there were none, and a host name could not be set. | `regress_namespaces.c` |
 | Mounts by namespace | `CLONE_NEWNS`; `mount()` with `MS_BIND`, `MS_REC`, `MS_MOVE` and `MS_REMOUNT`; `umount2()` of what is in use; `pivot_root()`: there was one list of mounts for all, a read-only one could be written, and `umount()` was for everybody. | `regress_mount_ns.c` |
+| Processes by namespace | `CLONE_NEWPID`: numbers of their own in every call and in `/proc`, number 1 that gets the orphans, and whose end is that of all. | `regress_pid_ns.c` |
 
 ## Running
 

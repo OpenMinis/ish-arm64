@@ -14,6 +14,7 @@
 #include <limits.h>
 #include <string.h>
 #include "kernel/calls.h"
+#include "kernel/ns.h"
 
 static bool resource_valid(int resource) {
     return resource >= 0 && resource < RLIMIT_NLIMITS_;
@@ -145,7 +146,7 @@ dword_t sys_prlimit64(pid_t_ pid, dword_t resource, addr_t new_limit_addr, addr_
     if (new_limit_addr != 0 && user_get(new_limit_addr, new))
         return _EFAULT;
     lock(&pids_lock);
-    struct task *task = pid == 0 ? current : pid_get_task(pid);
+    struct task *task = pid == 0 ? current : pid_get_task(pid_from(pid));
     int err = task == NULL ? _ESRCH : 0;
     if (err == 0 && task->tgid != current->tgid && !superuser() &&
             !(current->uid == task->uid && current->uid == task->euid && current->uid == task->suid &&
@@ -346,7 +347,7 @@ qword_t task_affinity(struct task *task) {
 int_t sys_sched_getaffinity(pid_t_ pid, dword_t cpusetsize, addr_t cpuset_addr) {
     STRACE("sched_getaffinity(%d, %d, %#x)", pid, cpusetsize, cpuset_addr);
     lock(&pids_lock);
-    struct task *task = pid == 0 ? current : pid_get_task(pid);
+    struct task *task = pid == 0 ? current : pid_get_task(pid_from(pid));
     qword_t mask = task != NULL ? task_affinity(task) : 0;
     unlock(&pids_lock);
     if (task == NULL)
@@ -372,7 +373,7 @@ int_t sys_sched_setaffinity(pid_t_ pid, dword_t cpusetsize, addr_t cpuset_addr) 
     if (mask == 0)
         return _EINVAL;
     lock(&pids_lock);
-    struct task *task = pid == 0 ? current : pid_get_task(pid);
+    struct task *task = pid == 0 ? current : pid_get_task(pid_from(pid));
     int err = task == NULL ? _ESRCH : may_change_task(task) ? 0 : _EPERM;
     if (err == 0)
         task->affinity = mask;
@@ -389,7 +390,7 @@ int_t sys_getpriority(int_t which, pid_t_ who) {
     if (which != PRIO_PROCESS_)
         return 20 - current->nice;
     lock(&pids_lock);
-    struct task *task = who == 0 ? current : pid_get_task(who);
+    struct task *task = who == 0 ? current : pid_get_task(pid_from(who));
     int_t res = task != NULL ? 20 - task->nice : _ESRCH;
     unlock(&pids_lock);
     return res;
@@ -400,7 +401,7 @@ int_t sys_setpriority(int_t which, pid_t_ who, int_t prio) {
         return _EINVAL;
     prio = prio < -20 ? -20 : prio > 19 ? 19 : prio;
     lock(&pids_lock);
-    struct task *task = which != PRIO_PROCESS_ || who == 0 ? current : pid_get_task(who);
+    struct task *task = which != PRIO_PROCESS_ || who == 0 ? current : pid_get_task(pid_from(who));
     int err = 0;
     if (task == NULL)
         err = _ESRCH;

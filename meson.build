@@ -1803,6 +1803,7 @@ if get_option('kernel') == 'ish'
         'kernel/shm.c',
         'kernel/uname.c',
         'kernel/ns.c',
+        'kernel/pid_ns.c',
         'kernel/tls.c',
         'kernel/futex.c',
         'kernel/state_dump.c',

@@ -1,6 +1,7 @@
 #include "ptrace.h"
 #include "kernel/calls.h"
 #include "kernel/errno.h"
+#include "kernel/ns.h"
 #include "kernel/signal.h"
 #include "task.h"
 #include <string.h>
@@ -12,7 +13,7 @@ static struct task *find_child(pid_t_ pid) {
     struct task *child = NULL;
     lock(&pids_lock);       // children and threads come and go meanwhile
     list_for_each_entry(&current->children, child, siblings) {
-        if (child->pid == pid) {
+        if (pid_nr(child->pid) == (dword_t) pid) {
             lock(&child->ptrace.lock);
             if (child->ptrace.stopped) {
                 goto found;

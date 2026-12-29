@@ -20,6 +20,7 @@
 #include "kernel/diag.h"
 #include "fs/poll.h"
 #include "kernel/task.h"
+#include "kernel/ns.h"
 
 #define TIMER_ABSTIME_ (1 << 0)
 
@@ -128,9 +129,8 @@ static int cpu_clock_gettime(int_t clock, struct timespec *ts) {
     if ((clock & 7) == 7)
         return _EINVAL; // the fd-based dynamic clocks, which ish has none of
     pid_t_ id = ~(clock >> 3);
-    if (id == 0)
-        id = current->pid;
     lock(&pids_lock);
+    id = id == 0 ? current->pid : (pid_t_) pid_from(id);
     struct task *task = pid_get_task(id);
     int err = _EINVAL;
     if (task != NULL && !task->zombie) {
@@ -712,6 +712,7 @@ int_t sys_timer_create(dword_t clock, addr_t sigevent_addr, addr_t timer_addr) {
 
     if (sigev.method == SIGEV_THREAD_ID_) {
         lock(&pids_lock);
+        sigev.tid = pid_from(sigev.tid);
         if (pid_get_task(sigev.tid) == NULL) {
             // [FIX-261031-04] Used to return with pids_lock held, after which
             // every fork, kill and wait waited for it forever.

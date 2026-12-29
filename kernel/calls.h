@@ -302,7 +302,7 @@ int task_set_thread_area(struct task *task, addr_t u_info);
 int sys_set_thread_area(addr_t u_info);
 int sys_set_tid_address(addr_t blahblahblah);
 dword_t sys_setsid(void);
-dword_t sys_getsid(void);
+dword_t sys_getsid(pid_t_ pid);
 
 int_t sys_sched_yield(void);
 int_t sys_prctl(dword_t option, addr_t arg2, addr_t arg3, addr_t arg4, addr_t arg5);

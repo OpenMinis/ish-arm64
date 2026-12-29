@@ -11,7 +11,7 @@
 struct fd;
 struct task;
 
-enum { NS_UTS, NS_IPC, NS_MNT, NS_COUNT };
+enum { NS_UTS, NS_IPC, NS_MNT, NS_PID, NS_COUNT };
 
 // Every namespace begins with this.
 struct ns {
@@ -73,6 +73,35 @@ struct mnt_ns {
     struct list mounts;     // struct vfsmount, with mounts_lock
 };
 extern const struct ns_type mnt_ns_type;
+// kernel/pid_ns.c. In a set (struct nsproxy) it is the one for new processes;
+// a task's own never changes (task->pid_ns). With pids_lock.
+struct pid;
+struct pid_ns {
+    struct ns ns;
+    struct pid_ns *parent;
+    unsigned level;         // 0: the first one, which needs none of the rest
+    dword_t *ids;           // by number: the one in the first namespace, 0: free
+    dword_t last;
+    struct task *init;      // number 1, which gets the orphans, and whose end is that of all
+    bool dead;              // it is gone: no process begins here anymore
+};
+extern const struct ns_type pid_ns_type;
+// The number of process, group or session `id` in the caller's namespace, or in
+// ns; 0: it is not in there.
+dword_t pid_nr(dword_t id);
+dword_t pid_nr_in(struct pid_ns *ns, dword_t id);
+// The other way round; 0: there is none.
+dword_t pid_from(pid_t_ nr);
+dword_t pid_from_in(struct pid_ns *ns, pid_t_ nr);
+bool pid_ns_is_in(struct pid_ns *ns, struct pid_ns *outer);
+int pid_ns_join(struct task *task, struct pid_ns *ns);
+void pid_ns_leave(struct pid *pid);
+// Who gets the children of `task` when it ends.
+struct task *pid_ns_init_of(struct task *task);
+// Whether it is number 1 of a namespace that is not the first.
+bool pid_ns_is_init(struct task *task);
+// The end of number 1: all others end, before it does. pids_lock goes meanwhile.
+void pid_ns_end(void);
 // kernel/shm.c
 extern const struct ns_type ipc_ns_type;
 

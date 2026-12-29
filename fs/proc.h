@@ -81,6 +81,13 @@ struct proc_children {
 #define PROC_CHILDREN(...) { .count = sizeof((struct proc_dir_entry[])__VA_ARGS__) / sizeof(struct proc_dir_entry), .entries = __VA_ARGS__ }
 
 extern struct proc_dir_entry proc_root;
+
+// The pid namespace of the /proc that this thread looks at: the one it was
+// mounted in. An entry has the number in the first namespace, its name and what
+// it says that in this one.
+struct pid_ns;
+extern __thread struct pid_ns *proc_ns;
+dword_t proc_nr(dword_t id);
 extern struct proc_dir_entry sys_root;
 extern struct proc_dir_entry proc_pid;
 extern struct proc_children proc_ish_children;

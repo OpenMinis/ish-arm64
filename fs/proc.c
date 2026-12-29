@@ -3,8 +3,40 @@
 #include <sys/stat.h>
 #include "kernel/calls.h"
 #include "kernel/fs.h"
+#include "kernel/ns.h"
+#include "kernel/task.h"
+#include "fs/fd.h"
 #include "fs/proc.h"
 #include "fs/path.h"
+
+__thread struct pid_ns *proc_ns;
+dword_t proc_nr(dword_t id) {
+    return pid_nr_in(proc_ns, id);
+}
+
+// Set for the time of a call. (One can lead to another /proc: a link's target.)
+static struct pid_ns *proc_enter(struct mount *mount) {
+    struct pid_ns *before = proc_ns;
+    proc_ns = mount->fs == &procfs ? mount->data : NULL;
+    return before;
+}
+static void proc_leave(struct pid_ns **before) {
+    proc_ns = *before;
+}
+#define PROC_IN(mount) __attribute__((cleanup(proc_leave))) struct pid_ns *before_ = proc_enter(mount)
+
+static int proc_mount(struct mount *mount) {
+    struct pid_ns *ns = current != NULL ? current->pid_ns : NULL;
+    if (ns != NULL)
+        ns_retain(&ns->ns);
+    mount->data = ns;
+    return 0;
+}
+static int proc_umount(struct mount *mount) {
+    if (mount->data != NULL)
+        ns_release(&((struct pid_ns *) mount->data)->ns);
+    return 0;
+}
 
 // The same for both filesystems made of entries: /proc and /sys.
 static int proc_look_check(struct proc_entry *entry) {
@@ -61,6 +93,7 @@ found:
 extern const struct fd_ops procfs_fdops;
 
 static struct fd *proc_open(struct mount *mount, const char *path, int flags, int UNUSED(mode)) {
+    PROC_IN(mount);
     struct proc_entry entry = {0};
     int err = proc_lookup(mount, path, &entry);
     if (err >= 0 && !(flags & O_PATH_) && (err = proc_look_check(&entry)) < 0)
@@ -74,6 +107,7 @@ static struct fd *proc_open(struct mount *mount, const char *path, int flags, in
 }
 
 static int proc_getpath(struct fd *fd, char *buf) {
+    PROC_IN(fd->mount);
     char *p = buf + MAX_PATH - 1;
     size_t n = 0;
     p[0] = '\0';
@@ -93,6 +127,7 @@ static int proc_getpath(struct fd *fd, char *buf) {
 }
 
 static int proc_stat(struct mount *mount, const char *path, struct statbuf *stat) {
+    PROC_IN(mount);
     struct proc_entry entry = {0};
     int err = proc_lookup(mount, path, &entry);
     if (err < 0)
@@ -103,6 +138,7 @@ static int proc_stat(struct mount *mount, const char *path, struct statbuf *stat
 }
 
 static int proc_fstat(struct fd *fd, struct statbuf *stat) {
+    PROC_IN(fd->mount);
     return proc_entry_stat(&fd->proc.entry, stat);
 }
 
@@ -133,6 +169,7 @@ static int proc_refresh_data(struct fd *fd) {
 }
 
 static off_t_ proc_seek(struct fd *fd, off_t_ off, int whence) {
+    PROC_IN(fd->mount);
     // pread-backed entries have no snapshot to size, and their offset is an
     // address rather than a position in a buffer — /proc/<pid>/mem is read by
     // seeking to the guest address and reading. Seek them without an end
@@ -168,6 +205,7 @@ static off_t_ proc_seek(struct fd *fd, off_t_ off, int whence) {
 }
 
 static ssize_t proc_pread(struct fd *fd, void *buf, size_t bufsize, off_t off) {
+    PROC_IN(fd->mount);
     if (fd->proc.entry.meta->pread) {
         struct proc_data data = {buf, bufsize, bufsize};
         return fd->proc.entry.meta->pread(&fd->proc.entry, &data, off);
@@ -214,6 +252,7 @@ static void proc_buf_write(struct proc_data *buf, const void *data, size_t size,
 }
 
 static ssize_t proc_pwrite(struct fd *fd, const void *buf, size_t bufsize, off_t off) {
+    PROC_IN(fd->mount);
     mode_t_ mode = proc_entry_mode(&fd->proc.entry);
     if (S_ISDIR(mode))
         return _EISDIR;
@@ -235,6 +274,7 @@ static ssize_t proc_pwrite(struct fd *fd, const void *buf, size_t bufsize, off_t
 }
 
 static int proc_readdir(struct fd *fd, struct dir_entry *entry) {
+    PROC_IN(fd->mount);
     // "." and ".." first, as Linux lists them in /proc and /sys too. procps'
     // sysctl -a skips the first two entries of every directory for them, so
     // without these it dropped fs and kernel at the top and the first two
@@ -279,6 +319,7 @@ const struct fd_ops procfs_fdops = {
 };
 
 static ssize_t proc_readlink(struct mount *mount, const char *path, char *buf, size_t bufsize) {
+    PROC_IN(mount);
     struct proc_entry entry = {0};
     int err = proc_lookup(mount, path, &entry);
     if (err < 0)
@@ -302,6 +343,7 @@ static ssize_t proc_readlink(struct mount *mount, const char *path, char *buf, s
 }
 
 static int proc_unlink(struct mount *mount, const char *path) {
+    PROC_IN(mount);
     struct proc_entry entry = {0};
     int err = proc_lookup(mount, path, &entry);
     if (err < 0)
@@ -344,6 +386,8 @@ void proc_printf(struct proc_data *buf, const char *format, ...) {
 
 const struct fs_ops procfs = {
     .name = "proc", .magic = 0x9fa0,
+    .mount = proc_mount,
+    .umount = proc_umount,
     .open = proc_open,
     .getpath = proc_getpath,
     .stat = proc_stat,

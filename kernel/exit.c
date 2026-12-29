@@ -81,7 +81,7 @@ static struct task *find_new_parent(struct task *task) {
         if (!new_parent->exiting)
             return new_parent;
     }
-    return pid_get_task(1);
+    return pid_ns_init_of(task);
 }
 
 static void waitid_decode_status(struct siginfo_ *info);
@@ -264,6 +264,10 @@ noreturn void do_exit(int status) {
     if (exit_sighand != NULL)
         sighand_release(exit_sighand);
     struct task *leader = current->group->leader;
+
+    // The last thread of a namespace's first process: all others end now.
+    if (list_size(&current->group->threads) == 1 && pid_ns_is_init(current))
+        pid_ns_end();
 
     // reparent children
     struct task *new_parent = find_new_parent(current);
@@ -885,6 +889,7 @@ static bool reap_if_zombie(struct task *task, struct siginfo_ *info_out, struct 
     cond_destroy(&task->group->child_exit);
     task_leave_session(task);
     list_remove(&task->group->pgroup);
+    const dword_t pgid = task->group->pgid, sid = task->group->sid;
     ish_diag_group_gone(task->group);   // [FEAT-261027-15]
     // [FIX-261114-33] Not freed here: see tgroup_retire. Read the pid before
     // task_destroy zeroes the task.
@@ -892,6 +897,8 @@ static bool reap_if_zombie(struct task *task, struct siginfo_ *info_out, struct 
     atomic_fetch_sub_explicit(&ish_live_guest_procs, 1, memory_order_relaxed);   // [T-ish-freeze-watch]
 
     task_destroy(task);
+    pid_check(pgid);
+    pid_check(sid);
     return true;
 }
 
@@ -928,6 +935,37 @@ static bool reap_if_needed(struct task *task, struct siginfo_ *info_out, struct 
     return false;
 }
 
+void pid_ns_end(void) {
+    struct pid_ns *ns = current->pid_ns;
+    ns->dead = true;
+    // Ten seconds at the most: a thread that is stuck in a call of the host's
+    // may be left behind (do_exit_group).
+    for (int round = 0; round < 200; round++) {
+        bool any = false;
+        for (pid_t_ nr = 1; nr <= MAX_PID; nr++) {
+            struct task *task = ns->ids[nr] != 0 ? pid_get_task_zombie(ns->ids[nr]) : NULL;
+            if (task == NULL || task->group == current->group || !task_is_leader(task))
+                continue;
+            if (task->zombie) {
+                if (task->parent != NULL && task->parent->group == current->group) {
+                    struct siginfo_ info;
+                    reap_if_zombie(task, &info, NULL, 0);
+                } else if (task->parent != NULL && task->parent->pid_ns != NULL && pid_ns_is_in(task->parent->pid_ns, ns)) {
+                    any = true;     // its parent ends, too, and leaves it to us
+                }
+                continue;
+            }
+            any = true;
+            if (round % 20 == 0)
+                send_process_signal_locked(task->group, SIGKILL_, SIGINFO_NIL);
+        }
+        if (!any)
+            break;
+        struct timespec wait = {0, 50 * 1000000};
+        wait_for_ignore_signals(&current->group->child_exit, &pids_lock, &wait);
+    }
+}
+
 int do_wait(int idtype, pid_t_ id, struct siginfo_ *info, struct rusage_ *rusage, int options) {
     if (idtype != P_ALL_ && idtype != P_PID_ && idtype != P_PGID_)
         return _EINVAL;
@@ -935,6 +973,12 @@ int do_wait(int idtype, pid_t_ id, struct siginfo_ *info, struct rusage_ *rusage
         return _EINVAL;
 
     lock(&pids_lock);
+    if (idtype == P_PGID_ && id == 0)
+        id = current->group->pgid;
+    else if (idtype != P_ALL_ && (id = pid_from(id)) == 0) {
+        unlock(&pids_lock);
+        return _ECHILD;
+    }
     int err;
     bool got_signal = false;
     // [T-ish-waitpid-backoff] Seconds to wait on the next fruitless expiry.
@@ -956,7 +1000,7 @@ retry:
                 if (idtype == P_PGID_ && task->group->pgid != id)
                     continue;
                 no_children = false;
-                info->child.pid = task->pid;
+                info->child.pid = pid_nr(task->pid);
                 // Must be read before reap_if_needed: reaping runs
                 // task_destroy, which memsets the task struct.
                 info->child.uid = task->uid;
@@ -975,7 +1019,7 @@ retry:
         if (task == NULL || task->parent == NULL || task->parent->group != current->group)
             goto error;
         task = task->group->leader;
-        info->child.pid = id;
+        info->child.pid = pid_nr(id);
         info->child.uid = task->uid;
         if (reap_if_needed(task, info, rusage, options))
             goto found_something;
@@ -1141,10 +1185,7 @@ dword_t sys_wait4(pid_t_ id, addr_t status_addr, dword_t options, addr_t rusage_
         idtype = P_ALL_;
     else {
         idtype = P_PGID_;
-        if (id == 0)
-            id = current->group->pgid;
-        else
-            id = -id;
+        id = -id;
     }
 
     struct siginfo_ info = {.child.pid = 0xbaba};

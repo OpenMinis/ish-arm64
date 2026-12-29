@@ -1,21 +1,22 @@
 #include "kernel/calls.h"
 #include "kernel/task.h"
 #include "kernel/personality.h"
+#include "kernel/ns.h"
 
 pid_t_ sys_getpid() {
     STRACE("getpid()");
-    return current->tgid;
+    return pid_nr(current->tgid);
 }
 pid_t_ sys_gettid() {
     STRACE("gettid()");
-    return current->pid;
+    return pid_nr(current->pid);
 }
 pid_t_ sys_getppid() {
     STRACE("getppid()");
     pid_t_ ppid;
     lock(&pids_lock);
     if (current->parent != NULL)
-        ppid = current->parent->pid;
+        ppid = pid_nr(current->parent->pid);
     else
         ppid = 0;
     unlock(&pids_lock);
