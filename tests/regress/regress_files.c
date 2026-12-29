@@ -61,10 +61,18 @@ static void pipes(void) {
     close(ends[0]), close(ends[1]);
 }
 
+static void devices(void) {
+    unlink("/tmp/files-device");
+    mknod("/tmp/files-device", S_IFCHR | 0600, makedev(1, 200));
+    check("a memory device that is not there: ENXIO", FAILS(ENXIO, SYS_openat, AT_FDCWD, "/tmp/files-device", O_RDONLY));
+    unlink("/tmp/files-device");
+}
+
 int main(void) {
     alarm(60);
     names();
     pipes();
+    devices();
     printf("%d passed, %d failed\n", passed, failed);
     return failed != 0;
 }
