@@ -294,6 +294,7 @@ extern const struct fs_ops sysfs;
 extern const struct fs_ops fakefs;
 extern const struct fs_ops devptsfs;
 extern const struct fs_ops tmpfs;
+extern const struct fs_ops erofs;
 void fs_register(const struct fs_ops *fs);
 
 #endif

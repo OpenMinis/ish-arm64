@@ -15,7 +15,7 @@
 #include "fs/netfs.h"
 #include "kernel/cgroup.h"
 
-#define MAX_FILESYSTEMS 10
+#define MAX_FILESYSTEMS 16
 static const struct fs_ops *filesystems[MAX_FILESYSTEMS] = {
     &realfs,
     &procfs,
@@ -23,6 +23,7 @@ static const struct fs_ops *filesystems[MAX_FILESYSTEMS] = {
     &devptsfs,
     &tmpfs,
     &cgroupfs,
+    &erofs,
     // [T-netfs-host-call] Registered always, used only when the host mounts one.
     &netfs,
 };
