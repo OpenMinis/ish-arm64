@@ -3245,12 +3245,22 @@ bool mem_page_is_lost_locked(struct mem *mem, addr_t addr) {
     bool lost = false;
 #if !defined(_WIN32) && !defined(PLATFORM_NT)   // a file that is mapped cannot be cut there
     struct pt_entry *pt = mem_pt(mem, PAGE(addr));
-    if (pt != NULL && pt->data->fd != NULL && pt->data->fd->ops->mmap == realfs_mmap) {
+    struct fd *fd = pt != NULL ? pt->data->fd : NULL;
+    if (fd != NULL && (fd->ops->mmap == realfs_mmap || (S_ISREG(fd->type) && fd->mount != NULL && fd->mount->fs->fstat != NULL))) {
         struct data *data = pt->data;
         // data->data is where the host page with file_offset begins
         uint64_t in_file = data->file_offset - data->file_offset % real_page_size + pt->offset + PGOFFSET(addr);
+        uint64_t size = UINT64_MAX;
         struct stat stat;
-        lost = fstat(data->fd->real_fd, &stat) == 0 && in_file - in_file % real_page_size >= (uint64_t) stat.st_size;
+        struct statbuf guest_stat;
+        if (fd->ops->mmap != realfs_mmap) {
+            // of a file system that keeps its files in the host's (fs/dbfs.h)
+            if (fd->mount->fs->fstat(fd, &guest_stat) >= 0)
+                size = guest_stat.size;
+        } else if (fstat(fd->real_fd, &stat) == 0) {
+            size = stat.st_size;
+        }
+        lost = in_file - in_file % real_page_size >= size;
     }
 #else
     (void) mem, (void) addr;

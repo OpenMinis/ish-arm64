@@ -24,6 +24,7 @@ static const struct fs_ops *filesystems[MAX_FILESYSTEMS] = {
     &tmpfs,
     &cgroupfs,
     &erofs,
+    &dbfs,
     // [T-netfs-host-call] Registered always, used only when the host mounts one.
     &netfs,
 };

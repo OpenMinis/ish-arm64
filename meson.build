@@ -1848,6 +1848,7 @@ if get_option('kernel') == 'ish'
         'fs/fake-links.c',
         'fs/pipenode.c',
         'fs/erofs.c',
+        'fs/dbfs.c',
         'fs/netfs.c',
 
         'fs/proc.c',
