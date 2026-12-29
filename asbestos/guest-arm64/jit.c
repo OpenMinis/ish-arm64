@@ -872,6 +872,11 @@ struct em {
     int8_t fold_of[33];    // guest base -> its fold's host register, -1 none
     uint64_t foldok;       // fold_of[] entries still valid (the base unwritten since the loop head)
     int loop_head, body_end;
+    // The host's V_D still is guest vector register vlast if nothing was
+    // emitted since vlast_at: the next instruction reads it there, and not from
+    // memory, where it was stored a moment ago (vload(), vresult()).
+    unsigned vlast_at;
+    int8_t vlast;
 };
 
 static void put(struct em *e, uint32_t x) {
@@ -1589,13 +1594,31 @@ static void emit_window_slow_paths(struct em *e) {
 // are the usual operands and v7 stands in where the encoding has only 4 bits
 // for Vm (an element of a halfword vector: v0..v15).
 static unsigned fp_off(int v) { return (unsigned) offsetof(struct cpu_state, fp) + 16u * (unsigned) v; }
+enum { V_N = 16, V_M = 17, V_D = 18, V_T = 19, V_ML = 7 };   // table registers: v19..v22
+
 static void vload(struct em *e, int h, int v) {
+    if (e->n != 0 && e->vlast_at == e->n && (int) e->n != e->loop_head) {
+        if (h != V_D || v == e->vlast) {
+            if (v != e->vlast)
+                put(e, 0x3DC00000u | ((fp_off(v) / 16) << 10) | (1u << 5) | (uint32_t) h);  // ldr qh, [x1, #fp[v]]
+            else if (h != V_D)
+                put(e, 0x4EA01C00u | ((uint32_t) V_D << 16) | ((uint32_t) V_D << 5) | (uint32_t) h);   // mov vh.16b, v18.16b
+            e->vlast_at = e->n;   // V_D is as it was
+            return;
+        }
+    }
     put(e, 0x3DC00000u | ((fp_off(v) / 16) << 10) | (1u << 5) | (uint32_t) h);  // ldr qh, [x1, #fp[v]]
 }
 static void vstore(struct em *e, int h, int v) {
     put(e, 0x3D800000u | ((fp_off(v) / 16) << 10) | (1u << 5) | (uint32_t) h);  // str qh, [x1, #fp[v]]
 }
-enum { V_N = 16, V_M = 17, V_D = 18, V_T = 19, V_ML = 7 };   // table registers: v19..v22
+// The end of an instruction whose result is in V_D. Not for a load: its slow
+// path comes back behind the store, with another V_D.
+static void vresult(struct em *e, int rd) {
+    vstore(e, V_D, rd);
+    e->vlast = (int8_t) rd;
+    e->vlast_at = e->n;
+}
 
 // Vd = op(Vn[, Vm]) on the host registers. base: the encoding with Rd, Rn and
 // (hm >= 0: a three-register form) bits 19:16 cleared; hm: the host register
@@ -1606,13 +1629,13 @@ static void simd_op(struct em *e, uint32_t base, int rd, int rn, int rm, int hm,
     // A register named twice is loaded once: the host instruction aliases
     // its operands the way the guest's did.
     int hn = rd_in && rd == rn ? V_D : V_N;
-    if (rd_in) vload(e, V_D, rd);
     if (hn == V_N) vload(e, V_N, rn);
     if (hm == V_M && rm == rn) hm = hn;
     else if (hm == V_M && rd_in && rm == rd) hm = V_D;
     else if (hm >= 0) vload(e, hm, rm);
+    if (rd_in) vload(e, V_D, rd);   // last: V_D may still have one of the others
     put(e, base | (hm >= 0 ? (uint32_t) hm << 16 : 0) | ((uint32_t) hn << 5) | V_D);
-    vstore(e, V_D, rd);
+    vresult(e, rd);
 }
 
 // Element sizes an integer vector instruction exists in (bit 1 << size)
@@ -1632,7 +1655,7 @@ static bool emit_simd(struct em *e, uint32_t x) {
         if ((x & 0x000F0000u) == 0 || (((x >> 16) & 0xF) == 8 && !Q)) return false;
         int hn = rn == 31 ? 31 : hreg(e, rn);
         put(e, (x & ~0x3FFu) | ((uint32_t) hn << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x & 0xBFE0FC00u) == 0x0E000400u || (x & 0xFFE0FC00u) == 0x5E000400u) {   // dup (element): vector, scalar
@@ -1655,7 +1678,7 @@ static bool emit_simd(struct em *e, uint32_t x) {
         vload(e, V_D, rd);
         int hn = rn == 31 ? 31 : hreg(e, rn);
         put(e, (x & ~0x3FFu) | ((uint32_t) hn << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x & 0xFFE08400u) == 0x6E000400u) {                                   // ins (element)
@@ -1667,7 +1690,7 @@ static bool emit_simd(struct em *e, uint32_t x) {
     if (fm == 0x9E670000u || fm == 0x1E270000u) {                              // fmov d, x / s, w
         int hn = rn == 31 ? 31 : hreg(e, rn);
         put(e, fm | ((uint32_t) hn << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if (fm == 0x9E660000u || fm == 0x1E260000u) {                              // fmov x, d / w, s
@@ -1687,7 +1710,7 @@ static bool emit_simd(struct em *e, uint32_t x) {
         rd_in = (cmode & 1) && cmode < 12;                                     // orr / bic
         if (rd_in) vload(e, V_D, rd);
         put(e, (x & ~0x1Fu) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     } else if (!scalar && (x & 0x9F200400u) == 0x0E200400u) {                 // three same
         unsigned op = (x >> 11) & 31;
@@ -1819,9 +1842,9 @@ static bool emit_simd(struct em *e, uint32_t x) {
         for (unsigned i = 0; i < len; i++)
             vload(e, V_T + (int) i, (rn + (int) i) & 31);
         vload(e, V_M, rm);
-        vload(e, V_D, rd);   // tbx keeps out-of-range lanes
+        if (x & 0x1000u) vload(e, V_D, rd);   // tbx keeps out-of-range lanes
         put(e, base | ((uint32_t) V_M << 16) | ((uint32_t) V_T << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     } else if (scalar && (x & 0xDF200400u) == 0x5E200400u) {                  // scalar three same
         unsigned op = (x >> 11) & 31;
@@ -1915,7 +1938,7 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
     if (fm == 0x1EE24000u || fm == 0x1EE2C000u || fm == 0x1E23C000u || fm == 0x1E63C000u) {   // fcvt s/d, h; fcvt h, s/d
         vload(e, V_N, rn);
         put(e, (x & ~0x3FFu) | ((uint32_t) V_N << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if (fm == 0x9EAE0000u) {                                                  // fmov xd, vn.d[1]
@@ -1930,7 +1953,7 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
         int hn = rn == 31 ? 31 : hreg(e, rn);
         vload(e, V_D, rd);
         put(e, fm | ((uint32_t) hn << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x >> 22 & 3) > 1) return false;                                      // half precision
@@ -1940,7 +1963,7 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
         if (rmode == 0 && (op == 2 || op == 3)) {                             // scvtf ucvtf: Vd <- Xn, #fbits
             int hn = rn == 31 ? 31 : hreg(e, rn);
             put(e, (x & ~0x3FFu) | ((uint32_t) hn << 5) | V_D);
-            vstore(e, V_D, rd);
+            vresult(e, rd);
             return true;
         }
         if (rmode == 3 && op <= 1) {                                          // fcvtzs fcvtzu: Xd <- Vn, #fbits
@@ -1957,7 +1980,7 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
         int ra = (x >> 10) & 31;
         vload(e, V_N, rn); vload(e, V_M, rm); vload(e, V_T, ra);
         put(e, (x & ~0x001F7FFFu) | ((uint32_t) V_M << 16) | ((uint32_t) V_T << 10) | ((uint32_t) V_N << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x & 0x7F20FC00u) == 0x1E200000u) {                                   // conversions to / from integer
@@ -1965,7 +1988,7 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
         if (rmode == 0 && (op == 2 || op == 3)) {                             // scvtf ucvtf: Vd <- Xn/Wn
             int hn = rn == 31 ? 31 : hreg(e, rn);
             put(e, (x & ~0x3FFu) | ((uint32_t) hn << 5) | V_D);
-            vstore(e, V_D, rd);
+            vresult(e, rd);
             return true;
         }
         if (op <= 1 || (rmode == 0 && (op == 4 || op == 5))) {               // fcvt{n,p,m,z,a}{s,u}: Xd/Wd <- Vn
@@ -1983,19 +2006,19 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
         if (op == 6 || op == 7 || op == 13 || op > 15) return false;         // bfcvt, fcvt to half, unallocated
         vload(e, V_N, rn);
         put(e, (x & ~0x3FFu) | ((uint32_t) V_N << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x & 0xC00u) == 0x800u) {                                            // 2 source
         if (((x >> 12) & 15) > 8) return false;
         vload(e, V_N, rn); vload(e, V_M, rm);
         put(e, base | ((uint32_t) V_M << 16) | ((uint32_t) V_N << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x & 0x1FE0u) == 0x1000u) {                                           // fmov immediate
         put(e, (x & ~0x1Fu) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x & 0xFC07u) == 0x2000u) {                                           // fcmp fcmpe (register or #0.0)
@@ -2013,7 +2036,7 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
         vload(e, V_N, rn); vload(e, V_M, rm);
         if (sel) {
             put(e, base | ((uint32_t) V_M << 16) | ((uint32_t) V_N << 5) | V_D);
-            vstore(e, V_D, rd);
+            vresult(e, rd);
         } else {
             put(e, (x & ~0x001F03E0u) | ((uint32_t) V_M << 16) | ((uint32_t) V_N << 5));
             store_flags(e);
@@ -3039,6 +3062,7 @@ void jit_unlink(struct fiber_block *from, int i) {
 
 // Patch the branch at `at` (b.cond / cbz / tbz / b) to jump to the current end.
 static void patch_here(struct em *e, unsigned at) {
+    e->vlast_at = 0;   // reached from elsewhere, too: vload()
     if (at & POLL_AT) {   // a poll (emit_count()): its fault comes here
         if ((at & ~POLL_AT) < e->npoll)
             e->poll[at & ~POLL_AT].slow = e->n;
@@ -3860,6 +3884,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     e->npool = 0;
     e->victim = 0;
     e->n = 0;
+    e->vlast_at = 0;
     e->nfix = 0;
     e->nrel = 0;
 #if ISH_JIT_OPT
