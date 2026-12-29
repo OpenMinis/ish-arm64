@@ -91,6 +91,7 @@ struct fd {
             // A datagram socket that sent through the entry's UDP relay (or
             // connect()ed to a destination that does), NULL otherwise.
             struct xnet_udp *xudp;
+            struct vsock *vsock;    // AF_VSOCK (fs/vsock.h)
             // fs/netns.h: the network it is in, and there its port, its own
             // name and the other side's; family 0: none.
             struct net_ns *net;

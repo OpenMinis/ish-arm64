@@ -8,6 +8,7 @@
 #if __APPLE__
 #include <malloc/malloc.h>
 #endif
+#include "fs/vsock.h"
 #include "fs/path.h"
 #include "util/timer.h"
 #include "kernel/calls.h"
@@ -773,6 +774,7 @@ static void halt_system(int status) {
     lock(&mounts_lock);
     umount_all();
     unlock(&mounts_lock);
+    vsock_forget(NULL);
 #ifdef _WIN32
     px_boot_mark("unmounted");
 #endif

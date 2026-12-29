@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include "kernel/init.h"
 #include "kernel/fs.h"
+#include "fs/vsock.h"
 #include "fs/devices.h"
 #include "fs/dev.h"
 #include "fs/path.h"
@@ -89,7 +90,7 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
     const char *console = "/dev/tty1";
     char **binds = NULL;
     int nbinds = 0;
-    while ((opt = getopt(argc, argv, "+r:f:t:d:c:n:b:")) != -1) {
+    while ((opt = getopt(argc, argv, "+r:f:t:d:c:n:b:v:")) != -1) {
         switch (opt) {
             case 'r':
             case 'f':
@@ -114,6 +115,13 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
             case 'n':
                 if (native_offload_add(optarg) < 0)
                     fprintf(stderr, "warning: ignoring -n %s\n", optarg);
+                break;
+            case 'v':
+                // for other programs of the host: fs/vsock.h
+                if ((opt = vsock_serve(NULL, optarg)) < 0) {
+                    fprintf(stderr, "%s: %s (error %d)\n", optarg, opt == _EADDRINUSE ? "in use" : "no socket can be there", -opt);
+                    exit(1);
+                }
                 break;
             case 'b':
                 binds = realloc(binds, (nbinds + 1) * sizeof(*binds));
@@ -176,6 +184,7 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
         generic_mknodat(AT_PWD, "/dev/tty", S_IFCHR|0666, dev_make(TTY_ALTERNATE_MAJOR, DEV_TTY_MINOR));
         generic_mknodat(AT_PWD, "/dev/console", S_IFCHR|0666, dev_make(TTY_ALTERNATE_MAJOR, DEV_CONSOLE_MINOR));
         generic_mknodat(AT_PWD, "/dev/ptmx", S_IFCHR|0666, dev_make(TTY_ALTERNATE_MAJOR, DEV_PTMX_MINOR));
+        generic_mknodat(AT_PWD, "/dev/vsock", S_IFCHR|0666, dev_make(MISC_MAJOR, DEV_VSOCK_MINOR));
     }
     // POSIX shared memory (shm_open, sem_open) lives in /dev/shm: without it
     // Python's multiprocessing has no locks, so no process pools (black runs

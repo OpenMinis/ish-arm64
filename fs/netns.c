@@ -6,6 +6,7 @@
 #include "fs/fd.h"
 #include "fs/netns.h"
 #include "fs/sock.h"
+#include "fs/vsock.h"
 #include "kernel/calls.h"
 #include "kernel/clone.h"
 #include "kernel/task.h"
@@ -16,6 +17,7 @@ static struct net_ns first_net = {
     .lock = LOCK_INITIALIZER,
     .lo_up = true,
     .ports = LIST_INITIALIZER(first_net.ports),
+    .cid = VSOCK_CID_FIRST,
 };
 
 // A port in a namespace, and the host's that stands for it.
@@ -36,10 +38,13 @@ static struct ns *net_ns_copy(struct ns *UNUSED(old)) {
     ns_init(&new->ns, &net_ns_type);
     lock_init(&new->lock);
     list_init(&new->ports);
+    static _Atomic uint32_t last_cid = VSOCK_CID_FIRST;
+    new->cid = ++last_cid;
     return &new->ns;
 }
 static void net_ns_free(struct ns *old) {
     struct net_ns *ns = (struct net_ns *) old;
+    vsock_forget(ns);
     struct net_port *port, *tmp;
     list_for_each_entry_safe(&ns->ports, port, tmp, ports)
         free(port);

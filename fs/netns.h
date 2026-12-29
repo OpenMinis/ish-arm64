@@ -17,6 +17,7 @@ struct net_ns {
     lock_t lock;
     bool lo_up;
     struct list ports;
+    uint32_t cid;       // its number for AF_VSOCK (fs/vsock.h)
 };
 void net_ns_let_out(struct net_ns *ns);
 // Whether the caller's has only its loopback.

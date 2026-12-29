@@ -27,6 +27,7 @@
 // i.e. compiled out unless DEBUG_verbose is set.
 #define DEFAULT_CHANNEL verbose
 #include "fs/sock.h"
+#include "fs/vsock.h"
 #include "fs/netlink.h"
 #include "fs/xnet_internal.h"
 #include "fs/netpolicy.h"
@@ -436,6 +437,11 @@ static struct fd *sock_fd_new(int sock_fd, int domain, int type, int protocol) {
         list_init(&fd->socket.unix_scm);
     }
     netns_created(fd);
+    fd->socket.vsock = domain == AF_VSOCK_ ? vsock_new() : NULL;
+    if (domain == AF_VSOCK_ && fd->socket.vsock == NULL) {
+        fd_close(fd);
+        return NULL;
+    }
     return fd;
 }
 static fd_t sock_fd_create(int sock_fd, int domain, int type, int protocol) {
@@ -454,6 +460,16 @@ int_t sys_socket(dword_t domain, dword_t type, dword_t protocol) {
         return _EPROTONOSUPPORT;
     if (domain == AF_NETLINK_ && ish_netlink_stub_enabled())
         return netlink_stub_socket(type, protocol);
+    if (domain == AF_VSOCK_) {
+        if (protocol != 0 && protocol != AF_VSOCK_)
+            return _EPROTONOSUPPORT;
+        if ((type & SOCKET_TYPE_MASK) != SOCK_STREAM_)
+            return _ESOCKTNOSUPPORT;
+        // Until it listens or is connected, a socket that is neither: any call
+        // for data fails.
+        int sock = host_socket(AF_UNIX, SOCK_STREAM, 0);
+        return sock < 0 ? errno_map() : sock_fd_create(sock, domain, type, protocol);
+    }
     int real_domain = sock_family_to_real(domain);
     if (real_domain < 0)
         return _EAFNOSUPPORT;
@@ -979,6 +995,25 @@ static int sockaddr_write(addr_t sockaddr_addr, void *sockaddr, uint_t buffer_le
     return 0;
 }
 
+// Linux says EINVAL to whatever is wrong with one.
+static int vsock_read_name(addr_t sockaddr_addr, uint_t len, struct sockaddr_vm_ *vm) {
+    if (len < sizeof(*vm))
+        return _EINVAL;
+    if (user_get(sockaddr_addr, *vm))
+        return _EFAULT;
+    return vm->family == AF_VSOCK_ ? 0 : _EINVAL;
+}
+static int vsock_write_name(struct fd *sock, bool peer, addr_t sockaddr_addr, addr_t len_addr, dword_t room) {
+    struct sockaddr_vm_ vm;
+    int err = vsock_name(sock, peer, &vm);
+    if (err < 0)
+        return err;
+    dword_t len = sizeof(vm);
+    if (user_write(sockaddr_addr, &vm, room < len ? room : len) || user_put(len_addr, len))
+        return _EFAULT;
+    return 0;
+}
+
 int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     STRACE("bind(%d, 0x%x, %d)", sock_fd, sockaddr_addr, sockaddr_len);
     FD_HELD sock = sock_getfd(sock_fd);
@@ -993,6 +1028,11 @@ int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
             sock->socket.netlink_groups = nl.nl_groups, sock->socket.netlink_port = nl.nl_pid;
         TRACE("NETLINK_STUB bind() accepted (nl_groups=%#x, no events are delivered)\n", sock->socket.netlink_groups);
         return 0;
+    }
+    if (sock->socket.domain == AF_VSOCK_) {
+        struct sockaddr_vm_ vm;
+        int err = vsock_read_name(sockaddr_addr, sockaddr_len, &vm);
+        return err < 0 ? err : vsock_bind(sock, &vm);
     }
     struct sockaddr_max_ sockaddr;
     struct inode_data *inode = NULL;
@@ -1047,6 +1087,11 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
+    if (sock->socket.domain == AF_VSOCK_) {
+        struct sockaddr_vm_ vm;
+        int err = vsock_read_name(sockaddr_addr, sockaddr_len, &vm);
+        return err < 0 ? err : vsock_guest_connect(sock, &vm);
+    }
     // connect(AF_UNSPEC) dissolves a connected datagram socket. sockaddr_read
     // refuses the family (iSH answers EINVAL, as it always has), but a peer
     // that fs/xnet.c keeps instead of the host socket has to go.
@@ -1166,6 +1211,12 @@ int_t sys_listen(fd_t sock_fd, int_t backlog) {
     FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
+    if (sock->socket.domain == AF_VSOCK_) {
+        int err = vsock_listen(sock, backlog);
+        if (err == 0)
+            sock->socket.listening = true;
+        return err;
+    }
     // Linux keeps SYNs waiting when the accept queue is full; Darwin drops a
     // queued, not yet accepted connection to make room and resets it, so a
     // guest client sees ECONNRESET from a server that only asked for the
@@ -1187,6 +1238,8 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
     FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
+    const bool vsock = sock->socket.domain == AF_VSOCK_;
+    struct vsock *vsock_made = NULL;
     dword_t sockaddr_len, room = 0;
     if (sockaddr_addr != 0) {
         int err = sockaddr_room(sockaddr_len_addr, &room);
@@ -1203,7 +1256,7 @@ accept_next:
     do {
         sockrestart_begin_listen_wait(sock);
         errno = 0;
-        client = host_accept(sock->real_fd,
+        client = vsock ? vsock_accept(sock, &vsock_made) : host_accept(sock->real_fd,
                 wants_name ? (void *) sockaddr : NULL,
                 wants_name ? &sockaddr_len : NULL);
         sockrestart_end_listen_wait(sock);
@@ -1226,7 +1279,7 @@ accept_next:
     sockaddr_buf peer;
     memcpy(peer, sockaddr, sizeof(peer));
 
-    if (sockaddr_addr != 0) {
+    if (sockaddr_addr != 0 && !vsock) {
         // [T-ish-host-fd-double-close] Neither failure may leak the accepted
         // host socket, and the first used to hand the HOST fd number to the
         // guest as if it were the result.
@@ -1241,9 +1294,20 @@ accept_next:
 
     struct fd *made = sock_fd_new(client,
             sock->socket.domain, sock->socket.type, sock->socket.protocol);
-    if (made == NULL)
+    if (made == NULL) {
+        free(vsock_made);
         return _ENOMEM;
+    }
     netns_accepted(made, sock, peer);
+    if (vsock) {
+        free(made->socket.vsock);
+        made->socket.vsock = vsock_made;
+        int err = sockaddr_addr != 0 ? vsock_write_name(made, true, sockaddr_addr, sockaddr_len_addr, room) : 0;
+        if (err < 0) {
+            fd_close(made);
+            return err;
+        }
+    }
     // held: once it has a number, another thread may close it
     FD_HELD client_fd = fd_retain(made);
     fd_t client_f = f_install(made, 0);
@@ -1341,6 +1405,8 @@ int_t sys_getsockname(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
     int err = sockaddr_room(sockaddr_len_addr, &room);
     if (err < 0)
         return err;
+    if (sock->socket.domain == AF_VSOCK_)
+        return vsock_write_name(sock, false, sockaddr_addr, sockaddr_len_addr, room);
     sockaddr_buf sockaddr = {};
     dword_t sockaddr_len = sizeof(sockaddr);
 
@@ -1404,6 +1470,8 @@ int_t sys_getpeername(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
     int err = sockaddr_room(sockaddr_len_addr, &room);
     if (err < 0)
         return err;
+    if (sock->socket.domain == AF_VSOCK_)
+        return vsock_write_name(sock, true, sockaddr_addr, sockaddr_len_addr, room);
 
     // TODO if this is a unix socket, return the same string the peer passed to
     // bind once the peer pointer is available
@@ -1996,6 +2064,9 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
             return errno_map();
         return 0;
     }
+    // Its buffer sizes and the time to connect: the host has its own.
+    if (level == AF_VSOCK_)
+        return sock->socket.domain == AF_VSOCK_ ? 0 : _ENOPROTOOPT;
     // ICMP6_FILTER can only be set on real SOCK_RAW
     if (level == IPPROTO_ICMPV6 && option == ICMP6_FILTER_)
         return 0;
@@ -3201,6 +3272,7 @@ static int sock_close(struct fd *fd) {
         fd->socket.netlink_peer_fd = -1;
     }
     sockrestart_forget(fd);
+    vsock_release(fd);
     netns_closed(fd);
     if (fd->socket.xnet != NULL)
         xnet_release(fd);
