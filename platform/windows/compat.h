@@ -9,6 +9,8 @@
 // first, so they do so consistently.
 #ifndef PLATFORM_WINDOWS_COMPAT_H
 #define PLATFORM_WINDOWS_COMPAT_H
+// This layer, and not platform/nt.
+#define PLATFORM_WINDOWS 1
 
 // [FIX-261119-LP-W] PATH_MAX is 4096 in every C file, the px
 // implementation (PX_IMPL) included. mingw's <limits.h> defines it as 260,

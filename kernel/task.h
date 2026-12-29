@@ -83,7 +83,7 @@ struct task {
     // pipe creation overhead in Go runtime spin loops)
     int futex_pipe[2]; // [0]=read, [1]=write; -1 if not yet created
     void *sctimes;     // ISH_SYSCALL_TIMES (kernel/sctimes.c)
-#ifdef _WIN32
+#ifdef PLATFORM_WINDOWS
     // Windows: an event instead (a pipe there is two loopback sockets, and
     // every wait a WSAPoll); NULL if not yet created
     void *futex_wake;
@@ -269,7 +269,7 @@ struct tgroup {
     pid_t_ sid, pgid;
     struct list session;
     struct list pgroup;
-#ifdef _WIN32
+#ifdef PLATFORM_WINDOWS
     // ish.exe --serve: the command this process descends from, 0 for none.
     // Set on a command's first process and copied by fork; setsid and being
     // reparented to init leave it alone, unlike sid and ppid.

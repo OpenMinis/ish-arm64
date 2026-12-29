@@ -43,6 +43,9 @@ struct tmp_attribute {
 struct tmp_node {
     unsigned refs;              // by its names
     struct statbuf stat;        // of a file: size and times are the host's
+    // What the host says since utimensat(), and what was asked for: it may keep less of
+    // it (NTFS has steps of 100 ns). [0] when it was read, [1] when it was written.
+    struct { struct timespec asked, kept; } times[2];
     struct list inside;         // of a folder: struct tmp_name, the oldest first
     unsigned long next_index;
     char *target;               // of a symlink
@@ -625,13 +628,22 @@ static void with_host_stat(struct statbuf *stat, const struct stat *host) {
 #undef TIMESPEC
 }
 
+static bool same_time(uint64_t sec, uint64_t nsec, struct timespec time) {
+    return sec == (uint64_t) time.tv_sec && nsec == (uint64_t) time.tv_nsec && (sec | nsec) != 0;
+}
+
 static void node_stat(struct mount *mount, struct tmp_node *node, int host, struct statbuf *stat) {
     *stat = node->stat;
     struct stat of;
     char file[32];
     host_name(file, node);
-    if (S_ISREG(stat->mode) && (host >= 0 ? fstat(host, &of) : fstatat(mount->root_fd, file + 1, &of, AT_SYMLINK_NOFOLLOW)) == 0)
+    if (S_ISREG(stat->mode) && (host >= 0 ? fstat(host, &of) : fstatat(mount->root_fd, file + 1, &of, AT_SYMLINK_NOFOLLOW)) == 0) {
         with_host_stat(stat, &of);
+        if (same_time(stat->atime, stat->atime_nsec, node->times[0].kept))
+            stat->atime_nsec = node->times[0].asked.tv_nsec;
+        if (same_time(stat->mtime, stat->mtime_nsec, node->times[1].kept))
+            stat->mtime_nsec = node->times[1].asked.tv_nsec;
+    }
 }
 
 static int tmpfs_stat(struct mount *mount, const char *path, struct statbuf *stat) {
@@ -832,6 +844,14 @@ static int node_utime(struct mount *mount, struct tmp_node *node, int host, cons
         int err = host >= 0 ? futimens(host, times) : utimensat(mount->root_fd, file + 1, times, AT_SYMLINK_NOFOLLOW);
         if (err < 0)
             return errno_map();
+        memset(node->times, 0, sizeof(node->times));
+        struct statbuf is;
+        node_stat(mount, node, host, &is);
+        for (int i = 0; i < 2; i++) {
+            struct timespec kept = i == 0 ? (struct timespec) {is.atime, is.atime_nsec} : (struct timespec) {is.mtime, is.mtime_nsec};
+            if (times[i].tv_nsec != UTIME_OMIT && times[i].tv_nsec != UTIME_NOW && kept.tv_sec == times[i].tv_sec)
+                node->times[i].asked = times[i], node->times[i].kept = kept;
+        }
     } else {
         struct timespec now, set[2] = {times[0], times[1]};
         clock_gettime(CLOCK_REALTIME, &now);

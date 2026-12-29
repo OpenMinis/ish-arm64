@@ -26,7 +26,7 @@
 // running /bin/true grew ish.exe by 30 handles and 0.4 MB a run until Minis'
 // 2 GiB job limit killed it. Slim reader/writer locks and condition
 // variables need no init or destroy and hold nothing.
-#ifdef _WIN32
+#ifdef PLATFORM_WINDOWS
 #ifdef _WINDOWS_
 typedef SRWLOCK sync_srw_t;
 typedef CONDITION_VARIABLE sync_cv_t;
@@ -243,7 +243,7 @@ typedef struct {
 } wrlock_t;
 // (wait_m held) wait for a signal, at most ns nanoseconds; true on timeout
 static inline bool wrlock_wait_timed(wrlock_t *lock, long ns) {
-#ifdef _WIN32
+#ifdef PLATFORM_WINDOWS
     const unsigned long error_timeout = 1460;
     return !SleepConditionVariableSRW(&lock->wait_c, &lock->wait_m, (unsigned long) ((ns + 999999) / 1000000), 0) &&
         GetLastError() == error_timeout;
@@ -263,7 +263,7 @@ static inline bool wrlock_wait_timed(wrlock_t *lock, long ns) {
 }
 static inline void wrlock_wait_wake(wrlock_t *lock) {
     sync_mutex_lock(&lock->wait_m);
-#ifdef _WIN32
+#ifdef PLATFORM_WINDOWS
     WakeAllConditionVariable(&lock->wait_c);
 #else
     pthread_cond_broadcast(&lock->wait_c);
@@ -289,7 +289,7 @@ static inline void wrlock_init(wrlock_t *lock) {
     lock->writer_waits = NULL;
     lock->writer_waits_arg = NULL;
     sync_mutex_init(&lock->wait_m);
-#ifdef _WIN32
+#ifdef PLATFORM_WINDOWS
     InitializeConditionVariable(&lock->wait_c);
 #else
     pthread_cond_init(&lock->wait_c, NULL);
@@ -299,7 +299,7 @@ static inline void wrlock_init(wrlock_t *lock) {
 extern int current_pid(void);
 static inline void wrlock_destroy(wrlock_t *lock) {
     if (sync_rwlock_destroy(&lock->l) != 0) __builtin_trap();
-#ifndef _WIN32
+#ifndef PLATFORM_WINDOWS
     pthread_cond_destroy(&lock->wait_c);
     pthread_mutex_destroy(&lock->wait_m);
 #endif

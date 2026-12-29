@@ -41,7 +41,7 @@
 // Where ISH_OPT was before iOS had it: the code an iOS JIT or AOT image runs,
 // and with it the iOS jit_abi, stay what they were.
 #ifndef ISH_JIT_OPT
-#if ISH_OPT && (ISH_MAC_OPT || (defined(__linux__) && defined(__aarch64__) && defined(GUEST_ARM64)))
+#if ISH_OPT && (ISH_MAC_OPT || (defined(__linux__) && defined(__aarch64__) && defined(GUEST_ARM64))) && !defined(PLATFORM_NT)
 #define ISH_JIT_OPT 1
 #else
 #define ISH_JIT_OPT 0
@@ -56,7 +56,7 @@
 // build has (-DISH_MAC_OPT=0 -DISH_JIT_FLUSH=1) and read its abi: Minis's
 // packaging check compares that with the abi its AOT images were recorded for.
 #ifndef ISH_JIT_FLUSH
-#if ISH_JIT_OPT || (defined(__APPLE__) && TARGET_OS_IPHONE && !defined(ISH_JIT_NO_EMIT))
+#if ISH_JIT_OPT || (((defined(__APPLE__) && TARGET_OS_IPHONE) || defined(PLATFORM_NT)) && !defined(ISH_JIT_NO_EMIT))
 #define ISH_JIT_FLUSH 1
 #else
 #define ISH_JIT_FLUSH 0
@@ -65,7 +65,7 @@
 // the shadow window (kernel/sba.h) is for the ARM64 guest, on macOS and on
 // Linux arm64 hosts
 #ifndef ISH_SBA
-#if ISH_OPT && defined(GUEST_ARM64) && (ISH_MAC_OPT || defined(__linux__))
+#if ISH_OPT && defined(GUEST_ARM64) && (ISH_MAC_OPT || defined(__linux__)) && !defined(PLATFORM_NT)
 #define ISH_SBA 1
 #else
 #define ISH_SBA 0

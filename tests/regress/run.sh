@@ -839,6 +839,19 @@ else
     echo "failed to build regress_fault_state" >&2
     status=1
 fi
+
+# Messages that come late.
+echo
+echo "########## messages that come late ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_late_message" tests/regress/regress_late_message.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_late_message 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_late_message"
+else
+    echo "failed to build regress_late_message" >&2
+    status=1
+fi
 # DONTNEED outside the window: the kernel and the guest see the same pages
 # (the hypervisor engine kept the old ones; chromium's readdir spun).
 echo

@@ -857,7 +857,7 @@ static int answer_getroute(const struct nlmsghdr_l *h, netlink_stub_emit_t emit,
     }
     free(buf);
     return err < 0 ? err : emit_done(h->nlmsg_seq, emit, ctx);
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(PLATFORM_NT)
     // The host's netlink has them in this very format.
     int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0);
     struct { struct nlmsghdr_l h; struct rtmsg_l r; } req = {

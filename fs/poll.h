@@ -4,7 +4,7 @@
 
 struct real_poll {
     int fd;
-#ifdef _WIN32
+#ifdef PLATFORM_WINDOWS
     struct real_poll_set *set;
 #endif
 };

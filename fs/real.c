@@ -163,7 +163,7 @@ static int open_step_by_step(int root, const char *rel, int flags, int mode) {
 static int open_no_links(int root, const char *rel, int flags, int mode) {
     return openat(root, rel, (flags & ~O_NOFOLLOW) | O_NOFOLLOW_ANY, mode);
 }
-#elif defined(__linux__) && !defined(__ANDROID__)
+#elif defined(__linux__) && !defined(__ANDROID__) && !defined(PLATFORM_NT)
 // (An app on Android is ended for a call that is not on its list.)
 #ifndef SYS_openat2
 #define SYS_openat2 437
@@ -1246,7 +1246,7 @@ void realfs_set_temp_dir(const char *base) {
 static int with_temporary(int (*suits)(const char *base)) {
     if (temporary[0] != '\0' && suits(temporary))
         return 1;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PLATFORM_NT)
     // Windows line: TMPDIR, when there is one, is usually an MSYS path the
     // host can't use, so TEMP and TMP are the candidates here (each verified).
     if (suits(getenv("TEMP")) || suits(getenv("TMP")))

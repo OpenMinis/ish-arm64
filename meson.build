@@ -64,7 +64,12 @@ add_project_arguments('-Wno-switch', language: 'c')
 
 # Windows: iSH's sources see POSIX through platform/windows/compat.h (forced
 # in) and the empty headers next to it; libpx implements it on Win32.
-host_windows = host_machine.system() == 'windows'
+windows_host = get_option('windows_host')
+if windows_host == 'auto'
+    windows_host = guest_arch == 'arm64' ? 'nt' : 'windows'
+endif
+host_windows = host_machine.system() == 'windows' and windows_host == 'windows'
+host_nt = host_machine.system() == 'windows' and windows_host == 'nt'
 if host_windows
     win_dir = meson.current_source_dir() / 'platform' / 'windows'
     add_project_arguments('-I' + (win_dir / 'include'), '-include', win_dir / 'compat.h',
@@ -86,6 +91,15 @@ includes = [include_directories('.')]
 
 # platform/<name>.c: Android's kernel is Linux.
 platform_name = host_machine.system() == 'android' ? 'linux' : host_machine.system()
+
+if host_nt
+    # platform/nt gives every source here the names of a Linux libc: see its abi.h.
+    nt = meson.current_source_dir() / 'platform/nt'
+    nt_args = ['-include', nt / 'posix.h', '-I' + nt / 'include', '-I' + meson.current_source_dir(),
+        '-mno-ms-bitfields']
+    ish_args += nt_args
+    add_project_arguments(nt_args, '-DPLATFORM_NT_CORE', language: 'c')
+endif
 
 threads = dependency('threads')
 librt = cc.find_library('rt', required: false)
@@ -118,6 +132,14 @@ if host_windows
         dependencies: [cc.find_library('ws2_32'), cc.find_library('bcrypt'),
                        cc.find_library('ntdll'), cc.find_library('psapi'), cc.find_library('iphlpapi'),
                        cc.find_library('winmm')])
+endif
+
+if host_nt
+    nt_host = library('nt_host', ['platform/nt/thread.c', 'platform/nt/memory.c', 'platform/nt/file.c', 'platform/nt/stream.c',
+        'platform/nt/poll.c', 'platform/nt/socket.c', 'platform/nt/system.c'],
+        include_directories: includes, c_args: '-DPLATFORM_NT_IMPLEMENTATION')
+    dependencies += declare_dependency(link_with: nt_host,
+        link_args: ['-lntdll', '-lws2_32', '-liphlpapi', '-lbcrypt', '-lpsapi', '-lonecore'])
 endif
 
 # vdso is arch-specific
@@ -1892,7 +1914,7 @@ if get_option('kernel') == 'ish'
         'util/signpost.c',
 
         'platform/posix.c',
-        'platform/' + platform_name + '.c',
+        host_nt ? 'platform/nt/host.c' : 'platform/' + platform_name + '.c',
     ]
     # Linux x86_64 hosts: the guest window and its backend for the x86_64
     # guest (platform/host.h: ISH_HOST_WINDOW, ISH_HOST_VM)

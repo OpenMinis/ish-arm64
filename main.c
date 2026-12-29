@@ -111,7 +111,7 @@ static bool guest_code_fault(struct px_fault *f) {
 }
 #endif
 
-#if defined(__linux__) && defined(__aarch64__)
+#if defined(__linux__) && defined(__aarch64__) && !defined(PLATFORM_NT)
 #include <ucontext.h>
 #endif
 
@@ -137,7 +137,7 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
     // smashed stack (a 16 KB command line overrunning argv_copy put
     // 0x616161616161 in main's return address) dladdr spun inside dyld
     // forever and the crashed CLI never exited.
-#if !defined(_WIN32)   // no SIGALRM there
+#if !defined(_WIN32) && !defined(PLATFORM_NT)   // no SIGALRM there
     struct sigaction watchdog = {0};
     watchdog.sa_handler = crash_report_timeout;
     sigaction(SIGALRM, &watchdog, NULL);

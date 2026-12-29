@@ -34,3 +34,6 @@ option('cli', type: 'feature', value: 'auto',
        description: 'Build the ish CLI executable. auto: only for native (non-cross) builds; enable for cross builds that run on a desktop host (tools/cross/macos-x86_64.ini).')
 option('commit', type: 'string', value: '',
        description: 'Windows: the commit ish.exe --serve reports in ready (default: git rev-parse HEAD, if a checkout).')
+
+option('windows_host', type: 'combo', choices: ['auto', 'windows', 'nt'], value: 'auto',
+       description: 'What a Windows host is reached through: platform/windows (libpx; ish.exe --serve, the x86 guests) or platform/nt (the ARM64 guest; also as a library in an app). auto: nt for the ARM64 guest')

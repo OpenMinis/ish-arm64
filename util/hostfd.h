@@ -13,7 +13,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(PLATFORM_NT)
 // The C library shows these with _GNU_SOURCE only, which has to come before
 // the first header.
 int pipe2(int fds[2], int flags);
@@ -29,7 +29,7 @@ static inline int host_accept(int fd, struct sockaddr *addr, socklen_t *len) { r
 static inline int host_dup(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); }
 static inline int host_dup2(int from, int to) { return dup3(from, to, O_CLOEXEC); }
 
-#elif defined(_WIN32)
+#elif defined(_WIN32) || defined(PLATFORM_NT)
 // Nothing is inherited there that was not asked for.
 static inline int host_pipe(int fds[2]) { return pipe(fds); }
 static inline int host_socket(int domain, int type, int protocol) { return socket(domain, type, protocol); }

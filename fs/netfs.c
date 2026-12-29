@@ -572,13 +572,12 @@ static struct list staged_files = LIST_INITIALIZER(staged_files);
 
 extern const struct fd_ops netfs_fdops;
 
-// An unlinked temp file in $TMPDIR: nothing is left behind, whatever
+// An unlinked temp file: nothing is left behind, whatever
 // happens to the process.
 static int stage_create(void) {
-    const char *dir = getenv("TMPDIR");
-    if (dir == NULL || dir[0] == '\0')
-        dir = "/tmp";
-    char tmpl[MAX_PATH];
+    char dir[MAX_PATH], tmpl[MAX_PATH];
+    if (!realfs_temporary(NULL, dir, sizeof(dir)))
+        return _ENOENT;
     size_t len = strlen(dir);
     if (snprintf(tmpl, sizeof(tmpl), "%s%snetfs-stage-XXXXXX", dir, (len > 0 && dir[len - 1] == '/') ? "" : "/")
             >= (int) sizeof(tmpl))

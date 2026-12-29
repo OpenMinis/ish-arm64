@@ -41,6 +41,15 @@ static void *connects(void *arg) {
     }
     return NULL;
 }
+static void *fills(void *arg) {
+    for (int i = 0; i < 200; i++) {      // (there is room for 128 at least)
+        int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        connect(s, (struct sockaddr *) &name, sizeof(name));
+        close(s);
+        ++*(atomic_int *) arg;
+    }
+    return NULL;
+}
 static void *closes(void *arg) {
     int next = *(int *) arg;
     while (!stop)
@@ -172,6 +181,20 @@ int main(void) {
     }
     check("who sends to one that never accepts can be ended", gone);
     close(s);
+
+    // more that connect than there is room for: they end with the listener
+    unlink(name.sun_path);
+    s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    bind(s, (struct sockaddr *) &name, sizeof(name));
+    listen(s, 4);
+    static atomic_int made;
+    pthread_t filler;
+    pthread_create(&filler, NULL, fills, &made);
+    usleep(300000);
+    close(s);
+    for (int i = 0; i < 500 && made < 200; i++)
+        usleep(20000);
+    check("who waits to connect goes on when the listener is closed", made == 200);
 
     // who reads without asking for descriptors: they do not come later instead
     socketpair(AF_UNIX, SOCK_STREAM, 0, pair);

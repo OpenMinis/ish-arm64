@@ -20,7 +20,7 @@ static inline struct timespec timespec_now(clockid_t clockid) {
 // system call in a VM without an invariant TSC (3.5us a call); the tick count
 // is read from shared memory.
 static inline uint64_t coarse_now_ns(void) {
-#ifdef _WIN32
+#ifdef PLATFORM_WINDOWS
     return px_uptime_ms() * 1000000ull;
 #else
     struct timespec now;
