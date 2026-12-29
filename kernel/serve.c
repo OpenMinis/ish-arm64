@@ -1045,9 +1045,6 @@ static void state_tag(struct task *t, char *buf, size_t size) {
 
 // --- reaping and reporting ---
 
-#define P_ALL_ 0
-#define WNOHANG_ 1
-#define WEXITED_ 4
 
 static void reap(void) {
     for (;;) {

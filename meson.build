@@ -1831,6 +1831,7 @@ if get_option('kernel') == 'ish'
     endif
 
     src = [
+        'kernel/embed.c',
         'kernel/init.c',
         'kernel/errno.c',
 
@@ -1987,6 +1988,10 @@ if get_option('kernel') == 'ish'
                           command: [find_program('tools/hvf-sign.sh'), '-s', '@OUTPUT@', '@INPUT@'],
                           build_by_default: true)
         endif
+    endif
+    if not get_option('cli').disabled()
+        # The kernel inside of another program (kernel/embed.h)
+        executable('embed_test', 'tests/embed/embed_test.c', dependencies: ish, link_args: cli_link_args, build_by_default: false)
     endif
     if get_option('agent_harness') and not get_option('cli').disabled()
         executable('ish-agent-harness', ['tests/agent/harness.c', cli_res], dependencies: ish, link_args: cli_link_args)

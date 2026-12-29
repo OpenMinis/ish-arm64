@@ -163,6 +163,15 @@ int do_mount(const struct fs_ops *fs, const char *source, const char *point, con
 // What stat says is the device, for a file system that is on none.
 dev_t_ mount_new_dev(void);
 int do_umount(const char *point);
+// As umount2() and pivot_root(), for the caller
+#define MNT_DETACH_ 2
+int mount_take_away(const char *target, dword_t flags);
+int mount_pivot(const char *new_root, const char *put_old);
+int mount_bind(const char *source, const char *point, bool deep);    // MS_BIND; deep: MS_REC, too
+// mount_add() for what is to stay, whoever is root in the namespace of the mounts; and
+// what the host may undo (point NULL: all of them)
+int mount_add_locked(struct mount *mount);
+void mounts_unlock(const char *point);
 void umount_all(void);  // everything stops
 
 // The same root and working folder in a copy of their namespace.

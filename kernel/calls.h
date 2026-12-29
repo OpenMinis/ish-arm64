@@ -53,6 +53,12 @@ int exec_kill_other_threads(void); // execve: 0 once this thread is alone in its
 dword_t sys_exit_group(dword_t status);
 dword_t sys_wait4(pid_t_ pid, addr_t status_addr, dword_t options, addr_t rusage_addr);
 dword_t sys_waitid(int_t idtype, pid_t_ id, addr_t info_addr, int_t options);
+// The same for the kernel itself. The status in `info` is as wait4 has it.
+#define WNOHANG_ (1 << 0)
+#define WEXITED_ (1 << 2)
+#define __WALL_ (1 << 30)
+#define P_ALL_ 0
+int do_wait(int idtype, pid_t_ id, struct siginfo_ *info, struct rusage_ *rusage, int options);
 dword_t sys_waitpid(pid_t_ pid, addr_t status_addr, dword_t options);
 
 // memory management

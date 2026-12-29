@@ -844,14 +844,10 @@ dword_t sys_exit_group(dword_t status) {
     do_exit_group(status << 8);
 }
 
-#define WNOHANG_ (1 << 0)
 #define WUNTRACED_ (1 << 1)
-#define WEXITED_ (1 << 2)
 #define WCONTINUED_ (1 << 3)
 #define WNOWAIT_ (1 << 24)
-#define __WALL_ (1 << 30)
 
-#define P_ALL_ 0
 #define P_PID_ 1
 #define P_PGID_ 2
 

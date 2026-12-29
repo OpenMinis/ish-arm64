@@ -601,8 +601,32 @@ static int mount_type(const char *path, bool *is_folder) {
     return err;
 }
 
+int mount_add_locked(struct mount *mount) {
+    char point[MAX_PATH];
+    snprintf(point, sizeof(point), "%s", mount->point);
+    int err = mount_add(mount);
+    struct vfsmount *place = err < 0 ? NULL : place_of_mount(point);
+    if (place != NULL) {
+        place->locked = true;
+        place->locked_flags = place->flags & MS_LOCKABLE;
+    }
+    return err;
+}
+
+void mounts_unlock(const char *point_raw) {
+    char point[MAX_PATH];
+    if (point_raw != NULL && path_normalize(AT_PWD, point_raw, point, N_SYMLINK_FOLLOW) < 0)
+        return;
+    lock(&mounts_lock);
+    struct vfsmount *place, *only = point_raw != NULL ? place_of_mount(point) : NULL;
+    list_for_each_entry(&mounts_here()->mounts, place, mounts)
+        if (point_raw == NULL || place == only)
+            place->locked = false;
+    unlock(&mounts_lock);
+}
+
 // mount --bind: the file or folder is seen at a second place, too.
-static int mount_bind(const char *source, const char *point, bool deep) {
+int mount_bind(const char *source, const char *point, bool deep) {
     char from[MAX_PATH], root[MAX_PATH], at[MAX_PATH];
     int err = path_normalize(AT_PWD, source, from, N_SYMLINK_FOLLOW);
     bool folder, onto_folder;
@@ -804,7 +828,6 @@ dword_t sys_mount(addr_t source_addr, addr_t point_addr, addr_t type_addr, dword
 }
 
 #define MNT_FORCE_ 1
-#define MNT_DETACH_ 2
 #define UMOUNT_NOFOLLOW_ 8
 
 dword_t sys_umount2(addr_t target_addr, dword_t flags) {
@@ -812,6 +835,10 @@ dword_t sys_umount2(addr_t target_addr, dword_t flags) {
     if (user_read_string(target_addr, target_raw, sizeof(target_raw)))
         return _EFAULT;
     STRACE("umount2(\"%s\", %#x)", target_raw, flags);
+    return mount_take_away(target_raw, flags);
+}
+
+int mount_take_away(const char *target_raw, dword_t flags) {
     if (flags & ~(MNT_FORCE_ | MNT_DETACH_ | UMOUNT_NOFOLLOW_))
         return _EINVAL;
     if (!root_in(mounts_here()->ns.user))
@@ -884,6 +911,10 @@ dword_t sys_pivot_root(addr_t new_addr, addr_t old_addr) {
     if (user_read_string(new_addr, new_raw, sizeof(new_raw)) || user_read_string(old_addr, old_raw, sizeof(old_raw)))
         return _EFAULT;
     STRACE("pivot_root(\"%s\", \"%s\")", new_raw, old_raw);
+    return mount_pivot(new_raw, old_raw);
+}
+
+int mount_pivot(const char *new_raw, const char *old_raw) {
     if (!root_in(mounts_here()->ns.user))
         return _EPERM;
     struct fd *new_root = generic_open(new_raw, O_RDONLY_ | O_DIRECTORY_, 0);
