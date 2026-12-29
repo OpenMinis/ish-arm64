@@ -1831,6 +1831,8 @@ int pt_map_nothing(struct mem *mem, page_t start, pages_t pages, unsigned flags)
         atomic_fetch_add_explicit(&st_anon_pages_mapped, (uint64_t)pages,
                                   memory_order_relaxed);
     }
+    if (host_prot == PROT_NONE && !(flags & (P_SHARED | P_GROWSDOWN)))
+        flags |= P_UNTOUCHED;
     err = pt_map(mem, start, pages, memory, 0, flags | P_ANONYMOUS);
 #if ISH_SBA
     if (sba) {
@@ -2139,8 +2141,34 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
             return _ENOMEM;
         }
     }
+    // Host pages whose access grows, in one call for all that follow each other.
+    char *grow_start = NULL, *grow_end = NULL;
+    int grow_prot = PROT_READ | (flags & P_WRITE ? PROT_WRITE : 0);
     for (page_t page = start; page < start + pages; page++) {
         struct pt_entry *entry = mem_pt(mem, page);
+#ifdef GUEST_64BIT
+        // A thread's stack: mapped without access, then all but the guard page
+        // is opened. The pages are as good as not mapped yet.
+        if (entry != NULL && entry->flags & P_UNTOUCHED && flags & P_RWX) {
+            page_t run_start = page;
+            struct pt_entry *next;
+            while (page + 1 < start + pages && (next = mem_pt(mem, page + 1)) != NULL && next->flags & P_UNTOUCHED)
+                page++;
+            pages_t run = page + 1 - run_start;
+#if ANON_MMAP_LIMIT_PAGES > 0
+            if (!anon_pages_reserve((long) run))
+                return _ENOMEM;
+#endif
+            int err = pt_map_nothing(mem, run_start, run, (flags & P_RWX) | P_ANONYMOUS);
+            if (err < 0) {
+#if ANON_MMAP_LIMIT_PAGES > 0
+                anon_pages_unreserve((long) run);
+#endif
+                return err;
+            }
+            continue;
+        }
+#endif
         if (entry == NULL) {
             struct mem_reservation *lazy = mem_find_reservation(mem, page);
             if (lazy != NULL && lazy->data != NULL)
@@ -2239,18 +2267,30 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
             void *data = (char *) entry->data->data + entry->offset;
             // force to be page aligned
             data = (void *) ((uintptr_t) data & ~(real_page_size - 1));
-            int prot = PROT_READ;
-            if (flags & P_WRITE) prot |= PROT_WRITE;
-            if (mprotect(data, real_page_size, prot) < 0) {
+            if (old_flags & P_ANONYMOUS) {
+                if (grow_end != NULL && (char *) data >= grow_start && (char *) data <= grow_end) {
+                    if ((char *) data == grow_end)
+                        grow_end += real_page_size;
+                    continue;
+                }
+                if (grow_end != NULL && mprotect(grow_start, grow_end - grow_start, grow_prot) < 0)
+                    return errno_map();
+                grow_start = data;
+                grow_end = grow_start + real_page_size;
+                continue;
+            }
+            if (mprotect(data, real_page_size, grow_prot) < 0) {
                 // A private file page the host maps read-only (a read view on
                 // Windows) cannot be made writable in place; copy it on the
                 // first write, as a private mapping should.
-                if (!(flags & P_WRITE) || (old_flags & P_ANONYMOUS))
+                if (!(flags & P_WRITE))
                     return errno_map();
                 entry->flags |= P_COW;
             }
         }
     }
+    if (grow_end != NULL && mprotect(grow_start, grow_end - grow_start, grow_prot) < 0)
+        return errno_map();
 #if ISH_SBA
     if (flags & (P_READ | P_WRITE | P_EXEC))
         sba_adopt(mem, start, pages);

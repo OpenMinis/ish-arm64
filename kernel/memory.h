@@ -278,6 +278,9 @@ static inline struct data *pt_data(struct pt_entry *pt) {
 #define P_CODE (1 << 8)
 // FASTMEM: a window page of a file mapping not read in yet (mem_ptr does it)
 #define P_LAZY (1 << 9)
+// A private anonymous page that never could be accessed: nothing is in it, so
+// giving it access is mapping it anew (pt_set_flags).
+#define P_UNTOUCHED (1 << 10)
 
 // MADV_DONTNEED of the private anonymous pages from start (at most pages):
 // they read as zero again and the host gets its pages back, where the
