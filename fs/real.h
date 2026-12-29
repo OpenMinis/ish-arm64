@@ -57,6 +57,8 @@ int realfs_setflags(struct fd *fd, dword_t arg);
 ssize_t realfs_ioctl_size(int cmd);
 int realfs_ioctl(struct fd *fd, int cmd, void *arg);
 int realfs_close(struct fd *fd);
+// Maps a part of a host file as if it were one: `size` bytes from `base` on.
+int realfs_map(int real_fd, off_t base, off_t size, struct mem *mem, page_t start, pages_t pages, off_t offset, int prot, int flags);
 
 // Where the emulator's own temporary files go, if not to $TMPDIR: an app may have none
 // (Android, Windows). Before anything runs.

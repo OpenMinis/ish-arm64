@@ -745,6 +745,7 @@ int realfs_poll(struct fd *fd) {
     return p.revents;
 }
 
+static int map_host_file(struct fd *fd, int real_fd, off_t base, off_t size, struct mem *mem, page_t start, pages_t pages, off_t offset, int prot, int flags);
 int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off_t offset, int prot, int flags) {
 #ifdef FASTMEM
     // A private mapping is a copy in the guest window, where translated code
@@ -755,6 +756,16 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
             return err;
     }
 #endif
+    struct stat st;
+    return map_host_file(fd, fd->real_fd, 0, fstat(fd->real_fd, &st) == 0 ? st.st_size : -1, mem, start, pages, offset, prot, flags);
+}
+
+int realfs_map(int real_fd, off_t base, off_t size, struct mem *mem, page_t start, pages_t pages, off_t offset, int prot, int flags) {
+    return map_host_file(NULL, real_fd, base, size, mem, start, pages, offset, prot, flags);
+}
+
+// size: of the file, which begins at base in real_fd; -1: not known. fd: the guest's, or NULL when real_fd is not it.
+static int map_host_file(struct fd *fd, int real_fd, off_t base, off_t size, struct mem *mem, page_t start, pages_t pages, off_t offset, int prot, int flags) {
     int mmap_flags = 0;
     if (flags & MMAP_PRIVATE) mmap_flags |= MAP_PRIVATE;
     if (flags & MMAP_SHARED) mmap_flags |= MAP_SHARED;
@@ -771,22 +782,21 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
         struct sba_region *sba = NULL;
         char *memory = sba_place(mem, start, pages);
         if (memory != NULL) {
-            struct stat st;
             uint64_t len = (uint64_t) pages * PAGE_SIZE, file = 0;
-            if (fstat(fd->real_fd, &st) == 0 && st.st_size > offset)
-                file = (uint64_t) st.st_size - (uint64_t) offset;
+            if (size > offset)
+                file = (uint64_t) size - (uint64_t) offset;
             if (file > len)
                 file = len;
             uint64_t lo = 0, hi = 0;   // [lo, hi): mapped from the file
             uintptr_t at = (uintptr_t) memory;
-            if (((at - (uint64_t) offset) & (real_page_size - 1)) == 0) {
+            if (((at - (uint64_t) (base + offset)) & (real_page_size - 1)) == 0) {
                 lo = ((at + real_page_size - 1) & ~(uintptr_t) (real_page_size - 1)) - at;
                 hi = ((at + file) & ~(uintptr_t) (real_page_size - 1)) - at;
                 if ((int64_t) lo >= (int64_t) hi)
                     lo = hi = 0;
             }
             sba_anon_around(mem, start, pages, lo, hi, &sba);
-            if (lo < hi && !sba_map_file(mem, memory + lo, hi - lo, fd->real_fd, offset + (off_t) lo, (prot & P_WRITE) != 0)) {
+            if (lo < hi && !sba_map_file(mem, memory + lo, hi - lo, real_fd, base + offset + (off_t) lo, (prot & P_WRITE) != 0)) {
                 sba_zero(mem, memory + lo, hi - lo);
                 lo = hi = 0;
             }
@@ -795,7 +805,7 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
                 if (part == 1 && lo >= hi)
                     break;
                 while (from < to) {
-                    ssize_t n = pread(fd->real_fd, memory + from, to - from, offset + (off_t) from);
+                    ssize_t n = pread(real_fd, memory + from, to - from, base + offset + (off_t) from);
                     if (n <= 0)
                         break;
                     from += n;
@@ -810,6 +820,8 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
         }
     }
 #endif
+    const off_t in_file = offset;
+    offset += base;
     off_t real_offset = (offset / real_page_size) * real_page_size;
     off_t correction = offset - real_offset;
     size_t map_size = (pages * PAGE_SIZE) + correction;
@@ -819,8 +831,8 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
     // entries as its pages are used (pt_map_lazy_data, mem_ptr): an entry
     // per page up front is 28 GB for 2 TiB. The host mapping is the file
     // itself, past its end too, as below.
-    if ((mmap_flags & MAP_SHARED) && pages >= LAZY_FILE_PAGES) {
-        char *memory = mmap(NULL, map_size, mmap_prot, mmap_flags, fd->real_fd, real_offset);
+    if ((mmap_flags & MAP_SHARED) && pages >= LAZY_FILE_PAGES && fd != NULL) {
+        char *memory = mmap(NULL, map_size, mmap_prot, mmap_flags, real_fd, real_offset);
         if (memory == MAP_FAILED)
             return _ENOMEM;
         struct data *data = data_new(memory, map_size);
@@ -829,7 +841,7 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
             return _ENOMEM;
         }
         data->fd = fd_retain(fd);
-        data->file_offset = offset;
+        data->file_offset = in_file;
         int err = pt_map_lazy_data(mem, start, pages, prot, data, correction);
         if (err < 0) {
             data->refcount = 1;
@@ -838,11 +850,8 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
         return err;
     }
 
-    struct stat st;
-    int have_stat = (fstat(fd->real_fd, &st) == 0);
-
     // Check if the mapping extends beyond the file size.
-    if (have_stat && (off_t)(real_offset + map_size) > st.st_size) {
+    if (size >= 0 && (off_t)(real_offset + map_size) > base + size) {
         // A shared mapping is the file itself, past its end too: the host
         // maps it, and what the file comes to hold there (grown, then
         // written through another descriptor) shows in the mapping, as on
@@ -851,9 +860,10 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
         // it back), bbolt (etcd) maps a database read-only far past its end
         // and reads pages it grows the file to and writes with pwrite(): a
         // zero-filled copy of the tail would be stale for good.
-        if (mmap_flags & MAP_SHARED) {
+        // (Not one that is a part of a larger file: what comes after it is another's.)
+        if ((mmap_flags & MAP_SHARED) && base == 0) {
             char *memory = mmap(NULL, map_size,
-                    mmap_prot, mmap_flags, fd->real_fd, real_offset);
+                    mmap_prot, mmap_flags, real_fd, real_offset);
             if (memory != MAP_FAILED) {
                 return pt_map(mem, start, pages, memory, correction, prot);
             }
@@ -867,8 +877,8 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
         // it: lib/modules made every JVM pay 124MB.
         if (!((mmap_flags & MAP_SHARED) && (mmap_prot & PROT_WRITE)) &&
                 real_offset + (off_t) map_size <=
-                (st.st_size + real_page_size - 1) / real_page_size * real_page_size) {
-            char *memory = mmap(NULL, map_size, mmap_prot, mmap_flags, fd->real_fd, real_offset);
+                (base + size + real_page_size - 1) / real_page_size * real_page_size) {
+            char *memory = mmap(NULL, map_size, mmap_prot, mmap_flags, real_fd, real_offset);
             if (memory != MAP_FAILED)
                 return pt_map(mem, start, pages, memory, correction, prot);
         }
@@ -879,14 +889,14 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
         if (memory == MAP_FAILED)
             return _ENOMEM;
         size_t file_bytes = 0;
-        if (st.st_size > real_offset)
-            file_bytes = st.st_size - real_offset;
+        if (base + size > real_offset)
+            file_bytes = base + size - real_offset;
         if (file_bytes > map_size)
             file_bytes = map_size;
         size_t file_map_size = (file_bytes / real_page_size) * real_page_size;
         if (file_map_size > 0) {
             char *file_map = mmap(memory, file_map_size,
-                    mmap_prot, mmap_flags | MAP_FIXED, fd->real_fd, real_offset);
+                    mmap_prot, mmap_flags | MAP_FIXED, real_fd, real_offset);
             if (file_map == MAP_FAILED)
                 file_map_size = 0;
         }
@@ -894,7 +904,7 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
             size_t remaining = file_bytes - file_map_size;
             size_t total_read = 0;
             while (total_read < remaining) {
-                ssize_t n = pread(fd->real_fd, memory + file_map_size + total_read,
+                ssize_t n = pread(real_fd, memory + file_map_size + total_read,
                                   remaining - total_read,
                                   real_offset + file_map_size + total_read);
                 if (n <= 0) break;
@@ -908,7 +918,7 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
     }
 
     char *memory = mmap(NULL, map_size,
-            mmap_prot, mmap_flags, fd->real_fd, real_offset);
+            mmap_prot, mmap_flags, real_fd, real_offset);
     if (memory == MAP_FAILED)
         return _ENOMEM;
 
