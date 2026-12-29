@@ -121,10 +121,14 @@ static void watch_free(struct watch *watch, bool ignored) {
 }
 
 // Report `mask` to the watches on the first `len` bytes of `path`.
+// The mount namespace the paths are of: the caller's, but for inotify_path_event_in().
+static __thread unsigned events_ns;
+
 static void notify_watches(const char *path, size_t len, uint32_t mask, uint32_t cookie, const char *name) {
+    const unsigned ns = events_ns != 0 ? events_ns : ns_current(NS_MNT)->number;
     struct watch *watch, *tmp;
     list_for_each_entry_safe(path_bucket(path, len), watch, tmp, by_path) {
-        if (strncmp(watch->path, path, len) != 0 || watch->path[len] != '\0' || watch->ns != ns_current(NS_MNT)->number)
+        if (strncmp(watch->path, path, len) != 0 || watch->path[len] != '\0' || watch->ns != ns)
             continue;
         if (!(watch->mask & mask & IN_ALL_EVENTS_))
             continue;
@@ -150,6 +154,12 @@ void inotify_path_event(const char *path, uint32_t mask) {
     if (!(mask & IN_CREATE_))
         notify_self(path, mask);
     unlock(&inotify_lock);
+}
+
+void inotify_path_event_in(unsigned ns, const char *path, uint32_t mask) {
+    events_ns = ns;
+    inotify_path_event(path, mask);
+    events_ns = 0;
 }
 
 void inotify_fd_event(struct fd *fd, uint32_t mask) {

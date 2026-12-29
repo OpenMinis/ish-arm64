@@ -16,6 +16,7 @@
 #include "fs/tty.h"
 #include "kernel/mm.h"
 #include "kernel/ptrace.h"
+#include "kernel/cgroup.h"
 
 // Architecture-specific register access for fork/clone
 #if defined(GUEST_ARM64)
@@ -294,8 +295,8 @@ fail_free_mem:
     return err;
 }
 
-dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t ctid) {
-    STRACE("clone(0x%x, 0x%x, 0x%x, 0x%x, 0x%x)", flags, stack, ptid, tls, ctid);
+// `into`: the control group it begins in, NULL for the caller's.
+static dword_t do_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t ctid, struct cgroup *into, bool clear_sighand) {
     if (flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS & ~CLONE_NS_FLAGS) {
         FIXME("unimplemented clone flags 0x%x", flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS & ~CLONE_NS_FLAGS);
         return _EINVAL;
@@ -327,7 +328,17 @@ dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t c
     struct task *task = task_create_(current);
     if (task == NULL)
         return _ENOMEM;
-    int err = copy_task(task, flags, stack, ptid, tls, ctid);
+    int err = cgroup_fork(task, into);
+    if (err == 0)
+        err = copy_task(task, flags, stack, ptid, tls, ctid);
+    if (err == 0 && into != NULL && !(flags & CLONE_VM_)) {
+        mm_retain(task->mm);
+        cgroup_mem_move(task->mm, into);
+    }
+    if (err == 0 && clear_sighand)
+        for (int sig = 0; sig < NUM_SIGS; sig++)
+            if (task->sighand->action[sig].handler != SIG_IGN_)
+                task->sighand->action[sig] = (struct sigaction_) {.handler = SIG_DFL_};
     if (err < 0) {
         // FIXME: there is a window between task_create_ and task_destroy where
         // some other thread could get a pointer to the task.
@@ -392,6 +403,11 @@ dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t c
     return pid;
 }
 
+dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t ctid) {
+    STRACE("clone(0x%x, 0x%x, 0x%x, 0x%x, 0x%x)", flags, stack, ptid, tls, ctid);
+    return do_clone(flags, stack, ptid, tls, ctid, NULL, false);
+}
+
 // Linux clone3 clone_args structure (uapi/linux/sched.h). All fields u64.
 // We read only the subset iSH's sys_clone supports.
 struct clone_args_ {
@@ -432,8 +448,23 @@ dword_t sys_clone3(addr_t args_addr, dword_t size) {
     if (args.stack != 0)
         child_sp = (addr_t)(args.stack + args.stack_size);
 
-    return sys_clone(flags, child_sp, (addr_t)args.parent_tid,
-                     (addr_t)args.tls, (addr_t)args.child_tid);
+    if (args.flags & ~(0xffffffffull | CLONE_CLEAR_SIGHAND_ | CLONE_INTO_CGROUP_))
+        return _EINVAL;
+    if (args.flags & CLONE_CLEAR_SIGHAND_ && args.flags & CLONE_SIGHAND_)
+        return _EINVAL;
+    struct cgroup *into = NULL;
+    if (args.flags & CLONE_INTO_CGROUP_) {
+        if (args.cgroup > INT_MAX)
+            return _EINVAL;
+        into = cgroup_of_fd((fd_t) args.cgroup);
+        if (IS_ERR(into))
+            return PTR_ERR(into);
+    }
+    dword_t pid = do_clone(flags, child_sp, (addr_t)args.parent_tid,
+                     (addr_t)args.tls, (addr_t)args.child_tid, into, args.flags & CLONE_CLEAR_SIGHAND_);
+    if (into != NULL)
+        cgroup_release(into);
+    return pid;
 }
 
 dword_t sys_fork() {

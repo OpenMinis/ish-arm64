@@ -15,6 +15,7 @@
 #include "emu/tlb.h"
 #include "kernel/hvf.h"
 #include "kernel/ns.h"
+#include "kernel/cgroup.h"
 
 __thread struct task *current;
 
@@ -83,6 +84,8 @@ struct task *task_create_(struct task *parent) {
     if (parent != NULL)
         *task = *parent;
     task->pid_ns = NULL;    // (pid_ns_join)
+    task->cgroup = NULL;    // (cgroup_fork)
+    memset(&task->cgroup_members, 0, sizeof(task->cgroup_members));
     task->thread_running = false;
     task->io_rchar = task->io_wchar = task->io_syscr = task->io_syscw = 0;
 #ifdef _WIN32
@@ -179,6 +182,7 @@ static void flush_deferred_frees(void) {
 void task_destroy(struct task *task) {
     sockrestart_task_gone(task);
     cpu_poll_release(&task->cpu);
+    cgroup_forget(task);
     list_remove(&task->siblings);
     pid_get(task->pid)->task = NULL;
     if (task->pid_ns != NULL && task->pid_ns->init == task)
@@ -329,6 +333,9 @@ void task_run_current() {
 #else
     pthread_cleanup_push(task_run_tlb_cleanup, tlb);
 #endif
+
+    if (current->cgroup != NULL && cgroup_is_paused())
+        cgroup_pause();
 
     while (true) {
         // Check for group exit before entering JIT — this catches threads

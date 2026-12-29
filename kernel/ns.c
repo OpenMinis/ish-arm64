@@ -17,6 +17,7 @@ const struct ns_type *const ns_types[NS_COUNT] = {
     [NS_MNT] = &mnt_ns_type,
     [NS_PID] = &pid_ns_type,
     [NS_NET] = &net_ns_type,
+    [NS_CGROUP] = &cgroup_ns_type,
 };
 
 int ns_type_by_name(const char *name) {

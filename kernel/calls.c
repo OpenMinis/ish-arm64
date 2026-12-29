@@ -21,6 +21,7 @@
 #include "fs/notify.h"
 #include "fs/real.h"
 #include "kernel/ns.h"
+#include "kernel/cgroup.h"
 
 // Linux never maps below vm.mmap_min_addr (64KB by default), so a read there
 // always faults natively. The read-fault recoveries below emulate reads that
@@ -172,6 +173,7 @@ static _Thread_local int stuck_pc_count = 0;
 
 void handle_interrupt(int interrupt) {
     struct cpu_state *cpu = &current->cpu;
+    current->in_kernel = true;
     if (interrupt == INT_SYSCALL) {
         ISH_SIGNPOST_SCOPE_BEGIN(syscall, "syscall", _sc_spid);
 #if defined(GUEST_X86_64)
@@ -647,6 +649,7 @@ void handle_interrupt(int interrupt) {
                         (unsigned long long)cpu->regs[29]);
             }
             do_exit_group(SIGSEGV_);
+            current->in_kernel = false;
             return;
         }
 #endif
@@ -1640,6 +1643,9 @@ void handle_interrupt(int interrupt) {
             wait_for_ignore_signals(&group->stopped_cond, &group->lock, NULL);
         unlock(&group->lock);
     }
+    if (current->cgroup != NULL && cgroup_is_paused())
+        cgroup_pause();
+    current->in_kernel = false;
 }
 
 void dump_maps(void) {

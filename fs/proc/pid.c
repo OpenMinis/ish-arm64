@@ -12,6 +12,7 @@
 #include "kernel/ns.h"
 #include "util/sync.h"
 #include "fs/path.h"
+#include "kernel/cgroup.h"
 
 static void proc_pid_getname(struct proc_entry *entry, char *buf) {
     sprintf(buf, "%d", proc_nr(entry->pid));
@@ -839,11 +840,19 @@ static int proc_pid_cwd_readlink(struct proc_entry *entry, char *buf) {
 }
 
 
-// No cgroup file system: every task is in the root of the v2 hierarchy, and
-// looks for limits in vain below /sys/fs/cgroup.
-static int proc_pid_cgroup_show(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    proc_printf(buf, "0::/\n");
-    return 0;
+// Its control group, as the reader's namespace sees it.
+static int proc_pid_cgroup_show(struct proc_entry *entry, struct proc_data *buf) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    struct cgroup *group = cgroup_of(task);
+    proc_put_task(task);
+    char path[MAX_PATH];
+    int err = cgroup_path(group, cgroup_current_root(), path, sizeof(path));
+    if (err == 0)
+        proc_printf(buf, "0::%s%s\n", path, group->dead ? " (deleted)" : "");
+    cgroup_release(group);
+    return err;
 }
 
 static int proc_pid_oom_score_show(struct proc_entry *entry, struct proc_data *buf) {
@@ -959,7 +968,6 @@ static int proc_pid_ns_readlink(struct proc_entry *entry, char *buf) {
         strcpy(buf, text); \
         return 0; \
     }
-PROC_NS_LINK(cgroup, "cgroup:[4026531835]")
 static int proc_pid_ns_pid_for_children_readlink(struct proc_entry *entry, char *buf) {
     struct task *task = proc_get_task(entry);
     if (task == NULL)
@@ -974,7 +982,7 @@ static int proc_pid_ns_pid_for_children_readlink(struct proc_entry *entry, char 
 PROC_NS_LINK(time, "time:[4026531834]")
 PROC_NS_LINK(time_for_children, "time:[4026531834]")
 static struct proc_children proc_pid_ns_children = PROC_CHILDREN({
-    {"cgroup", S_IFLNK, .readlink = proc_pid_ns_cgroup_readlink, .inside = true},
+    {"cgroup", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
     {"ipc", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
     {"mnt", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
     {"net", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},

@@ -103,6 +103,7 @@ reintroduces one of them fails here instead of in a user's shell.
 | Processes by namespace | `CLONE_NEWPID`: numbers of their own in every call and in `/proc`, number 1 that gets the orphans, and whose end is that of all. | `regress_pid_ns.c` |
 | The network by namespace | `CLONE_NEWNET`: a loopback of its own and nothing else, down until `ip link set lo up`; ports and abstract names that others do not see. | `regress_net_ns.c` |
 | Users by namespace | `CLONE_NEWUSER`: somebody who is not root is it in one of their own, over what belongs to that and nothing else; `uid_map`, `gid_map` and `setgroups`; mounts from outside stay as they are. | `regress_user_ns.c` |
+| `regress_cgroup.c` | control groups | Version 2: the tree and its files, membership, `clone3(CLONE_INTO_CGROUP)`, pids.max, memory.max and the choice of what has to go, cpu.max, freezing, cgroup.kill, events by poll and inotify, the namespace, a subtree given to a user |
 
 ## Running
 

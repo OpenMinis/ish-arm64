@@ -31,6 +31,8 @@ static inline bool inotify_active(void) {
 // `path` is absolute and normalized. Reported to a watch on the path itself
 // and, with the last component as the name, to a watch on its directory.
 void inotify_path_event(const char *path, uint32_t mask);
+// The same for a path of that mount namespace.
+void inotify_path_event_in(unsigned ns, const char *path, uint32_t mask);
 // An open file: its path is looked up.
 void inotify_fd_event(struct fd *fd, uint32_t mask);
 void inotify_removed(const char *path, bool is_dir, bool last_link);

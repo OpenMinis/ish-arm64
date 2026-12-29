@@ -140,6 +140,8 @@ struct mount *mount_find(char *path);
 void mount_retain(struct mount *mount);
 void mount_release(struct mount *mount);
 struct vfsmount *vfsmount_retain(struct vfsmount *place);
+// Every place where a file system of that kind is, with mounts_lock.
+void mounts_of(const struct fs_ops *fs, void (*each)(struct vfsmount *place, void *arg), void *arg);
 void vfsmount_release(struct vfsmount *place);
 bool vfsmount_readonly(struct vfsmount *place);
 // Makes of a path in the file system the one the caller finds it by.

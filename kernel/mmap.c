@@ -12,6 +12,7 @@
 #include "kernel/sba.h"
 #include "util/verbosetrace.h"
 #include "kernel/mm.h"
+#include "kernel/cgroup.h"
 
 #if ANON_MMAP_LIMIT_PAGES > 0
 _Atomic long anon_page_count;
@@ -278,6 +279,7 @@ struct mm *mm_new() {
         return NULL;
     mm->seq = atomic_fetch_add(&g_mm_seq, 1);
     mem_init(&mm->mem);
+    cgroup_mem_begin(&mm->mem, NULL);
     mm->start_brk = mm->brk = 0; // should get overwritten by exec
     mm->exefile = NULL;
     mm->refcount = 1;
@@ -299,6 +301,7 @@ struct mm *mm_copy(struct mm *mm) {
     // the "same seq twice" rule would fire on every fork+exit pair.
     new_mm->seq = atomic_fetch_add(&g_mm_seq, 1);
     mem_init(&new_mm->mem);
+    cgroup_mem_begin(&new_mm->mem, &mm->mem);
     fd_retain(new_mm->exefile);
     write_wrlock(&mm->mem.lock);
 #if ISH_HOST_VM
@@ -349,6 +352,7 @@ void mm_release_from(struct mm *mm, const char *caller) {
         printk("[iSH][MM-RELEASE] pid=%d mm=%p seq=%llu refcount→0, caller=%s\n",
                current ? current->pid : -1, (void *) mm,
                (unsigned long long) seq, caller);
+        cgroup_mem_end(&mm->mem);
         if (mm->exefile != NULL)
             fd_close(mm->exefile);
 #if ISH_MAC_OPT

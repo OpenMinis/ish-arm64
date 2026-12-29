@@ -733,7 +733,8 @@ static int proc_show_partitions(struct proc_entry *UNUSED(entry), struct proc_da
     return 0;
 }
 static int proc_show_cgroups(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    proc_printf(buf, "#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
+    // (hierarchy 0: they are in the one of version 2)
+    proc_printf(buf, "#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpu\t0\t1\t1\ncpuacct\t0\t1\t1\nmemory\t0\t1\t1\npids\t0\t1\t1\n");
     return 0;
 }
 static int proc_show_interrupts(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
@@ -849,7 +850,7 @@ static int proc_show_filesystems(struct proc_entry *UNUSED(entry), struct proc_d
     // The types of /proc/mounts, the disk-backed ones without "nodev":
     // psutil's disk_partitions (glances, many monitors) lists a mount only
     // when its type is a disk type here.
-    proc_printf(buf, "nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevpts\n\tfake\n\treal\n");
+    proc_printf(buf, "nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevpts\nnodev\tcgroup2\n\tfake\n\treal\n");
     return 0;
 }
 
@@ -1240,12 +1241,17 @@ static struct proc_children sys_dev_children = PROC_CHILDREN({
     {"block", S_IFDIR, .readdir = proc_readdir_none},
     {"char", S_IFDIR, .readdir = proc_readdir_none},
 });
+// Where the control groups are mounted.
+static struct proc_children sys_fs_children = PROC_CHILDREN({
+    {"cgroup", S_IFDIR, .readdir = proc_readdir_none},
+});
 static struct proc_children sys_children = PROC_CHILDREN({
     {"block", S_IFDIR, .readdir = proc_readdir_none},
     {"class", S_IFDIR, .children = &sys_class_children},
     {"dev", S_IFDIR, .children = &sys_dev_children},
     {"devices", S_IFDIR, .children = &sys_devices_children},
     {"firmware", S_IFDIR, .children = &sys_firmware_children},
+    {"fs", S_IFDIR, .children = &sys_fs_children},
     {"kernel", S_IFDIR, .children = &sys_kernel_children},
 });
 struct proc_dir_entry sys_root = {NULL, S_IFDIR, .children = &sys_children};

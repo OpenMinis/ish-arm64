@@ -38,6 +38,7 @@ static void mem_changed_range(struct mem *mem, page_t start, pages_t pages);
 static struct mmu_ops mem_mmu_ops;
 
 #include "kernel/mm.h"
+#include "kernel/cgroup.h"
 #include "emu/tlb.h"
 
 #ifdef FASTMEM
@@ -551,6 +552,20 @@ struct pt_entry *mem_pt(struct mem *mem, page_t page) {
     return entry;
 }
 
+// The pages that count for a control group: anonymous, a process's own, and with
+// any permission at all.
+static bool page_counts(unsigned flags) {
+    return (flags & P_ANONYMOUS) && !(flags & P_SHARED) && anon_page_is_charged(flags);
+}
+static inline void mem_charge(struct mem *mem, int delta, unsigned flags) {
+    if (!page_counts(flags))
+        return;
+    if (mem->cgroup != NULL)
+        cgroup_mem_charge(mem, delta);
+    else
+        mem->charged += delta;
+}
+
 // Every write that puts a page in a pt_entry or takes it out adjusts the L2
 // node's count for the L3 table (struct pt_node.used).
 static void pt_used_adjust(struct mem *mem, page_t page, int delta, unsigned flags) {
@@ -564,6 +579,7 @@ static void pt_used_adjust(struct mem *mem, page_t page, int delta, unsigned fla
         __atomic_store_n(&mem->resident_peak, now, __ATOMIC_RELAXED);
     if (flags & P_SHARED)
         __atomic_add_fetch(&mem->resident_shared, (uint64_t) (int64_t) delta, __ATOMIC_RELAXED);
+    mem_charge(mem, delta, flags);
 }
 
 static void mem_pt_del(struct mem *mem, page_t page) {
@@ -1185,6 +1201,10 @@ int pt_map_data(struct mem *mem, page_t start, pages_t pages, struct data *data,
             pt_used_adjust(mem, page, 1, flags);
         else if ((pt->flags ^ flags) & P_SHARED)   // replaced in place with the other kind
             __atomic_add_fetch(&mem->resident_shared, (flags & P_SHARED) ? 1 : (uint64_t) -1, __ATOMIC_RELAXED);
+        if (pt->data != NULL) {
+            mem_charge(mem, -1, pt->flags);
+            mem_charge(mem, 1, flags);
+        }
         pt->offset = ((page - start) << PAGE_BITS) + offset;
         pt->flags = flags;
         __atomic_store_n(&pt->data, data, __ATOMIC_RELEASE);   // last: the entry is in use from here (mem_pt)
@@ -2223,6 +2243,8 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
         }
         int old_flags = entry->flags;
         entry->flags = flags | (old_flags & P_META_FLAGS);
+        if (page_counts(old_flags) != page_counts(entry->flags))
+            mem_charge(mem, page_counts(old_flags) ? -1 : 1, page_counts(old_flags) ? old_flags : entry->flags);
 #if ANON_MMAP_LIMIT_PAGES > 0
         // [T-ish-anon-count-mprotect] mprotect can flip the very predicate the
         // charge/uncharge pair is keyed on, so the count has to follow it.
@@ -2341,6 +2363,7 @@ static pages_t fm_fork_copy_(struct mem *src, struct mem *dst, page_t page) {
         free(written);
         return 0;
     }
+    mem_pt(dst, page)->data->origin = data_origin(sd);
     struct data *dd = mem_pt(dst, page)->data;
     dd->window = true;
     dd->name = sd->name;
@@ -2476,6 +2499,7 @@ static pages_t fm_fork_plain(struct mem *src, struct mem *dst, page_t page) {
         }
         struct data *dd = mem_pt(dst, page + i)->data;
         dd->name = sd->name;
+        dd->origin = data_origin(sd);
         if (sd->fd != NULL) {
             dd->fd = fd_retain(sd->fd);
             dd->file_offset = sd->file_offset + mem_pt(src, page + i)->offset;
@@ -3253,4 +3277,71 @@ void mem_coredump(struct mem *mem, const char *file) {
     }
     printk("dumped %d pages\n", pages);
     close(fd);
+}
+
+uint64_t data_origin(struct data *data) {
+    static _Atomic uint64_t last;
+    if (data->origin == 0)
+        data->origin = ++last;
+    return data->origin;
+}
+
+#if !defined(_WIN32) && defined(GUEST_64BIT)
+#ifndef MINCORE_COPIED
+#define MINCORE_COPIED 0    // only Darwin tells who has written since
+#endif
+// What the host says of the memory around the last address asked for.
+struct host_pages { char *from; size_t count; unsigned char is[256]; };
+static unsigned host_page(struct host_pages *near, struct data *data, char *at) {
+    char *page = (char *) ((uintptr_t) at & ~(uintptr_t) (real_page_size - 1));
+    size_t n = near->from != NULL && page >= near->from ? (size_t) (page - near->from) / real_page_size : near->count;
+    if (n >= near->count) {
+        size_t left = ((char *) data->data + data->size - page + real_page_size - 1) / real_page_size;
+        near->from = page;
+        near->count = left > sizeof(near->is) ? sizeof(near->is) : left;
+        if (mincore(page, near->count * real_page_size, (void *) near->is) < 0) {
+            near->count = 1;
+            if (mincore(page, real_page_size, (void *) near->is) < 0)
+                near->is[0] = 0;
+        }
+        n = 0;
+    }
+    return near->is[n];
+}
+#endif
+
+long mem_touched(struct mem *mem, struct mem *first) {
+#if defined(_WIN32) || !defined(GUEST_64BIT)
+    (void) first;
+    return mem->charged;
+#else
+    long count = 0;
+    struct host_pages here = {}, there = {};
+    if (first != NULL)
+        read_wrlock(&first->lock);
+    read_wrlock(&mem->lock);
+    for (page_t page = 0; page < MEM_PAGES && mem->charged > 0; mem_next_page(mem, &page)) {
+        struct pt_entry *entry = mem_pt(mem, page);
+        if (entry == NULL || !page_counts(entry->flags) || entry->flags & P_UNTOUCHED)
+            continue;
+        unsigned is = host_page(&here, entry->data, (char *) entry->data->data + entry->offset);
+        if (!(is & 1))
+            continue;
+        struct pt_entry *same = first != NULL ? mem_pt(first, page) : NULL;
+        if (same != NULL && same->offset == entry->offset) {
+            if (same->data == entry->data)
+                continue;
+            if (entry->data->origin != 0 && same->data->origin == entry->data->origin && !(is & MINCORE_COPIED)) {
+                is = host_page(&there, same->data, (char *) same->data->data + same->offset);
+                if (is & 1 && !(is & MINCORE_COPIED))
+                    continue;
+            }
+        }
+        count++;
+    }
+    read_wrunlock(&mem->lock);
+    if (first != NULL)
+        read_wrunlock(&first->lock);
+    return count;
+#endif
 }

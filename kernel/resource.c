@@ -463,3 +463,16 @@ int_t sys_ioprio_get(int_t UNUSED(which), int_t UNUSED(who), int_t UNUSED(ioprio
 int_t sys_ioprio_set(int_t UNUSED(which), int_t UNUSED(who), int_t UNUSED(ioprio)) {
     return 0;
 }
+
+struct rusage_ rusage_of(struct task *task) {
+    return task == current ? rusage_get_current() : !task->thread_running ? (struct rusage_) {} : rusage_get_task(task);
+}
+struct rusage_ rusage_of_all(void) {
+    struct rusage_ all = {};
+    struct rusage host;
+    if (getrusage(RUSAGE_SELF, &host) == 0) {
+        all.utime = (struct timeval_) {host.ru_utime.tv_sec, host.ru_utime.tv_usec};
+        all.stime = (struct timeval_) {host.ru_stime.tv_sec, host.ru_stime.tv_usec};
+    }
+    return all;
+}

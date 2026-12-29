@@ -22,6 +22,7 @@
 #include "kernel/hvf.h"
 #include "fs/fd.h"
 #include "fs/tty.h"
+#include "kernel/cgroup.h"
 #ifdef ISH_JIT
 #include "asbestos/guest-arm64/jit.h"
 #endif
@@ -240,6 +241,7 @@ noreturn void do_exit(int status) {
     rusage_add(&current->group->rusage, &rusage);
     struct rusage_ group_rusage = current->group->rusage;
     unlock(&current->group->lock);
+    cgroup_exit(current);
     // release the sighand (may already be NULL if another thread in the group
     // exited concurrently and released it, e.g. after safety-valve SIGUSR1)
     // [FIX-261120-04] A sender without pids_lock (a timer thread) may be

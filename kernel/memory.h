@@ -84,6 +84,11 @@ struct mem {
     uint64_t resident, resident_peak;
     unsigned hint_redirects;   // mmap hints above the shadow window sent into it so far (kernel/mmap.c)
     uint64_t resident_shared;  // of resident, the P_SHARED pages (statm's shared column); kept by pt_used_adjust
+    // Anonymous pages, touched or not, and the control group they count for
+    // (kernel/cgroup.h; NULL: the root). Changed as `resident`.
+    long charged;
+    struct cgroup *cgroup;
+    uint64_t family;    // the same for all that came of one by fork()
 };
 
 // Address space layout for ARM64 guest.
@@ -149,6 +154,11 @@ struct mem {
     wrlock_t lock;
     lock_t cow_lock;
     uint64_t resident, resident_peak;   // not kept on this variant
+    // Anonymous pages, touched or not, and the control group they count for
+    // (kernel/cgroup.h; NULL: the root). Changed as `resident`.
+    long charged;
+    struct cgroup *cgroup;
+    uint64_t family;    // the same for all that came of one by fork()
 };
 #endif
 
@@ -198,6 +208,10 @@ void mem_destroy(struct mem *mem);
 void mem_changed_pub(struct mem *mem);
 // Return the pagetable entry for the given page
 struct pt_entry *mem_pt(struct mem *mem, page_t page);
+// How many of its anonymous pages the host has in memory: that were touched. Those
+// that it has in common with `first` (mem_family) since a fork() do not count.
+long mem_touched(struct mem *mem, struct mem *first);
+uint64_t data_origin(struct data *data);
 // Increment *page, skipping over unallocated page directories. Intended to be
 // used as the incremenent in a for loop to traverse mappings.
 void mem_next_page(struct mem *mem, page_t *page);
@@ -219,6 +233,10 @@ struct data {
     struct fd *lazy_fd;
     int64_t lazy_off;
 #endif
+
+    // fork() where each side has pages of its own, that the host keeps in common
+    // until one is written: the same number for both, 0 before (data_origin).
+    uint64_t origin;
 
     // for display in /proc/pid/maps
     struct fd *fd;

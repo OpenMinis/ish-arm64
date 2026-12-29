@@ -1102,6 +1102,7 @@ struct data *sba_fork_page(struct sba_fork *f, struct data *sd, page_t page) {
         dd = malloc(sizeof(*dd));
         if (dd == NULL)
             return NULL;
+        data_origin(sd);
         *dd = *sd;
         dd->data = f->dst->sba->base + ((char *) sd->data - f->src->sba->base);
         dd->refcount = 0;

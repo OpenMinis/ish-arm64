@@ -50,6 +50,14 @@ struct task {
 
     struct fdtable *files;
     struct fs_info *fs;
+    // kernel/cgroup.h: its group, NULL: the root; its place there while it lives;
+    // the CPU time it had when it came there; and whether it stands still.
+    struct cgroup *cgroup;
+    struct list cgroup_members;
+    uint64_t cgroup_user, cgroup_system, cgroup_looked;
+    bool cgroup_paused;
+    bool cgroup_still;  // (while a freeze is awaited) in the kernel, without using any time
+    bool in_kernel;     // handle_interrupt()
     struct nsproxy *nsproxy; // kernel/ns.h; NULL once it is on its way out
 
     // locked by sighand->lock

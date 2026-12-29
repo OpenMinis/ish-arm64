@@ -1454,6 +1454,19 @@ else
     status=1
 fi
 
+# Control groups, version 2.
+echo
+echo "########## control groups, version 2 ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_cgroup" tests/regress/regress_cgroup.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_cgroup 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_cgroup"
+else
+    echo "failed to build regress_cgroup" >&2
+    status=1
+fi
+
 echo
 if [ "$status" = "0" ]; then
     echo "regress: all cases passed"

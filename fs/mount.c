@@ -13,6 +13,7 @@
 #include "fs/path.h"
 #include "fs/real.h"
 #include "fs/netfs.h"
+#include "kernel/cgroup.h"
 
 #define MAX_FILESYSTEMS 10
 static const struct fs_ops *filesystems[MAX_FILESYSTEMS] = {
@@ -21,6 +22,7 @@ static const struct fs_ops *filesystems[MAX_FILESYSTEMS] = {
     &sysfs,
     &devptsfs,
     &tmpfs,
+    &cgroupfs,
     // [T-netfs-host-call] Registered always, used only when the host mounts one.
     &netfs,
 };
@@ -456,6 +458,15 @@ void mnt_ns_lock(struct mnt_ns *ns) {
         place->locked = place->parent != NULL;
         place->locked_flags = place->flags & MS_LOCKABLE;
     }
+    unlock(&mounts_lock);
+}
+
+void mounts_of(const struct fs_ops *fs, void (*each)(struct vfsmount *place, void *arg), void *arg) {
+    struct vfsmount *place;
+    lock(&mounts_lock);
+    list_for_each_entry(&places, place, all)
+        if (place->mount->fs == fs)
+            each(place, arg);
     unlock(&mounts_lock);
 }
 

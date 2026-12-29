@@ -13,7 +13,7 @@ struct fd;
 struct task;
 
 // (The user namespace first: what is made with it belongs to it.)
-enum { NS_USER, NS_UTS, NS_IPC, NS_MNT, NS_PID, NS_NET, NS_COUNT };
+enum { NS_USER, NS_UTS, NS_IPC, NS_MNT, NS_PID, NS_NET, NS_CGROUP, NS_COUNT };
 struct user_ns;
 
 // Every namespace begins with this.
@@ -134,6 +134,8 @@ struct task *pid_ns_init_of(struct task *task);
 bool pid_ns_is_init(struct task *task);
 // The end of number 1: all others end, before it does. pids_lock goes meanwhile.
 void pid_ns_end(void);
+// kernel/cgroup.c
+extern const struct ns_type cgroup_ns_type;
 // fs/netns.c
 extern const struct ns_type net_ns_type;
 // kernel/shm.c
