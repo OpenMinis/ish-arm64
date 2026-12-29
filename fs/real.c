@@ -18,6 +18,8 @@
 #include <sys/file.h>
 #ifndef _WIN32
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/un.h>
 #endif
 #include <sys/statvfs.h>
@@ -33,6 +35,7 @@
 #include "fs/devices.h"
 #include "fs/real.h"
 #include "fs/fifo.h"
+#include "fs/poll.h"
 #include "kernel/sba.h"
 #define ISH_INTERNAL
 #include "fs/fake.h"
@@ -456,8 +459,46 @@ off_t realfs_lseek(struct fd *fd, off_t offset, int whence) {
     return res;
 }
 
+#if defined(__APPLE__)
+// What poll() says of a socket when the other side has ended, or this one has.
+// Darwin builds it on kqueue and reports POLLHUP as soon as one direction is at its
+// end, without POLLOUT, and POLLPRI with it. On Linux the end of what comes in is
+// POLLIN and POLLRDHUP, and POLLHUP means that both directions are.
+enum { TCP_IS_ESTABLISHED = 4, TCP_IS_CLOSE_WAIT = 5 };    // tcp_fsm.h, which iOS has not
+static int socket_ends(struct fd *fd, const struct sockaddr_storage *name) {
+    struct pollfd r = {.fd = fd->real_fd, .events = POLLIN};
+    struct pollfd w = {.fd = fd->real_fd, .events = POLLOUT};
+    if (poll(&r, 1, 0) < 0)
+        r.revents = 0;
+    if (poll(&w, 1, 0) < 0)
+        w.revents = 0;
+    bool no_more_in = r.revents & POLLHUP, no_more_out = w.revents & POLLHUP;
+    // Of a TCP socket whose other side has ended, the way out never looks shut: ask TCP
+    // itself. Before it has a connection, and after one, it is closed.
+    if (name->ss_family == AF_INET || name->ss_family == AF_INET6) {
+        struct tcp_connection_info info;
+        socklen_t len = sizeof(info);
+        if (getsockopt(fd->real_fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &len) == 0)
+            no_more_out = info.tcpi_state != TCP_IS_ESTABLISHED && info.tcpi_state != TCP_IS_CLOSE_WAIT;
+        else
+            no_more_out = true;
+    }
+    int events = (r.revents & (POLLIN | POLLERR)) | (w.revents & (POLLOUT | POLLERR));
+    if (no_more_in)
+        events |= POLLIN | POLL_RDHUP;
+    if (no_more_out)
+        events |= POLLOUT; // a write fails at once (EPIPE)
+    if (no_more_in && no_more_out)
+        events |= POLLHUP;
+    return events;
+}
+#endif
+
 int realfs_poll(struct fd *fd) {
     struct pollfd p = {.fd = fd->real_fd, .events = POLLPRI};
+#if defined(__linux__)
+    p.events |= POLL_RDHUP;
+#endif
     // prevent POLLNVAL
     int flags = fcntl(fd->real_fd, F_GETFL, 0);
     if ((flags & O_ACCMODE) != O_WRONLY)
@@ -490,44 +531,18 @@ int realfs_poll(struct fd *fd) {
 #if defined(__APPLE__)
     // this is the "WTF is apple smoking" section
 
-    // Darwin builds poll() on kqueue and reports POLLHUP for a socket when
-    // either direction is at EOF: after shutdown(SHUT_WR) on it, or the
-    // peer's shutdown(SHUT_RD). Linux reports it only when both are, or the
-    // peer is gone. Chromium makes its sandbox IPC socketpair one-way with
-    // exactly those two shutdowns, and its handler thread takes POLLHUP to
-    // mean the other side died: it quit at once, and every renderer request
-    // after that waited for ever. So ask about each direction on its own and
-    // keep POLLHUP only when both are shut. Darwin also drops POLLOUT next to
-    // POLLHUP, so take POLLOUT from the write-side answer. Only for AF_UNIX:
-    // a TCP socket whose peer has closed polls writable without EOF even
-    // after its own SHUT_RDWR, so this would lose a real hangup (xnet's
-    // failed connections are exactly that).
     if (p.revents & POLLHUP) {
-        struct sockaddr_storage name;
+        struct sockaddr_storage name = {0};
         socklen_t name_len = sizeof(name);
-        if (getsockname(fd->real_fd, (struct sockaddr *) &name, &name_len) == 0 &&
-                name.ss_family == AF_UNIX) {
-            struct pollfd r = {.fd = fd->real_fd, .events = p.events & (POLLIN | POLLPRI)};
-            struct pollfd w = {.fd = fd->real_fd, .events = POLLOUT};
-            if (r.events == 0 || poll(&r, 1, 0) < 0)
-                r.revents = 0;
-            if (poll(&w, 1, 0) < 0)
-                w.revents = 0;
-            bool rd_eof = r.revents & POLLHUP, wr_eof = w.revents & POLLHUP;
-            int revents = (r.revents & (POLLIN | POLLPRI | POLLERR)) | (w.revents & (POLLOUT | POLLERR));
-            if (wr_eof)
-                revents |= POLLOUT; // as Linux: a shut write side polls writable, and writes fail with EPIPE
-            if (rd_eof && wr_eof)
-                revents |= POLLHUP;
-            p.revents = revents & (p.events | POLLHUP | POLLERR);
-            if (p.revents == 0)
-                return 0;
-        }
+        if (getsockname(fd->real_fd, (struct sockaddr *) &name, &name_len) == 0)
+            return socket_ends(fd, &name);
+        // The end of a pipe that nobody reads is an error on Linux, and can be written:
+        // that fails at once. The end that is read never can be.
+        if ((flags & O_ACCMODE) == O_WRONLY)
+            p.revents = (p.revents & ~POLLHUP) | POLLERR | POLLOUT;
+        else if ((flags & O_ACCMODE) == O_RDWR)
+            p.revents |= POLLOUT;
     }
-
-    // https://github.com/apple/darwin-xnu/blob/a449c6a3b8014d9406c2ddbdc81795da24aa7443/bsd/kern/sys_generic.c#L1856
-    if (p.revents & POLLHUP)
-        p.revents |= POLLOUT;
     // An empty pipe whose writers are gone is POLLIN|POLLHUP here but only
     // POLLHUP on Linux. CoreCLR's PAL worker waits for exactly that bare
     // POLLHUP at shutdown; given POLLIN it spun in ppoll until the 2 s

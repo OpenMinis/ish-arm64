@@ -1077,11 +1077,11 @@ static int real_poll_init(struct real_poll *real) {
 
 static int real_poll_update(struct real_poll *real, int fd, int types, void *data) {
     struct kevent e[3] = {
-        {.filter = EVFILT_READ, .flags = types & (POLL_READ | POLL_HUP) ? EV_ADD : EV_DELETE},
+        {.filter = EVFILT_READ, .flags = types & (POLL_READ | POLL_HUP | POLL_RDHUP) ? EV_ADD : EV_DELETE},
         {.filter = EVFILT_WRITE, .flags = types & POLL_WRITE ? EV_ADD : EV_DELETE},
         {.filter = EVFILT_EXCEPT, .flags = types & POLL_ERR ? EV_ADD : EV_DELETE},
     };
-    if (!(types & POLL_READ) && types & POLL_HUP) {
+    if (!(types & POLL_READ) && types & (POLL_HUP | POLL_RDHUP)) {
         // Set the low water mark really high so we'll only get woken up on a hangup
         e[0].fflags = NOTE_LOWAT;
         e[0].data = INT_MAX;
@@ -1122,7 +1122,7 @@ static int rpe_events(struct real_poll_event *rpe) {
         if (rpe->real.data > 0)
             events |= POLL_READ;
         if (rpe->real.flags & EV_EOF)
-            events |= POLL_HUP;
+            events |= POLL_HUP | POLL_RDHUP;
         return events;
     }
     if (rpe->real.filter == EVFILT_WRITE) return POLL_WRITE;
@@ -1181,7 +1181,7 @@ static int real_poll_init(struct real_poll *real) {
 static int real_poll_update(struct real_poll *real, int fd, int types, void *data) {
     struct real_poll_set *set = real->set;
     bool edge = (types & POLL_EDGETRIGGERED) != 0;
-    types &= POLL_READ | POLL_PRI | POLL_WRITE | POLL_ERR | POLL_HUP;
+    types &= POLL_READ | POLL_PRI | POLL_WRITE | POLL_ERR | POLL_HUP | POLL_RDHUP;
     pthread_mutex_lock(&set->lock);
     int i;
     for (i = 0; i < set->count; i++)

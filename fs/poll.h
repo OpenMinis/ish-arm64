@@ -76,6 +76,7 @@ struct poll_fd {
 #undef POLL_ERR
 #undef POLL_PRI
 #undef POLL_HUP
+#undef POLL_RDHUP
 
 #define POLL_READ 1
 #define POLL_PRI 2
@@ -83,6 +84,7 @@ struct poll_fd {
 #define POLL_ERR 8
 #define POLL_HUP 16
 #define POLL_NVAL 32
+#define POLL_RDHUP 0x2000
 #define POLL_ONESHOT (1 << 30)
 #define POLL_EDGETRIGGERED (1ul << 31)
 struct poll_event {

@@ -868,6 +868,19 @@ else
     echo "failed to build regress_waits" >&2
     status=1
 fi
+
+# What poll(), epoll and select() say of ends that are closed.
+echo
+echo "########## what poll(), epoll and select() say of ends that are closed ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_poll_ends" tests/regress/regress_poll_ends.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_poll_ends 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_poll_ends"
+else
+    echo "failed to build regress_poll_ends" >&2
+    status=1
+fi
 # inotify events for every kind of change, signalfd, and a sigwait loop.
 echo
 echo "########## inotify / signalfd ##########"
