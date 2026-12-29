@@ -208,6 +208,12 @@ static int poll_real_refresh(struct poll *poll, struct fd *fd) {
                 first = pf;
             if (!pf->oneshot_fired)
                 types |= pf->types;
+#if HAVE_EPOLL
+            // Hangups are reported whatever was asked for. Without this a
+            // member that asks for nothing else looks like no member below.
+            if (!pf->oneshot_fired)
+                types |= POLL_HUP | POLL_ERR;
+#endif
         }
     }
     if (fd->ops == &epoll_ops)
