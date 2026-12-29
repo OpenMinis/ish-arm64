@@ -1027,7 +1027,7 @@ static int real_poll_init(struct real_poll *real) {
 static int real_poll_wait(struct real_poll *real, struct real_poll_event *events, int max, struct timespec *timeout) {
     int timeout_millis = -1;
     if (timeout != NULL)
-        timeout_millis = timeout->tv_sec * 1000 + timeout->tv_nsec / 1000000;
+        timeout_millis = timeout->tv_sec * 1000 + (timeout->tv_nsec + 999999) / 1000000;  // never early
     return epoll_wait(real->fd, (struct epoll_event *) events, max, timeout_millis);
 }
 
