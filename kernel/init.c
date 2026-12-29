@@ -1,6 +1,7 @@
 #include <signal.h>
 #include <string.h>
 #include <time.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include "util/timer.h"
 #include "fs/dev.h"
@@ -103,7 +104,27 @@ static struct task *construct_task(struct task *parent) {
     return task;
 }
 
+// What all guests have open is this process's: it needs as many as it may have, not the
+// 256 (macOS) or 1024 (Linux) that a program gets unless it asks.
+static void raise_file_limit(void) {
+#if !defined(_WIN32) && !defined(PLATFORM_NT)
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) < 0)
+        return;
+    rlim_t most = limit.rlim_max, had = limit.rlim_cur;
+    if (most == RLIM_INFINITY || most > 1 << 20)
+        most = 1 << 20;
+    // Darwin has a limit of its own below that, and does not say which.
+    for (; most > had && most > 256; most /= 2) {
+        limit.rlim_cur = most;
+        if (setrlimit(RLIMIT_NOFILE, &limit) == 0)
+            break;
+    }
+#endif
+}
+
 int become_first_process() {
+    raise_file_limit();
     // now seems like a nice time
     establish_signal_handlers();
 #ifndef __APPLE__
