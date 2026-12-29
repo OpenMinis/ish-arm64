@@ -874,6 +874,27 @@ static void zero_range(struct sba_region *r, uint64_t a, uint64_t b) {
     resync(r, a, b);
 }
 
+void *sba_place(struct mem *mem, page_t start, pages_t pages) {
+    uint64_t a = (uint64_t) start << PAGE_BITS, b = ((uint64_t) start + pages) << PAGE_BITS;
+    return mem->sba == NULL || pages == 0 || b > SBA_SPAN || b < a ? NULL : mem->sba->base + a;
+}
+
+void *sba_anon_around(struct mem *mem, page_t start, pages_t pages, uint64_t lo, uint64_t hi, struct sba_region **region) {
+    uint64_t a = (uint64_t) start << PAGE_BITS, b = ((uint64_t) start + pages) << PAGE_BITS;
+    if (lo > 0)
+        zero_range(mem->sba, a, a + lo);
+    if (a + hi < b)
+        zero_range(mem->sba, a + hi, b);
+    atomic_fetch_add(&mem->sba->refs, 1);
+    *region = mem->sba;
+    return mem->sba->base + a;
+}
+
+void sba_zero(struct mem *mem, void *host, size_t len) {
+    uint64_t a = (uint64_t) ((char *) host - mem->sba->base);
+    zero_range(mem->sba, a, a + len);
+}
+
 void *sba_anon(struct mem *mem, page_t start, pages_t pages, struct sba_region **region) {
     if (mem->sba == NULL || pages == 0)
         return NULL;

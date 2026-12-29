@@ -590,7 +590,7 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
     // of the file; the rest is read in.
     if (!(flags & MMAP_SHARED)) {
         struct sba_region *sba = NULL;
-        char *memory = sba_anon(mem, start, pages, &sba);
+        char *memory = sba_place(mem, start, pages);
         if (memory != NULL) {
             struct stat st;
             uint64_t len = (uint64_t) pages * PAGE_SIZE, file = 0;
@@ -603,9 +603,13 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
             if (((at - (uint64_t) offset) & (real_page_size - 1)) == 0) {
                 lo = ((at + real_page_size - 1) & ~(uintptr_t) (real_page_size - 1)) - at;
                 hi = ((at + file) & ~(uintptr_t) (real_page_size - 1)) - at;
-                if (lo >= hi || !sba_map_file(mem, memory + lo, hi - lo, fd->real_fd, offset + (off_t) lo,
-                                              (prot & P_WRITE) != 0))
+                if ((int64_t) lo >= (int64_t) hi)
                     lo = hi = 0;
+            }
+            sba_anon_around(mem, start, pages, lo, hi, &sba);
+            if (lo < hi && !sba_map_file(mem, memory + lo, hi - lo, fd->real_fd, offset + (off_t) lo, (prot & P_WRITE) != 0)) {
+                sba_zero(mem, memory + lo, hi - lo);
+                lo = hi = 0;
             }
             for (int part = 0; part < 2; part++) {
                 uint64_t from = part == 0 ? 0 : hi, to = part == 0 ? (lo < hi ? lo : file) : file;

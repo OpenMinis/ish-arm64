@@ -122,6 +122,12 @@ void sba_destroy(struct mem *mem);
 // Zeroed shadow memory for [start, start + pages), or NULL if the range is
 // not eligible. *region gets a reference for the data object.
 void *sba_anon(struct mem *mem, page_t start, pages_t pages, struct sba_region **region);
+// The same in two steps, for memory that a file will be mapped over in part:
+// where it will be (NULL as sba_anon()), and then all but the bytes [lo, hi) of
+// it zeroed. Those are the caller's, by sba_map_file() or sba_zero().
+void *sba_place(struct mem *mem, page_t start, pages_t pages);
+void *sba_anon_around(struct mem *mem, page_t start, pages_t pages, uint64_t lo, uint64_t hi, struct sba_region **region);
+void sba_zero(struct mem *mem, void *host, size_t len);
 void sba_region_put(struct sba_region *r);
 // [start, start + pages) was unmapped: give back the host pages of the
 // shadow that hold no mapped page any more. mem write-locked.
