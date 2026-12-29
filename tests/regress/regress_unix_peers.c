@@ -1,0 +1,129 @@
+// Who is at the other end of a Unix socket, and the descriptors that go through
+// it: closed by another thread while they are sent or accepted, sent to who never
+// calls accept(), read by who does not ask for them. The emulator ended, or went
+// on with memory that had been given back, or could not be ended.
+//
+// Build: aarch64-linux-gnu-gcc -static -O1 -pthread
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int passed, failed;
+static void check(const char *what, int ok) {
+    printf("%-60s %s\n", what, ok ? "ok" : "FAIL");
+    if (ok) passed++; else failed++;
+}
+
+static atomic_int stop, bad;
+static struct sockaddr_un name = {.sun_family = AF_UNIX, .sun_path = "/tmp/unix-peers/socket"};
+
+static void *connects(void *arg) {
+    (void) arg;
+    while (!stop) {
+        int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        connect(s, (struct sockaddr *) &name, sizeof(name));
+        close(s);
+    }
+    return NULL;
+}
+static void *closes(void *arg) {
+    int next = *(int *) arg;
+    while (!stop)
+        for (int f = next; f < next + 6; f++)
+            close(f);
+    return NULL;
+}
+
+
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    mkdir("/tmp/unix-peers", 0700);
+    unlink(name.sun_path);
+
+    // a descriptor that is sent while it is closed
+    int pair[2];
+    socketpair(AF_UNIX, SOCK_DGRAM, 0, pair);
+    fcntl(pair[1], F_SETFL, O_NONBLOCK);
+    int next = dup(0);
+    close(next);
+    pthread_t closer;
+    stop = 0;
+    pthread_create(&closer, NULL, closes, &next);
+    int sent = 0;
+    for (int i = 0; i < 4000; i++) {
+        int f = open("/dev/null", O_RDONLY);
+        char byte = 'x';
+        struct iovec iov = {&byte, 1};
+        union { char buf[CMSG_SPACE(sizeof(int) * 2)]; struct cmsghdr align; } u;
+        memset(&u, 0, sizeof(u));
+        struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof(u.buf)};
+        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int) * 2);
+        memcpy(CMSG_DATA(c), (int[]) {0, f}, sizeof(int) * 2);
+        ssize_t n = sendmsg(pair[0], &msg, MSG_DONTWAIT);
+        if (n < 0 && errno != EBADF)
+            bad++;
+        if (n == 1) {
+            sent++;
+            struct msghdr in = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof(u.buf)};
+            if (recvmsg(pair[1], &in, MSG_CMSG_CLOEXEC) == 1 && in.msg_controllen >= CMSG_LEN(sizeof(int) * 2)) {
+                int came[2];
+                memcpy(came, CMSG_DATA(CMSG_FIRSTHDR(&in)), sizeof(came));
+                close(came[0]);
+                close(came[1]);
+            }
+        }
+        close(f);
+    }
+    stop = 1;
+    pthread_join(closer, NULL);
+    check("a descriptor sent while it is closed", bad == 0);
+
+    // a connection that is closed by its number before accept() returns
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    check("listen", bind(s, (struct sockaddr *) &name, sizeof(name)) == 0 && listen(s, 16) == 0);
+    next = dup(0);
+    close(next);
+    pthread_t other[2];
+    stop = 0;
+    pthread_create(&other[0], NULL, connects, NULL);
+    pthread_create(&other[1], NULL, closes, &next);
+    struct timespec from, now;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    int came = 0;
+    do {
+        int f = accept4(s, NULL, NULL, SOCK_CLOEXEC);
+        if (f >= 0) {
+            came++;
+            close(f);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    } while (now.tv_sec - from.tv_sec < 2);
+    stop = 1;
+    shutdown(s, SHUT_RDWR);
+    close(s);
+    pthread_join(other[0], NULL);
+    pthread_join(other[1], NULL);
+    check("connections closed before accept() returns", came > 0);
+
+    printf("%d passed, %d failed\n", passed, failed);
+    return failed != 0;
+}

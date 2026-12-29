@@ -1093,6 +1093,18 @@ else
     echo "failed to build regress_sockets" >&2
     status=1
 fi
+# Who is at the other end of a Unix socket.
+echo
+echo "########## who is at the other end of a Unix socket ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_unix_peers" tests/regress/regress_unix_peers.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_unix_peers 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_unix_peers"
+else
+    echo "failed to build regress_unix_peers" >&2
+    status=1
+fi
 # The SIMD/FP instructions Geekbench 7 uses that the decoder lacked, against native results.
 echo
 echo "########## SIMD/FP coverage for Geekbench 7 ##########"

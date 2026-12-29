@@ -387,11 +387,11 @@ static void unix_wait_for_peer(struct fd *sock) {
 // already closed (f_install() closes the fd it could not install, and with it
 // real_fd). Callers used to close() it again, which closes whatever the app
 // opened under that number in between.
-static fd_t sock_fd_create(int sock_fd, int domain, int type, int protocol) {
+static struct fd *sock_fd_new(int sock_fd, int domain, int type, int protocol) {
     struct fd *fd = adhoc_fd_create(&socket_fdops);
     if (fd == NULL) {
         close(sock_fd);
-        return _ENOMEM;
+        return NULL;
     }
     fd->stat.mode = S_IFSOCK | 0666;
     fd->real_fd = sock_fd;
@@ -403,7 +403,11 @@ static fd_t sock_fd_create(int sock_fd, int domain, int type, int protocol) {
         cond_init(&fd->socket.unix_got_peer);
         list_init(&fd->socket.unix_scm);
     }
-    return f_install(fd, type & ~SOCKET_TYPE_MASK);
+    return fd;
+}
+static fd_t sock_fd_create(int sock_fd, int domain, int type, int protocol) {
+    struct fd *fd = sock_fd_new(sock_fd, domain, type, protocol);
+    return fd == NULL ? _ENOMEM : f_install(fd, type & ~SOCKET_TYPE_MASK);
 }
 
 int_t sys_socket(dword_t domain, dword_t type, dword_t protocol) {
@@ -1077,8 +1081,13 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
         }
     }
 
-    fd_t client_f = sock_fd_create(client,
+    struct fd *made = sock_fd_new(client,
             sock->socket.domain, sock->socket.type, sock->socket.protocol);
+    if (made == NULL)
+        return _ENOMEM;
+    // held: once it has a number, another thread may close it
+    FD_HELD client_fd = fd_retain(made);
+    fd_t client_f = f_install(made, 0);
     // [T-ish-host-fd-double-close] client is closed already; going on used to
     // f_get() the negative number below and write through the NULL fd.
     if (client_f < 0)
@@ -1098,7 +1107,6 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
             res = read(client, &token, sizeof(token));
         } while (res < 0 && errno == EINTR);
         lock(&peer_lock);
-        struct fd *client_fd = f_get(client_f);
         fill_cred(&client_fd->socket.unix_cred);
         struct fd *peer;
         if (res == sizeof(token)) {
@@ -1126,7 +1134,7 @@ int_t sys_accept4(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr, 
     int_t client_f = sys_accept(sock_fd, sockaddr_addr, sockaddr_len_addr);
     if (client_f < 0)
         return client_f;
-    struct fd *client_fd = f_get(client_f);
+    FD_HELD client_fd = f_get_retained(client_f);
     if (client_fd != NULL) {
         if (flags & SOCK_NONBLOCK_)
             fd_setflags(client_fd, O_NONBLOCK_);
@@ -2302,7 +2310,14 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
                 fd_t *fds = (void *) cmsg->data;
                 for (unsigned i = 0; i < (unsigned) ((cmsg->len - sizeof(struct cmsghdr_)) / sizeof(fd_t)); i++) {
                     STRACE(" sending fd %d", fds[i]);
-                    scm->fds[fd_i++] = fd_retain(f_get(fds[i]));
+                    struct fd *sent = f_get_retained(fds[i]);
+                    if (sent == NULL) {     // closed since it was looked at above
+                        scm->num_fds = fd_i;
+                        scm_free(scm);
+                        err = _EBADF;
+                        goto out_free_iov;
+                    }
+                    scm->fds[fd_i++] = sent;
                 }
             }
             lock(&peer_lock);
