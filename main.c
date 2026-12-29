@@ -1079,6 +1079,8 @@ int main(int argc, char *const argv[]) {
     test_folder_install(getenv("ISH_TEST_FOLDER"));
     test_guard_install();
     test_restat_install();
+    extern void test_androidfs_install(const char *spec);      // tests/regress/androidfs_host.c
+    test_androidfs_install(getenv("ISH_TEST_ANDROIDFS"));
 #ifdef _WIN32
     // Minis's own delete guard (kernel/minis_guard.c); a test guard wins.
     // Nothing is printed: ish.exe's stderr is the command's output.

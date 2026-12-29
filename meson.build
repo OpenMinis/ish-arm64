@@ -1897,6 +1897,7 @@ if get_option('kernel') == 'ish'
         'fs/dbfs.c',
         'fs/overlay.c',
         'fs/netfs.c',
+        'fs/androidfs.c',
 
         'fs/proc.c',
         'fs/proc/entry.c',
@@ -1975,7 +1976,7 @@ if get_option('kernel') == 'ish'
         if cli_aot.length() > 0 and not ish_jit
             error('-Dcli_aot needs -Djit=true (the images register with the JIT runtime)')
         endif
-        ish_exe = executable('ish', ['main.c', cli_res] + files(cli_aot), dependencies: ish, link_args: cli_link_args)
+        ish_exe = executable('ish', ['main.c', 'tests/regress/androidfs_host.c', cli_res] + files(cli_aot), dependencies: ish, link_args: cli_link_args)
         if guest_arch == 'arm64' and host_machine.system() == 'darwin' and host_machine.cpu_family() == 'aarch64'
             # Hypervisor.framework runs guest code (kernel/hvf.h) only for an
             # executable with its entitlement.

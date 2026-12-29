@@ -152,7 +152,17 @@ struct fd {
 
     // fs/tmp.c: its name there, and where a listing is. (Not with the above: a
     // device has a name, too.)
-    struct { struct tmp_name *name, *at; } tmpfs;
+    union {
+        struct { struct tmp_name *name, *at; } tmpfs;
+        // fs/androidfs.c
+        struct {
+            struct document *document;
+            struct androidfs_listing *listing;
+            bool appends;
+            struct list writers;
+            bool writes;
+        } androidfs;
+    };
 
     // fs/inode data
     struct mount *mount;
