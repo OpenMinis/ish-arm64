@@ -1189,6 +1189,18 @@ else
     echo "failed to build regress_fault_pc" >&2
     status=1
 fi
+# Broken programs.
+echo
+echo "########## broken programs ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_bad_programs" tests/regress/regress_bad_programs.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_bad_programs 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_bad_programs"
+else
+    echo "failed to build regress_bad_programs" >&2
+    status=1
+fi
 # The scalar FP compares by register (Geekbench 7 under the JIT).
 echo
 echo "########## scalar FP compares by register ##########"

@@ -122,6 +122,34 @@ static int read_prg_headers(struct fd *fd, exec_elf_header header, exec_prg_head
     return 0;
 }
 
+// Whether what is to be mapped lies in the address space and is laid out as it
+// can be mapped, as Linux checks it. Nothing of the old program is gone yet.
+static bool load_entries_fit(struct fd *fd, const exec_elf_header *header, const exec_prg_header *ph) {
+    // half of the address space, so that a bias can be added, and no more
+    // zeroes than there may be memory: every page has its entry in a table
+#ifdef GUEST_ARM64
+    const uint64_t limit = UINT64_C(1) << 47;
+#else
+    const uint64_t limit = UINT64_C(1) << 31;
+#endif
+    const uint64_t most_zeroes = UINT64_C(1) << 32;
+    struct statbuf stat;
+    if (fd->mount == NULL || fd->mount->fs->fstat(fd, &stat) < 0)
+        return false;
+    bool any = false;
+    for (unsigned i = 0; i < header->phent_count; i++) {
+        if (ph[i].type != PT_LOAD)
+            continue;
+        any = true;
+        uint64_t start = ph[i].vaddr, size = ph[i].memsize, file = ph[i].filesize, offset = ph[i].offset;
+        if (file > size || size > limit || start > limit - size || size - file > most_zeroes)
+            return false;
+        if (file != 0 && (PGOFFSET(start) != PGOFFSET(offset) || offset > stat.size || file > stat.size - offset))
+            return false;
+    }
+    return any;
+}
+
 static int load_entry(exec_prg_header ph, addr_t bias, struct fd *fd) {
     int err;
 
@@ -143,17 +171,22 @@ static int load_entry(exec_prg_header ph, addr_t bias, struct fd *fd) {
     // app rather than fail the exec.
     if (fd->ops->mmap == NULL)
         return _ENOEXEC;
-    if ((err = fd->ops->mmap(fd, current->mem, PAGE(addr),
-                    PAGE_ROUND_UP(filesize + PGOFFSET(addr)),
-                    offset - PGOFFSET(addr), flags, MMAP_PRIVATE)) < 0)
-        return err;
-    // TODO find a better place for these to avoid code duplication
-    mem_pt(current->mem, PAGE(addr))->data->fd = fd_retain(fd);
-    mem_pt(current->mem, PAGE(addr))->data->file_offset = offset - PGOFFSET(addr);
+    // (one that has nothing in the file is all zeroes, below)
+    pages_t file_pages = PAGE_ROUND_UP(filesize + PGOFFSET(addr));
+    if (filesize == 0)
+        file_pages = 0;
+    if (file_pages != 0) {
+        if ((err = fd->ops->mmap(fd, current->mem, PAGE(addr), file_pages,
+                        offset - PGOFFSET(addr), flags, MMAP_PRIVATE)) < 0)
+            return err;
+        // TODO find a better place for these to avoid code duplication
+        mem_pt(current->mem, PAGE(addr))->data->fd = fd_retain(fd);
+        mem_pt(current->mem, PAGE(addr))->data->file_offset = offset - PGOFFSET(addr);
+    }
 
     if (memsize > filesize) {
         // put zeroes between addr + filesize and addr + memsize, call that bss
-        dword_t bss_size = memsize - filesize;
+        addr_t bss_size = memsize - filesize;
 
         // first zero the tail from the end of the file mapping to the end
         // of the load entry or the end of the page, whichever comes first
@@ -162,6 +195,11 @@ static int load_entry(exec_prg_header ph, addr_t bias, struct fd *fd) {
         if (tail_size == PAGE_SIZE)
             // if you can calculate tail_size better and not have to do this please let me know
             tail_size = 0;
+        // The rest of a page that another entry may have the beginning of. If
+        // none has, the page is still to be made.
+        if (file_pages == 0 && tail_size != 0 && mem_pt(current->mem, PAGE(addr)) == NULL)
+            if ((err = pt_map_nothing(current->mem, PAGE(addr), 1, flags)) < 0)
+                return err;
 
         if (tail_size != 0) {
             // Unlock and lock the mem because the user functions must be
@@ -183,22 +221,21 @@ static int load_entry(exec_prg_header ph, addr_t bias, struct fd *fd) {
     return 0;
 }
 
+#define NO_HOLE ((addr_t) -1)
 static addr_t find_hole_for_elf(exec_elf_header *header, exec_prg_header *ph) {
-    exec_prg_header *first = NULL, *last = NULL;
+    // From the lowest to the highest: that they are in order is only a custom.
+    addr_t first = (addr_t) -1, last = 0;
     for (int i = 0; i < header->phent_count; i++) {
-        if (ph[i].type == PT_LOAD) {
-            if (first == NULL)
-                first = &ph[i];
-            last = &ph[i];
-        }
+        if (ph[i].type != PT_LOAD)
+            continue;
+        if (ph[i].vaddr < first)
+            first = ph[i].vaddr;
+        if (ph[i].vaddr + ph[i].memsize > last)
+            last = ph[i].vaddr + ph[i].memsize;
     }
-    pages_t size = 0;
-    if (first != NULL) {
-        pages_t a = PAGE_ROUND_UP(last->vaddr + last->memsize);
-        pages_t b = PAGE(first->vaddr);
-        size = a - b;
-    }
-    return pt_find_hole(current->mem, size) << PAGE_BITS;
+    pages_t size = first < last ? PAGE_ROUND_UP(last) - PAGE(first) : 0;
+    page_t hole = pt_find_hole(current->mem, size);
+    return hole == BAD_PAGE ? NO_HOLE : (addr_t) hole << PAGE_BITS;
 }
 
 static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, struct exec_args envp) {
@@ -231,6 +268,10 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
             goto out_free_interp;
         }
 
+        // a path with its end, as Linux wants it
+        err = _ENOEXEC;
+        if (ph[i].filesize < 2 || ph[i].filesize > MAX_PATH)
+            goto out_free_ph;
         interp_name = malloc(ph[i].filesize);
         err = _ENOMEM;
         if (interp_name == NULL)
@@ -241,6 +282,9 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
         if (fd->ops->lseek(fd, ph[i].offset, SEEK_SET) < 0)
             goto out_free_interp;
         if (fd->ops->read(fd, interp_name, ph[i].filesize) != ph[i].filesize)
+            goto out_free_interp;
+        err = _ENOEXEC;
+        if (interp_name[ph[i].filesize - 1] != '\0')
             goto out_free_interp;
 
         // open interpreter and read headers
@@ -264,6 +308,13 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     if ((err = exec_kill_other_threads()) < 0)
         goto out_free_interp;
 
+    err = _ENOEXEC;
+    if (!load_entries_fit(fd, &header, ph))
+        goto out_free_interp;
+    err = _ELIBBAD;
+    if (interp_name != NULL && !load_entries_fit(interp_fd, &interp_header, interp_ph))
+        goto out_free_interp;
+
     // free the process's memory.
     // from this point on, if any error occurs the process will have to be
     // killed before it even starts. please don't be too sad about it, it's
@@ -272,9 +323,10 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     // general_lock protects current->mm. otherwise procfs might read the
     // pointer before it's released and then try to lock it after it's
     // released.
+    err = _ENOMEM;
     struct mm *new_mm = mm_new();
     if (new_mm == NULL)
-        return _ENOMEM;
+        goto out_free_interp;
     lock(&current->general_lock);
     struct mm *old_mm = current->mm;
     clock_t_ old_maxrss = mem_maxrss_kb(&old_mm->mem);   // ru_maxrss outlives the address space
@@ -313,6 +365,9 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
 #endif
         }
 
+        err = _ENOMEM;
+        if (bias == NO_HOLE)
+            goto beyond_hope;
         if ((err = load_entry(ph[i], bias, fd)) < 0)
             goto beyond_hope;
 
@@ -351,6 +406,9 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     if (interp_name) {
         // map dat shit! interpreter edition
         interp_base = find_hole_for_elf(&interp_header, interp_ph);
+        err = _ENOMEM;
+        if (interp_base == NO_HOLE)
+            goto beyond_hope;
         for (int i = interp_header.phent_count - 1; i >= 0; i--) {
             if (interp_ph[i].type != PT_LOAD)
                 continue;
