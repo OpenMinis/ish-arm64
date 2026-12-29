@@ -970,6 +970,8 @@ dword_t sys_fchdir(fd_t f) {
     FD_HELD dir = f_get_retained(f);
     if (dir == NULL)
         return _EBADF;
+    if (!S_ISDIR(dir->type))
+        return _ENOTDIR;
     dir->refcount++;
     fs_chdir(current->fs, dir);
     return 0;

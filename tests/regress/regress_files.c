@@ -76,6 +76,7 @@ static void descriptors(void) {
     check("dup3 past the limit", FAILS(EBADF, SYS_dup3, f, 1 << 30, 0));
     check("close_range behind the table", CALL(SYS_close_range, 1u << 31, ~0u, 0) == 0 && CALL(SYS_close_range, 1u << 31, ~0u, 4) == 0);
     check("the file is still open", fcntl(f, F_GETFD) == 0);
+    check("fchdir() to a file", FAILS(ENOTDIR, SYS_fchdir, f));
     int l = open("/tmp/files-lock", O_RDWR | O_CREAT, 0600);
     check("flock() without a lock, and with two", FAILS(EINVAL, SYS_flock, l, 0) && FAILS(EINVAL, SYS_flock, l, 4) && FAILS(EINVAL, SYS_flock, l, 3));
     close(l);
