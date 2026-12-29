@@ -800,6 +800,20 @@ static int sockaddr_read(addr_t sockaddr_addr, void *sockaddr, uint_t *sockaddr_
     return err;
 }
 
+// How much room the guest says it has for an address: a negative number is an
+// error, and more than the largest one is as good as that, as on Linux. The
+// address itself goes into a buffer of ours that always has the full size.
+typedef char sockaddr_buf[sizeof(struct sockaddr_storage)] __attribute__((aligned(8)));
+static int sockaddr_room(addr_t len_addr, dword_t *room) {
+    if (user_get(len_addr, *room))
+        return _EFAULT;
+    if ((int_t) *room < 0)
+        return _EINVAL;
+    if (*room > sizeof(sockaddr_buf))
+        *room = sizeof(sockaddr_buf);
+    return 0;
+}
+
 static int sockaddr_write(addr_t sockaddr_addr, void *sockaddr, uint_t buffer_len, uint_t *sockaddr_len) {
     // no address: recvmsg/recvfrom on a connected stream socket, where
     // Darwin leaves the buffer as it was and says 0. Linux says 0 too; the
@@ -1023,14 +1037,16 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
     FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
-    dword_t sockaddr_len = 0;
+    dword_t sockaddr_len, room = 0;
     if (sockaddr_addr != 0) {
-        if (user_get(sockaddr_len_addr, sockaddr_len))
-            return _EFAULT;
+        int err = sockaddr_room(sockaddr_len_addr, &room);
+        if (err < 0)
+            return err;
     }
 
-    char sockaddr[sockaddr_len];
+    sockaddr_buf sockaddr = {};
     int client;
+    sockaddr_len = sizeof(sockaddr);
     do {
         sockrestart_begin_listen_wait(sock);
         errno = 0;
@@ -1052,7 +1068,7 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
         // [T-ish-host-fd-double-close] Neither failure may leak the accepted
         // host socket, and the first used to hand the HOST fd number to the
         // guest as if it were the result.
-        int err = sockaddr_write(sockaddr_addr, sockaddr, sizeof(sockaddr), &sockaddr_len);
+        int err = sockaddr_write(sockaddr_addr, sockaddr, room, &sockaddr_len);
         if (err >= 0 && user_put(sockaddr_len_addr, sockaddr_len))
             err = _EFAULT;
         if (err < 0) {
@@ -1154,10 +1170,12 @@ int_t sys_getsockname(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
     FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
-    dword_t sockaddr_len;
-    if (user_get(sockaddr_len_addr, sockaddr_len))
-        return _EFAULT;
-    char sockaddr[sockaddr_len];
+    dword_t room;
+    int err = sockaddr_room(sockaddr_len_addr, &room);
+    if (err < 0)
+        return err;
+    sockaddr_buf sockaddr = {};
+    dword_t sockaddr_len = sizeof(sockaddr);
 
     // [STAGE-0 PROBE] netlink: report a sockaddr_nl. Go's netlinkrib calls
     // getsockname() to learn the pid the kernel assigned, then matches it
@@ -1168,8 +1186,8 @@ int_t sys_getsockname(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
         struct sockaddr_nl_ nl = { .nl_family = AF_NETLINK_, .nl_pad = 0,
                                    .nl_pid = 0, .nl_groups = 0 };
         dword_t out_len = sizeof(nl);
-        if (sockaddr_len < out_len)
-            out_len = sockaddr_len;
+        if (room < out_len)
+            out_len = room;
         if (user_write(sockaddr_addr, &nl, out_len))
             return _EFAULT;
         if (user_put(sockaddr_len_addr, out_len))
@@ -1181,7 +1199,7 @@ int_t sys_getsockname(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
     // if this is a unix socket, return the same string passed to bind
     if (sock->socket.domain == PF_LOCAL_) {
         copy_unix_name(sockaddr, &sockaddr_len, sock);
-        if (user_write(sockaddr_addr, sockaddr, sizeof(sockaddr)))
+        if (user_write(sockaddr_addr, sockaddr, room))
             return _EFAULT;
         if (user_put(sockaddr_len_addr, sockaddr_len))
             return _EFAULT;
@@ -1193,14 +1211,14 @@ int_t sys_getsockname(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
         socklen_t xlen;
         int xres = xnet_getsockname(sock, &xaddr, &xlen);
         if (xres != XNET_PASS)
-            return sock_xnet_write_addr(sockaddr_addr, sockaddr_len_addr, sockaddr_len, &xaddr, xlen);
+            return sock_xnet_write_addr(sockaddr_addr, sockaddr_len_addr, room, &xaddr, xlen);
     }
 
     int res = getsockname(sock->real_fd, (void *) sockaddr, &sockaddr_len);
     if (res < 0)
         return errno_map();
 
-    int err = sockaddr_write(sockaddr_addr, sockaddr, sizeof(sockaddr), &sockaddr_len);
+    err = sockaddr_write(sockaddr_addr, sockaddr, room, &sockaddr_len);
     if (err < 0)
         return err;
     if (user_put(sockaddr_len_addr, sockaddr_len))
@@ -1213,9 +1231,10 @@ int_t sys_getpeername(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
     FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
-    dword_t sockaddr_len;
-    if (user_get(sockaddr_len_addr, sockaddr_len))
-        return _EFAULT;
+    dword_t room;
+    int err = sockaddr_room(sockaddr_len_addr, &room);
+    if (err < 0)
+        return err;
 
     // TODO if this is a unix socket, return the same string the peer passed to
     // bind once the peer pointer is available
@@ -1227,21 +1246,22 @@ int_t sys_getpeername(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
         if (xres < 0)
             return xres;
         if (xres != XNET_PASS)
-            return sock_xnet_write_addr(sockaddr_addr, sockaddr_len_addr, sockaddr_len, &xaddr, xlen);
+            return sock_xnet_write_addr(sockaddr_addr, sockaddr_len_addr, room, &xaddr, xlen);
     }
     if (__atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
         struct sockaddr_storage xaddr;
         socklen_t xlen;
         if (xnet_udp_getpeername(sock, &xaddr, &xlen) != XNET_PASS)
-            return sock_xnet_write_addr(sockaddr_addr, sockaddr_len_addr, sockaddr_len, &xaddr, xlen);
+            return sock_xnet_write_addr(sockaddr_addr, sockaddr_len_addr, room, &xaddr, xlen);
     }
 
-    char sockaddr[sockaddr_len];
+    sockaddr_buf sockaddr = {};
+    dword_t sockaddr_len = sizeof(sockaddr);
     int res = getpeername(sock->real_fd, (void *) sockaddr, &sockaddr_len);
     if (res < 0)
         return errno_map();
 
-    int err = sockaddr_write(sockaddr_addr, sockaddr, sizeof(sockaddr), &sockaddr_len);
+    err = sockaddr_write(sockaddr_addr, sockaddr, room, &sockaddr_len);
     if (err < 0)
         return err;
     if (user_put(sockaddr_len_addr, sockaddr_len))
@@ -1307,6 +1327,8 @@ int_t sys_socketpair(dword_t domain, dword_t type, dword_t protocol, addr_t sock
     return 0;
 }
 
+// No call moves more than this, as on Linux.
+#define SOCK_MAX_COUNT 0x7ffff000
 int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, addr_t sockaddr_addr, dword_t sockaddr_len) {
     FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
@@ -1319,8 +1341,10 @@ int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, a
     char stackbuf[SOCK_BOUNCE_STACK];
     char *heapbuf = NULL;
     char *buffer = stackbuf;
-    if (len + 1 > sizeof(stackbuf)) {
-        heapbuf = malloc(len + 1);
+    if (len > SOCK_MAX_COUNT)
+        len = SOCK_MAX_COUNT;
+    if ((size_t) len + 1 > sizeof(stackbuf)) {
+        heapbuf = malloc((size_t) len + 1);
         if (heapbuf == NULL)
             return _ENOMEM;
         buffer = heapbuf;
@@ -1469,10 +1493,14 @@ int_t sys_recvfrom(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags,
     int real_flags = sock_flags_to_real(flags);
     if (real_flags < 0)
         return _EINVAL;
-    uint_t sockaddr_len = 0;
-    if (sockaddr_len_addr != 0)
-        if (user_get(sockaddr_len_addr, sockaddr_len))
-            return _EFAULT;
+    if (len > SOCK_MAX_COUNT)
+        len = SOCK_MAX_COUNT;
+    dword_t room = 0;
+    if (sockaddr_len_addr != 0) {
+        int err = sockaddr_room(sockaddr_len_addr, &room);
+        if (err < 0)
+            return err;
+    }
 
     // recv()/recvfrom() on a netlink fd: the same bounded read as recvmsg,
     // and the peer is reported as a sockaddr_nl (the generic path would
@@ -1489,7 +1517,7 @@ int_t sys_recvfrom(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags,
             return _EFAULT;
         if (sockaddr_addr != 0 && sockaddr_len_addr != 0) {
             struct sockaddr_nl_ nl = { .nl_family = AF_NETLINK_ };
-            if (sockaddr_len >= sizeof(nl) && user_write(sockaddr_addr, &nl, sizeof(nl)))
+            if (room >= sizeof(nl) && user_write(sockaddr_addr, &nl, sizeof(nl)))
                 return _EFAULT;
             uint_t out_len = sizeof(nl);
             if (user_put(sockaddr_len_addr, out_len))
@@ -1512,7 +1540,8 @@ int_t sys_recvfrom(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags,
             return _ENOMEM;
         buffer = heapbuf;
     }
-    char sockaddr[sockaddr_len];
+    sockaddr_buf sockaddr = {};
+    dword_t sockaddr_len = sizeof(sockaddr);
 
     // Determine whether this call should wait for data:
     //   * guest flags MSG_DONTWAIT → never wait (explicit)
@@ -1584,8 +1613,9 @@ int_t sys_recvfrom(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags,
         return _EFAULT;
     }
     free(heapbuf);
-    if (sockaddr_addr != 0) {
-        int err = sockaddr_write(sockaddr_addr, sockaddr, sizeof(sockaddr), &sockaddr_len);
+    // a connected stream says no address
+    if (sockaddr_addr != 0 && sockaddr_len != 0) {
+        int err = sockaddr_write(sockaddr_addr, sockaddr, room, &sockaddr_len);
         if (err < 0)
             return err;
     }
@@ -1695,14 +1725,21 @@ static int sock_set_ip_multicast(int real_fd, dword_t option, const char *value,
     return 0;
 }
 
+// No option is longer; the host is not told of more, and the guest is not asked for it.
+#define SOCKOPT_MAX 4096
 int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_addr, dword_t value_len) {
     STRACE("setsockopt(%d, %d, %d, 0x%x, %d)", sock_fd, level, option, value_addr, value_len);
     FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
-    char value[value_len];
+    if ((int_t) value_len < 0)
+        return _EINVAL;
+    if (value_len > SOCKOPT_MAX)
+        value_len = SOCKOPT_MAX;
+    char value[SOCKOPT_MAX + 1];
     if (user_read(value_addr, value, value_len))
         return _EFAULT;
+    value[value_len] = '\0';
 
     // SO_PASSCRED: kept by ish (Darwin has no per-message credentials), and
     // used by sendmsg/recvmsg on local sockets. Crashpad, Chromium's crash
@@ -1812,7 +1849,7 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     // TCP_CONGESTION also has no equivalent on Darwin
 #if defined(__APPLE__)
     if (level == IPPROTO_TCP && option == TCP_CONGESTION_) {
-        if (strncmp(value, DEFAULT_TCP_CONGESTION, sizeof(value)) == 0)
+        if (strcmp(value, DEFAULT_TCP_CONGESTION) == 0)
             return 0;
         return _ENOENT;
     }
@@ -1874,7 +1911,12 @@ int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     dword_t value_len;
     if (user_get(len_addr, value_len))
         return _EFAULT;
-    char value[value_len];
+    if ((int_t) value_len < 0)
+        return _EINVAL;
+    if (value_len > SOCKOPT_MAX)
+        value_len = SOCKOPT_MAX;
+    const dword_t value_room = value_len;
+    char value[SOCKOPT_MAX] __attribute__((aligned(8))) = {};
     if (user_read(value_addr, value, value_len))
         return _EFAULT;
 
@@ -2022,9 +2064,11 @@ int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
             return errno_map();
     }
 
+    if (value_len > value_room)
+        value_len = value_room;
     if (user_put(len_addr, value_len))
         return _EFAULT;
-    if (user_put(value_addr, value))
+    if (user_write(value_addr, value, value_len))
         return _EFAULT;
     return 0;
 }
@@ -2033,6 +2077,25 @@ static void scm_free(struct scm *scm) {
     for (unsigned i = 0; i < scm->num_fds; i++)
         fd_close(scm->fds[i]);
     free(scm);
+}
+
+#define MSG_MAXIOV 1024     // Linux's UIO_MAXIOV
+
+// Memory for one piece of a message. All of them together are not more than a
+// call moves; what is beyond is cut off, as on Linux.
+static int msg_piece_alloc(struct iovec *piece, uint64_t len, size_t *left) {
+    piece->iov_len = 0;
+    piece->iov_base = NULL;
+    if ((int64_t) len < 0)
+        return _EINVAL;
+    if (len > *left)
+        len = *left;
+    *left -= len;
+    piece->iov_base = malloc(len);
+    if (piece->iov_base == NULL && len != 0)
+        return _ENOMEM;
+    piece->iov_len = len;
+    return 0;
 }
 
 int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
@@ -2054,6 +2117,8 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     struct msghdr64_ msg_fake64;
     if (user_get(msghdr_addr, msg_fake64))
         return _EFAULT;
+    if (msg_fake64.msg_iovlen > MSG_MAXIOV)
+        return _EMSGSIZE;
     msg_fake.msg_name = (addr_t)msg_fake64.msg_name;
     msg_fake.msg_namelen = msg_fake64.msg_namelen;
     msg_fake.msg_iov = (addr_t)msg_fake64.msg_iov;
@@ -2064,6 +2129,8 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
 #else
     if (user_get(msghdr_addr, msg_fake))
         return _EFAULT;
+    if (msg_fake.msg_iovlen > MSG_MAXIOV)
+        return _EMSGSIZE;
 #endif
 
     // msg_name
@@ -2090,9 +2157,11 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     memset(msg_iov, 0, sizeof(msg_iov));
     msg.msg_iov = msg_iov;
     msg.msg_iovlen = msg_fake.msg_iovlen;
+    size_t left = SOCK_MAX_COUNT;
     for (size_t i = 0; i < (size_t) msg.msg_iovlen; i++) {
-        msg_iov[i].iov_len = (size_t)msg_iov_fake64[i].len;
-        msg_iov[i].iov_base = malloc(msg_iov[i].iov_len);
+        err = msg_piece_alloc(&msg_iov[i], msg_iov_fake64[i].len, &left);
+        if (err < 0)
+            goto out_free_iov;
         err = _EFAULT;
         if (user_read((addr_t)msg_iov_fake64[i].base, msg_iov[i].iov_base, msg_iov[i].iov_len))
             goto out_free_iov;
@@ -2105,11 +2174,13 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     memset(msg_iov, 0, sizeof(msg_iov));
     msg.msg_iov = msg_iov;
     msg.msg_iovlen = sizeof(msg_iov) / sizeof(msg_iov[0]);
+    size_t left = SOCK_MAX_COUNT;
     for (size_t i = 0; i < (size_t) msg.msg_iovlen; i++) {
-        msg_iov[i].iov_len = msg_iov_fake[i].len;
-        msg_iov[i].iov_base = malloc(msg_iov_fake[i].len);
+        err = msg_piece_alloc(&msg_iov[i], msg_iov_fake[i].len, &left);
+        if (err < 0)
+            goto out_free_iov;
         err = _EFAULT;
-        if (user_read(msg_iov_fake[i].base, msg_iov[i].iov_base, msg_iov_fake[i].len))
+        if (user_read(msg_iov_fake[i].base, msg_iov[i].iov_base, msg_iov[i].iov_len))
             goto out_free_iov;
     }
 #endif
@@ -2349,6 +2420,8 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     struct msghdr64_ msg_fake64;
     if (user_get(msghdr_addr, msg_fake64))
         return _EFAULT;
+    if (msg_fake64.msg_iovlen > MSG_MAXIOV)
+        return _EMSGSIZE;
     msg_fake.msg_name = (addr_t)msg_fake64.msg_name;
     msg_fake.msg_namelen = msg_fake64.msg_namelen;
     msg_fake.msg_iov = (addr_t)msg_fake64.msg_iov;
@@ -2359,12 +2432,16 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
 #else
     if (user_get(msghdr_addr, msg_fake))
         return _EFAULT;
+    if (msg_fake.msg_iovlen > MSG_MAXIOV)
+        return _EMSGSIZE;
 #endif
 
     struct msghdr msg;
 
     // msg_name
-    char msg_name[msg_fake.msg_namelen];
+    if ((int_t) msg_fake.msg_namelen < 0)
+        return _EINVAL;
+    sockaddr_buf msg_name = {};
     if (msg_fake.msg_name != 0) {
         msg.msg_name = msg_name;
         msg.msg_namelen = sizeof(msg_name);
@@ -2379,7 +2456,9 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     // a local socket always takes the placeholder fd, even when the guest
     // has no room: otherwise the host drops it, the queued struct scm stays,
     // and the next recvmsg with a buffer gets this message's fds
-    if (msg_fake.msg_controllen != 0 || sock->socket.domain == AF_LOCAL_) {
+    // A look with MSG_PEEK leaves the message and its fds where they are, so
+    // it does not get the placeholder: that comes with the message itself.
+    if (sock->socket.domain == AF_LOCAL_ ? !(flags & MSG_PEEK_) : msg_fake.msg_controllen != 0) {
         msg.msg_control = real_msg_control;
         msg.msg_controllen = sizeof(real_msg_control);
     } else {
@@ -2400,10 +2479,15 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     msg.msg_iov = msg_iov;
     msg.msg_iovlen = msg_fake.msg_iovlen;
     addr_t msg_iov_bases[msg_fake.msg_iovlen]; // save guest base addrs for writeback
+    size_t left = SOCK_MAX_COUNT;
     for (size_t i = 0; i < (size_t) msg.msg_iovlen; i++) {
         msg_iov_bases[i] = (addr_t)msg_iov_fake64[i].base;
-        msg_iov[i].iov_len = (size_t)msg_iov_fake64[i].len;
-        msg_iov[i].iov_base = malloc(msg_iov[i].iov_len);
+        int err = msg_piece_alloc(&msg_iov[i], msg_iov_fake64[i].len, &left);
+        if (err < 0) {
+            while (i-- > 0)
+                free(msg_iov[i].iov_base);
+            return err;
+        }
     }
 #else
     struct iovec_ msg_iov_fake[msg_fake.msg_iovlen];
@@ -2412,9 +2496,14 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     struct iovec msg_iov[msg_fake.msg_iovlen];
     msg.msg_iov = msg_iov;
     msg.msg_iovlen = sizeof(msg_iov) / sizeof(msg_iov[0]);
+    size_t left = SOCK_MAX_COUNT;
     for (size_t i = 0; i < (size_t) msg.msg_iovlen; i++) {
-        msg_iov[i].iov_len = msg_iov_fake[i].len;
-        msg_iov[i].iov_base = malloc(msg_iov_fake[i].len);
+        int err = msg_piece_alloc(&msg_iov[i], msg_iov_fake[i].len, &left);
+        if (err < 0) {
+            while (i-- > 0)
+                free(msg_iov[i].iov_base);
+            return err;
+        }
     }
 #endif
 
@@ -2466,20 +2555,26 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     size_t n = res;
     if (res < 0)
         n = 0;
+    bool fault = false;
     for (size_t i = 0; i < (size_t) msg.msg_iovlen; i++) {
         size_t chunk_size = msg_iov[i].iov_len;
         if (chunk_size > n)
             chunk_size = n;
-        if (chunk_size > 0) {
+        if (chunk_size > 0 && !fault) {
 #ifdef GUEST_64BIT
             if (user_write(msg_iov_bases[i], msg_iov[i].iov_base, chunk_size))
 #else
             if (user_write(msg_iov_fake[i].base, msg_iov[i].iov_base, chunk_size))
 #endif
-                return _EFAULT;
+                fault = true;
         }
         n -= chunk_size;
         free(msg_iov[i].iov_base);
+    }
+    if (fault) {
+        // what came with it is still to be taken off the queue, below
+        res = -1;
+        err = _EFAULT;
     }
 
     // msg_control (changed)
@@ -2598,7 +2693,8 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
 
     // msg_name (changed)
     if (msg.msg_name != 0) {
-        int err = sockaddr_write(msg_fake.msg_name, msg.msg_name, sizeof(msg_name), &msg.msg_namelen);
+        uint_t room = msg_fake.msg_namelen < sizeof(msg_name) ? msg_fake.msg_namelen : sizeof(msg_name);
+        int err = msg.msg_namelen == 0 ? 0 : sockaddr_write(msg_fake.msg_name, msg.msg_name, room, &msg.msg_namelen);
         if (err < 0)
             return err;
     }
