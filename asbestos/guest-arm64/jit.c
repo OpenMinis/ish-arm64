@@ -16,14 +16,13 @@
 #include <mach/mach_time.h>
 #include <sys/ucontext.h>
 #elif defined(__linux__)
-// Linux: one memfd mapped twice, like iOS; the cache is cleaned by address.
+// Linux: one memfd mapped twice, like iOS (platform/).
 #include <dlfcn.h>
 #include <fnmatch.h>
 #include <ucontext.h>
 #define TARGET_OS_OSX 0
-static inline void sys_icache_invalidate(void *p, size_t n) {
-    __builtin___clear_cache((char *) p, (char *) p + n);
-}
+#include "platform/platform.h"
+#define sys_icache_invalidate platform_jit_flush
 #else
 // Windows: one pagefile section mapped twice (px_jit_map_dual), like iOS.
 #define TARGET_OS_OSX 0
@@ -393,23 +392,11 @@ static bool map_dual(void) {
     dual_map = true;
     return true;
 #elif defined(__linux__)
-    // Two shared views of one memfd: written through one, run from the other
-    // (no page is ever writable and executable, which some kernels refuse).
-    int fd = memfd_create("ish-jit", MFD_CLOEXEC);
-    if (fd < 0)
+    // Two views of one memory: written through one, run from the other (no page
+    // is ever writable and executable, which some kernels refuse).
+    void *rw, *rx;
+    if (platform_jit_alloc(REGION_SIZE, &rw, &rx) < 0)
         return false;
-    if (ftruncate(fd, REGION_SIZE) != 0) {
-        close(fd);
-        return false;
-    }
-    void *rw = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
-    void *rx = rw == MAP_FAILED ? MAP_FAILED : mmap(NULL, REGION_SIZE, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_NORESERVE, fd, 0);
-    close(fd);
-    if (rx == MAP_FAILED) {
-        if (rw != MAP_FAILED)
-            munmap(rw, REGION_SIZE);
-        return false;
-    }
     region = rx;
     rw_delta = (intptr_t) rw - (intptr_t) rx;
     dual_map = true;

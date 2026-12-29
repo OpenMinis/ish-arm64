@@ -69,7 +69,8 @@ struct poll_fd {
     struct list polls;
 };
 
-// these are defined in system headers somewhere
+// these are defined in system headers somewhere (which must not come later)
+#include <signal.h>
 #undef POLL_IN
 #undef POLL_OUT
 #undef POLL_MSG

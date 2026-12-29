@@ -46,6 +46,7 @@
 #include "util/fchdir.h"
 #include "util/hostfd.h"
 #include "util/strl.h"
+#include "platform/platform.h"
 
 static int getpath(int fd, char *buf) {
 #if defined(__linux__)

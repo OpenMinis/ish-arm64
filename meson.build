@@ -82,6 +82,9 @@ endif
 
 includes = [include_directories('.')]
 
+# platform/<name>.c: Android's kernel is Linux.
+platform_name = host_machine.system() == 'android' ? 'linux' : host_machine.system()
+
 threads = dependency('threads')
 librt = cc.find_library('rt', required: false)
 libm = cc.find_library('m', required: false)
@@ -1880,7 +1883,8 @@ if get_option('kernel') == 'ish'
         'util/fchdir.c',
         'util/signpost.c',
 
-        'platform/' + host_machine.system() + '.c',
+        'platform/posix.c',
+        'platform/' + platform_name + '.c',
     ]
     # Linux x86_64 hosts: the guest window and its backend for the x86_64
     # guest (platform/host.h: ISH_HOST_WINDOW, ISH_HOST_VM)
@@ -1925,6 +1929,10 @@ if get_option('kernel') == 'ish'
     endif
     if get_option('agent_harness') and not get_option('cli').disabled()
         executable('ish-agent-harness', ['tests/agent/harness.c', cli_res], dependencies: ish, link_args: cli_link_args)
+        # Host-side checks of platform/ (tests/platform); runs no guest code.
+        platform_test = executable('platform_test', 'tests/platform/platform_test.c',
+            dependencies: ish, build_by_default: false)
+        test('platform', platform_test)
     endif
 
 elif get_option('kernel') == 'linux'

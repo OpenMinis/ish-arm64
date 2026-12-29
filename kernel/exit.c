@@ -23,6 +23,7 @@
 #include "fs/fd.h"
 #include "fs/tty.h"
 #include "kernel/cgroup.h"
+#include "platform/platform.h"
 #ifdef ISH_JIT
 #include "asbestos/guest-arm64/jit.h"
 #endif
@@ -596,7 +597,7 @@ noreturn void do_exit_group(int status) {
                         hvf_kick(task);
 #endif
                         if (task->thread)
-                            pthread_kill(task->thread, SIGUSR1);
+                            pthread_kill(task->thread, platform_interrupt_signal());
                     }
                 }
                 unlock(&group->lock);

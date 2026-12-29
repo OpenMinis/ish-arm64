@@ -28,6 +28,7 @@
 #include "fs/dev.h"
 #include "fs/inode.h"
 #include "fs/real.h"
+#include "platform/platform.h"
 #define ISH_INTERNAL
 #include "fs/fake.h"
 #include "util/strl.h"

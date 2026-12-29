@@ -12,6 +12,7 @@
 #include "emu/interrupt.h"
 #include "kernel/hvf.h"
 #include "kernel/ns.h"
+#include "platform/platform.h"
 
 #if is_gcc(9)
 #pragma GCC diagnostic ignored "-Waddress-of-packed-member"
@@ -121,7 +122,7 @@ static void deliver_signal_unlocked(struct task *task, struct sighand *sighand, 
         // the kernel would not restart (design §2-②, Q11).
         bool netfs_cancel = atomic_load_explicit(&task->netfs_call, memory_order_acquire) != 0 &&
             (sig == SIGKILL_ || signal_action(sighand, sig) == SIGNAL_KILL);
-        pthread_kill(task->thread, SIGUSR1);
+        pthread_kill(task->thread, platform_interrupt_signal());
 
         // wake up any pthread condition waiters
         // actual madness, I hope to god it's correct

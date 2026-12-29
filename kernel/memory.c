@@ -40,6 +40,8 @@ static struct mmu_ops mem_mmu_ops;
 #include "kernel/mm.h"
 #include "kernel/cgroup.h"
 #include "emu/tlb.h"
+#include "platform/platform.h"
+#include "kernel/calls.h"
 
 #ifdef FASTMEM
 // Where the window's time goes (printed with ISH_XJIT_STATS=1)

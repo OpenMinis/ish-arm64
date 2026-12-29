@@ -4,6 +4,7 @@
 #include "kernel/task.h"
 #include "util/sync.h"
 #include "debug.h"
+#include "platform/platform.h"
 #include "kernel/errno.h"
 
 #if LOCK_SLOW_TRACE
@@ -162,7 +163,7 @@ void sigusr1_handler() {
 #if 0
     sigset_t sigusr1;
     sigemptyset(&sigusr1);
-    sigaddset(&sigusr1, SIGUSR1);
+    sigaddset(&sigusr1, platform_interrupt_signal());
 
     if (current) {
         if (sigsetjmp(unwind_buf, 1)) {

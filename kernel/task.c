@@ -16,6 +16,7 @@
 #include "kernel/hvf.h"
 #include "kernel/ns.h"
 #include "kernel/cgroup.h"
+#include "platform/platform.h"
 
 __thread struct task *current;
 
@@ -415,7 +416,7 @@ static void *task_thread(void *vtask) {
     // it here so every guest thread can be woken, whoever started it.
     sigset_t wake;
     sigemptyset(&wake);
-    sigaddset(&wake, SIGUSR1);
+    sigaddset(&wake, platform_interrupt_signal());
     pthread_sigmask(SIG_UNBLOCK, &wake, NULL);
     ish_diag_thread_own(current->pid);   // [FEAT-261027-15]
     update_thread_name();
@@ -555,7 +556,7 @@ int task_start(struct task *task) {
     // signal may have interrupted doing the same.
     sigset_t wake, before;
     sigemptyset(&wake);
-    sigaddset(&wake, SIGUSR1);
+    sigaddset(&wake, platform_interrupt_signal());
     pthread_sigmask(SIG_BLOCK, &wake, &before);
 #endif
     int err = pthread_create(&task->thread, &task_thread_attr, task_thread, task);
