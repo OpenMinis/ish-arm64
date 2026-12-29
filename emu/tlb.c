@@ -95,7 +95,15 @@ static void tlb_unlist(struct tlb *tlb) {
     mm_release(mmu_mm(old));
 }
 
+static __thread struct tlb *thread_tlb;
+
+void tlb_leave(void) {
+    if (thread_tlb != NULL)
+        tlb_unlist(thread_tlb);
+}
+
 void tlb_attach(struct tlb *tlb, struct mmu *mmu) {
+    thread_tlb = tlb;
     if (tlb->listed != mmu) {
         tlb_unlist(tlb);
         mm_retain(mmu_mm(mmu));
@@ -209,9 +217,16 @@ flush:
 void tlb_free(struct tlb *tlb) {
 #ifdef GUEST_64BIT
     tlb_unlist(tlb);
+    if (thread_tlb == tlb)
+        thread_tlb = NULL;
 #endif
+#ifdef ENGINE_DYNARMIC
+    extern void engine_thread_free(struct fiber_frame *thread);
+    engine_thread_free(tlb->frame);
+#else
     if (tlb->frame != NULL)
         free(tlb->frame);
+#endif
     free(tlb);
 }
 

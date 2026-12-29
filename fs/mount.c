@@ -2,6 +2,8 @@
 #include <sys/stat.h>
 #include "kernel/calls.h"
 #include "kernel/fs.h"
+#include "kernel/mm.h"
+#include "fs/dev.h"
 #include "fs/path.h"
 #include "fs/real.h"
 #include "fs/netfs.h"
@@ -138,8 +140,15 @@ int do_mount(const struct fs_ops *fs, const char *source, const char *point, con
 }
 
 int mount_remove(struct mount *mount) {
-    if (mount->refcount != 0)
-        return _EBUSY;
+    if (mount->refcount != 0) {
+        // A process that is gone may have had files of it mapped.
+        mount->refcount++;
+        unlock(&mounts_lock);
+        mm_wait_destroyed();
+        lock(&mounts_lock);
+        if (--mount->refcount != 0)
+            return _EBUSY;
+    }
 
     if (mount->fs->umount)
         mount->fs->umount(mount);

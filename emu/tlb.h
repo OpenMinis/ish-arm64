@@ -102,6 +102,7 @@ void tlb_refresh(struct tlb *tlb, struct mmu *mmu);
 // attached TLB is marked stale by mmu_tlbs_stale() when the mappings change.
 void tlb_attach(struct tlb *tlb, struct mmu *mmu);
 void tlb_detach(struct tlb *tlb);
+void tlb_leave(void);   // the thread is done with its address space: gives up the reference on it
 void mmu_tlbs_stale(struct mmu *mmu);
 #endif
 void tlb_free(struct tlb *tlb);

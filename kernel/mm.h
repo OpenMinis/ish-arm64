@@ -202,6 +202,10 @@ struct mm *mm_copy(struct mm *mm);
 void mm_retain(struct mm *mem);
 // Decrement the refcount, destroy everything in the space if 0
 void mm_release(struct mm *mem);
+// Address spaces nobody has anymore may be taken apart in the background. Before
+// saying what of theirs is still in use (a mount, a System V segment): waits for
+// those that were given up so far.
+void mm_wait_destroyed(void);
 // [T-ish-mm-diag] Tagged variant used by the three known release paths.
 void mm_release_from(struct mm *mem, const char *caller);
 

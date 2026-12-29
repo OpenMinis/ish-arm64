@@ -190,6 +190,11 @@ noreturn void do_exit(int status) {
         current->mm = NULL;
         current->mem = NULL;
         unlock(&current->general_lock);
+#ifdef GUEST_64BIT
+        // Not with the TLB, after the parent was told: what is mapped would be
+        // in use until then (umount after waitpid: EBUSY).
+        tlb_leave();
+#endif
         mm_release_from(mm, "do_exit");
         // [T-ish-mm-leak-refcount-handoff] We just released it, so the pthread
         // cleanup handler must NOT release again.

@@ -1215,8 +1215,10 @@ out:;
 #define MM_DESTROY_QUEUE_MAX 64
 static struct mm *mm_destroy_queue[MM_DESTROY_QUEUE_MAX];
 static int mm_destroy_queue_n;
+static uint64_t mm_destroy_queued, mm_destroy_done;   // so far
 static pthread_mutex_t mm_destroy_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mm_destroy_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t mm_destroy_done_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t mm_destroy_thread;
 static bool mm_destroy_thread_on;
 
@@ -1238,6 +1240,10 @@ static void *mm_destroy_worker(void *arg) {
             batch[i]->seq = 0;
             free(batch[i]);
         }
+        pthread_mutex_lock(&mm_destroy_lock);
+        mm_destroy_done += n;
+        pthread_cond_broadcast(&mm_destroy_done_cond);
+        pthread_mutex_unlock(&mm_destroy_lock);
     }
     return NULL;
 }
@@ -1251,6 +1257,7 @@ static void mm_destroy_enqueue(struct mm *mm) {
     }
     if (mm_destroy_queue_n < MM_DESTROY_QUEUE_MAX) {
         mm_destroy_queue[mm_destroy_queue_n++] = mm;
+        mm_destroy_queued++;
         pthread_cond_signal(&mm_destroy_cond);
         pthread_mutex_unlock(&mm_destroy_lock);
     } else {
@@ -1260,4 +1267,14 @@ static void mm_destroy_enqueue(struct mm *mm) {
         free(mm);
     }
 }
+
+void mm_wait_destroyed(void) {
+    pthread_mutex_lock(&mm_destroy_lock);
+    uint64_t until = mm_destroy_queued;
+    while (mm_destroy_done < until)
+        pthread_cond_wait(&mm_destroy_done_cond, &mm_destroy_lock);
+    pthread_mutex_unlock(&mm_destroy_lock);
+}
+#else
+void mm_wait_destroyed(void) {}
 #endif // ISH_MAC_OPT

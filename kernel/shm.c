@@ -20,6 +20,7 @@
 #include "kernel/calls.h"
 #include "kernel/errno.h"
 #include "kernel/task.h"
+#include "kernel/mm.h"
 #include "kernel/memory.h"
 #include "util/list.h"
 #include "util/sync.h"
@@ -256,6 +257,8 @@ int_t sys_shmctl(int_t id, int_t cmd, addr_t buf) {
     cmd &= ~0x100;   // IPC_64, which the 64-bit ABIs do not set
     if (cmd == IPC_INFO_ || cmd == SHM_INFO_)
         return _EINVAL;   // no limits to report; ipcs does without
+    if (cmd == IPC_STAT_)
+        mm_wait_destroyed();   // shm_nattch
     lock(&shm_lock);
     struct shm_seg *seg = shm_find_id(id);
     if (seg == NULL) {
