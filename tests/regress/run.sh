@@ -1165,6 +1165,18 @@ else
     echo "failed to build regress_epoll_nested" >&2
     status=1
 fi
+# Ptrace() and futexes.
+echo
+echo "########## ptrace() and futexes ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_ptrace_futex" tests/regress/regress_ptrace_futex.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_ptrace_futex 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_ptrace_futex"
+else
+    echo "failed to build regress_ptrace_futex" >&2
+    status=1
+fi
 # A fault past a branch of its block: the pc and registers of the signal.
 echo
 echo "########## pc of a fault ##########"

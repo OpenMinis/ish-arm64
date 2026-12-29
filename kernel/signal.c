@@ -943,13 +943,19 @@ void signal_delivery_stop(int sig, struct siginfo_ *info) {
     current->ptrace.signal = sig;
     current->ptrace.info = *info;
     unlock(&current->ptrace.lock);
+
+    // Without the lock of the caller's: the parent may be a thread of this very
+    // process, with the same handlers and the same lock. With pids_lock, by
+    // which a parent goes, and which is taken before the other everywhere.
+    unlock(&current->sighand->lock);
+    lock(&pids_lock);
     if (current->parent != NULL) {
         notify(&current->parent->group->child_exit);
         // TODO add siginfo
         send_signal(current->parent, current->group->leader->exit_signal, SIGINFO_NIL);
     }
+    unlock(&pids_lock);
 
-    unlock(&current->sighand->lock);
     lock(&current->ptrace.lock);
     while (current->ptrace.stopped) {
         wait_for_ignore_signals(&current->ptrace.cond, &current->ptrace.lock, NULL);
