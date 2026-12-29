@@ -495,6 +495,9 @@ static int socket_ends(struct fd *fd, const struct sockaddr_storage *name) {
 #endif
 
 int realfs_poll(struct fd *fd) {
+    // Files and folders never make anyone wait. Darwin says nothing of a folder.
+    if (S_ISDIR(fd->type))
+        return POLL_READ | POLL_WRITE;
     struct pollfd p = {.fd = fd->real_fd, .events = POLLPRI};
 #if defined(__linux__)
     p.events |= POLL_RDHUP;
