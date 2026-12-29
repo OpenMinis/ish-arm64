@@ -173,6 +173,29 @@ int main(void) {
     check("who sends to one that never accepts can be ended", gone);
     close(s);
 
+    // who reads without asking for descriptors: they do not come later instead
+    socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    int files[3];
+    struct stat first, came_with;
+    char path[] = "/tmp/unix-peers/0", byte;
+    for (int i = 0; i < 3; i++) {
+        path[sizeof(path) - 2] = (char) ('0' + i);
+        files[i] = open(path, O_RDWR | O_CREAT, 0600);
+        send_file(pair[0], files[i]);
+        if (i == 0)
+            read(pair[1], &byte, 1);
+        else if (i == 1)
+            recv(pair[1], &byte, 1, 0);
+    }
+    fstat(files[2], &first);
+    struct iovec iov = {&byte, 1};
+    union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof(u.buf)};
+    int f = -1;
+    if (recvmsg(pair[1], &msg, 0) == 1 && CMSG_FIRSTHDR(&msg) != NULL)
+        memcpy(&f, CMSG_DATA(CMSG_FIRSTHDR(&msg)), sizeof(f));
+    check("read() and recv() leave no descriptor for the next message", fstat(f, &came_with) == 0 && came_with.st_ino == first.st_ino);
+
     // a socket in the queue of a socket in the queue of a socket ...
     int inner[2], outer[2], deep = 0;
     socketpair(AF_UNIX, SOCK_STREAM, 0, inner);

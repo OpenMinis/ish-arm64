@@ -532,6 +532,39 @@ static ssize_t sock_host_recvmsg(struct fd *sock, struct msghdr *msg, int flags)
     return recvmsg(sock->real_fd, msg, flags);
 }
 
+// A message of a Unix socket may have descriptors with it (sys_sendmsg()). Who
+// reads it without asking for them does not get them, nor does the next one who
+// asks: they are closed.
+static void scm_free(struct scm *scm);
+static ssize_t unix_host_recv(struct fd *sock, void *buf, size_t len, int flags,
+        void *addr, socklen_t *addr_len) {
+    struct iovec iov = {buf, len};
+    union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } control;
+    struct msghdr msg = {.msg_name = addr, .msg_namelen = addr_len != NULL ? *addr_len : 0,
+            .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.buf, .msg_controllen = sizeof(control.buf)};
+    ssize_t res = recvmsg(sock->real_fd, &msg, flags);
+    if (res < 0)
+        return res;
+    if (addr_len != NULL)
+        *addr_len = msg.msg_namelen;
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (cmsg != NULL && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+        int placeholder;
+        memcpy(&placeholder, CMSG_DATA(cmsg), sizeof(placeholder));
+        close(placeholder);
+        struct scm *scm = NULL;
+        lock(&sock->lock);
+        if (!(flags & MSG_PEEK) && !list_empty(&sock->socket.unix_scm)) {
+            scm = list_first_entry(&sock->socket.unix_scm, struct scm, queue);
+            list_remove(&scm->queue);
+        }
+        unlock(&sock->lock);
+        if (scm != NULL)
+            scm_free(scm);
+    }
+    return res;
+}
+
 static ssize_t sock_host_recvfrom(struct fd *sock, void *buf, size_t len, int flags,
         void *addr, socklen_t *addr_len) {
     if (__atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
@@ -545,6 +578,8 @@ static ssize_t sock_host_recvfrom(struct fd *sock, void *buf, size_t len, int fl
             return res;
         }
     }
+    if (sock->socket.domain == AF_LOCAL_)
+        return unix_host_recv(sock, buf, len, flags, addr, addr_len);
     return recvfrom(sock->real_fd, buf, len, flags, addr, addr_len);
 }
 
@@ -2684,8 +2719,8 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
         close(dummy_fd);
 
         lock(&sock->lock);
-        // empty only if a placeholder's message was read some other way
-        // (read() drops the control data): better no fds than a crash
+        // (never empty, as unix_host_recv() takes them out, too: better no
+        // fds than a crash)
         if (!list_empty(&sock->socket.unix_scm)) {
             scm = list_first_entry(&sock->socket.unix_scm, struct scm, queue);
             list_remove(&scm->queue);
@@ -2943,6 +2978,8 @@ static ssize_t sock_read(struct fd *fd, void *buf, size_t size) {
             struct iovec iov = {buf, size};
             struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
             res = sock_host_recvmsg(fd, &msg, 0);
+        } else if (fd->socket.domain == AF_LOCAL_ && size > 0) {
+            res = unix_host_recv(fd, buf, size, 0, NULL, NULL);
         } else {
             res = read(fd->real_fd, buf, size);
         }
@@ -2958,7 +2995,9 @@ static ssize_t sock_read(struct fd *fd, void *buf, size_t size) {
             bool pending = !!(current->pending & ~current->blocked);
             unlock(&current->sighand->lock);
             if (pending) {
-                ssize_t ready = realfs_read_ready(fd->real_fd, buf, size);
+                ssize_t ready = fd->socket.domain == AF_LOCAL_ && size > 0 ?
+                        unix_host_recv(fd, buf, size, MSG_DONTWAIT, NULL, NULL) :
+                        realfs_read_ready(fd->real_fd, buf, size);
                 err = ready >= 0 ? (int) ready : _EINTR;
                 break;
             }
