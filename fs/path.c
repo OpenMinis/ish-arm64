@@ -100,12 +100,14 @@ static inline uint64_t get_time_ns(void) {
 
 // Try to get cached normalized path
 // Returns 0 on cache hit, -1 on cache miss
-// Which other groups the caller has; root needs none of them.
+// What else the caller's rights go by: its other groups, and the user namespace
+// it is in. 0: it is root.
 static uint64_t groups_key(void) {
-    uint64_t key = 0;
-    if (current->euid != 0)
-        for (unsigned i = 0; i < current->ngroups; i++)
-            key = (key ^ (current->groups[i] + 1ull)) * 0x100000001b3ull;
+    if (superuser())
+        return 0;
+    uint64_t key = 0xcbf29ce484222325ull ^ (uint64_t) ns_current(NS_USER)->number << 1 ^ is_root_here();
+    for (unsigned i = 0; i < current->ngroups; i++)
+        key = (key ^ (current->groups[i] + 1ull)) * 0x100000001b3ull;
     return key;
 }
 

@@ -133,6 +133,7 @@ struct fd {
     union {
         struct {
             struct proc_entry entry;
+            uid_t_ opener;
             unsigned dir_index;
             struct proc_data data;
         } proc;

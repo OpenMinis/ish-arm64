@@ -908,7 +908,7 @@ static int change_loopback(const struct nlmsghdr_l *h) {
     const bool address = h->nlmsg_type == RTM_NEWADDR_L;
     if (h->nlmsg_len < sizeof(*h) + (address ? 8 : sizeof(struct ifinfomsg_l)))
         return EINVAL_L;
-    if (!superuser())
+    if (!root_in(ns_current(NS_NET)->user))
         return EPERM_L;
     if (address)
         return ((const uint32_t *) (h + 1))[1] == 1 ? 0 : ENODEV_L;

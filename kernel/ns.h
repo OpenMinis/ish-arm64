@@ -12,13 +12,18 @@
 struct fd;
 struct task;
 
-enum { NS_UTS, NS_IPC, NS_MNT, NS_PID, NS_NET, NS_COUNT };
+// (The user namespace first: what is made with it belongs to it.)
+enum { NS_USER, NS_UTS, NS_IPC, NS_MNT, NS_PID, NS_NET, NS_COUNT };
+struct user_ns;
 
 // Every namespace begins with this.
 struct ns {
     _Atomic unsigned refcount;
     unsigned number;    // uts:[number]
     const struct ns_type *type;
+    // Whose root has the say in it; NULL: the first one. Of a user namespace: the
+    // one it was made in.
+    struct user_ns *user;
 };
 
 struct ns_type {
@@ -59,6 +64,30 @@ struct fd *ns_open(struct ns *ns);
 // By the name in /proc/<pid>/ns; -1: there is none.
 int ns_type_by_name(const char *name);
 
+// kernel/user_ns.c
+extern const struct ns_type user_ns_type;
+struct proc_data;
+// The caller's number of a user or a group, 65534 for one it does not have; and
+// the other way round, -1: there is none. (-1, which is nobody, stays that.)
+dword_t uid_nr(uid_t_ id);
+dword_t gid_nr(uid_t_ id);
+uid_t_ uid_from(dword_t nr);
+uid_t_ gid_from(dword_t nr);
+dword_t uid_nr_for(struct task *task, uid_t_ id);
+bool ids_are_here(uid_t_ uid, uid_t_ gid);
+// Whether the caller is root in `ns`. (NULL: the first one, superuser().)
+bool root_in(struct user_ns *ns);
+bool is_uid_0(uid_t_ id);       // in the caller's
+bool task_is_root(struct task *task);   // in its own
+bool user_ns_is_full(struct ns *ns);
+int user_ns_may_make(void);     // -errno
+void user_ns_entered(struct task *task);
+bool user_ns_is_in(struct user_ns *ns, struct user_ns *outer);
+uid_t_ user_ns_maker(struct ns *ns);
+int user_ns_write_map(struct ns *ns, bool groups, char *text);
+void user_ns_show_map(struct ns *ns, bool groups, struct proc_data *buf);
+bool user_ns_has_setgroups(struct ns *ns);
+int user_ns_set_setgroups(struct ns *ns, bool on);
 // kernel/uname.c
 struct uts_ns {
     struct ns ns;
@@ -74,6 +103,8 @@ struct mnt_ns {
     struct list mounts;     // struct vfsmount, with mounts_lock
 };
 extern const struct ns_type mnt_ns_type;
+// It went to another user namespace: what is mounted stays as it is.
+void mnt_ns_lock(struct mnt_ns *ns);
 // kernel/pid_ns.c. In a set (struct nsproxy) it is the one for new processes;
 // a task's own never changes (task->pid_ns). With pids_lock.
 struct pid;

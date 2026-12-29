@@ -148,7 +148,7 @@ dword_t sys_prlimit64(pid_t_ pid, dword_t resource, addr_t new_limit_addr, addr_
     lock(&pids_lock);
     struct task *task = pid == 0 ? current : pid_get_task(pid_from(pid));
     int err = task == NULL ? _ESRCH : 0;
-    if (err == 0 && task->tgid != current->tgid && !superuser() &&
+    if (err == 0 && task->tgid != current->tgid && !root_over_task(task) &&
             !(current->uid == task->uid && current->uid == task->euid && current->uid == task->suid &&
               current->gid == task->gid && current->gid == task->egid && current->gid == task->sgid))
         err = _EPERM;

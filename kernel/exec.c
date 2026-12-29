@@ -14,6 +14,7 @@
 
 #include "misc.h"
 #include "kernel/calls.h"
+#include "kernel/ns.h"
 #include "kernel/random.h"
 #include "kernel/errno.h"
 #include "fs/fd.h"
@@ -560,10 +561,10 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
         {AX_BASE, interp_base},
         {AX_FLAGS, 0},
         {AX_ENTRY, bias + header.entry_point},
-        {AX_UID, current->uid},
-        {AX_EUID, becomes.euid},
-        {AX_GID, current->gid},
-        {AX_EGID, becomes.egid},
+        {AX_UID, uid_nr(current->uid)},
+        {AX_EUID, uid_nr(becomes.euid)},
+        {AX_GID, gid_nr(current->gid)},
+        {AX_EGID, gid_nr(becomes.egid)},
         {AX_SECURE, becomes_secure()},
         {AX_RANDOM, random_addr},
         {AX_HWCAP2, 0}, // suck that too
@@ -868,7 +869,7 @@ int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) 
     // looks on and could not become that user
     becomes.euid = current->euid;
     becomes.egid = current->egid;
-    if (!current->no_new_privs && !is_watched() && !(mounted & MS_NOSUID_)) {
+    if (!current->no_new_privs && !is_watched() && !(mounted & MS_NOSUID_) && ids_are_here(stat.uid, stat.gid)) {
         if (stat.mode & S_ISUID)
             becomes.euid = stat.uid;
         if ((stat.mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP))
@@ -887,7 +888,7 @@ int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) 
     if (err < 0)
         return err;
 
-    current->keepcaps = current->kept_setid = false;
+    current->keepcaps = current->kept_setid = current->ns_root = false;
     if (becomes.euid != current->euid || becomes.egid != current->egid)
         current->pdeath_signal = 0;
     // What was saved goes: who gave root away does not get it back.

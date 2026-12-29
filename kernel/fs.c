@@ -9,6 +9,7 @@
 #include "kernel/errno.h"
 #include "kernel/task.h"
 #include "kernel/fs.h"
+#include "kernel/ns.h"
 #include "fs/fd.h"
 #include "fs/poll.h"
 #include "fs/path.h"
@@ -36,7 +37,7 @@ static void apply_umask(mode_t_ *mode) {
 
 int access_check(struct statbuf *stat, int check) {
     if (check == 0) return 0;
-    if (superuser()) {
+    if (root_over(stat)) {
         // root may read and write anything, but execute only what somebody may
         if (check & AC_X && !S_ISDIR(stat->mode) && !(stat->mode & 0111))
             return _EACCES;
@@ -69,7 +70,7 @@ bool fs_checks_owners(struct mount *mount) {
 int attr_check(struct statbuf *stat, struct attr attr) {
     if (attr.type == attr_size)
         return access_check(stat, AC_W);
-    if (superuser())
+    if (root_over(stat))
         return 0;
     bool ours = current->euid == stat->uid;
     if (attr.type == attr_uid)
@@ -1029,7 +1030,7 @@ dword_t sys_chroot(addr_t path_addr) {
     struct fd *dir = open_dir(path);
     if (IS_ERR(dir))
         return PTR_ERR(dir);
-    if (!superuser()) {
+    if (!is_root_here()) {
         fd_close(dir);
         return _EPERM;
     }
@@ -1328,7 +1329,7 @@ static int generic_fsetattr(struct fd *fd, struct attr attr) {
             err = attr_check(&stat, attr);
         if (err < 0)
             return err;
-        if (attr.type == attr_mode && !in_group(stat.gid))
+        if (attr.type == attr_mode && !in_group(stat.gid) && !root_over(&stat))
             attr.mode &= ~S_ISGID;
     }
     err = fd->mount->fs->fsetattr(fd, attr);
@@ -1401,8 +1402,20 @@ static mode_t_ without_setid(mode_t_ mode) {
     return mode & 07777 & ~(S_ISUID | (mode & S_IXGRP ? S_ISGID : 0));
 }
 
+// A guest's numbers to the kernel's, -1 (leave it) as it is.
+static bool owners_from(uid_t_ *owner, uid_t_ *group) {
+    uid_t_ from[] = {uid_from(*owner), gid_from(*group)};
+    if ((*owner != (uid_t_) -1 && from[0] == (uid_t_) -1) || (*group != (uid_t_) -1 && from[1] == (uid_t_) -1))
+        return false;
+    *owner = from[0];
+    *group = from[1];
+    return true;
+}
+
 dword_t sys_fchown32(fd_t f, uid_t_ owner, uid_t_ group) {
     STRACE("fchown(%d, %d, %d)", f, owner, group);
+    if (!owners_from(&owner, &group))
+        return _EINVAL;
     FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
@@ -1437,6 +1450,8 @@ dword_t sys_fchownat(fd_t at_f, addr_t path_addr, dword_t owner, dword_t group, 
     if (flags & AT_EMPTY_PATH_ && path[0] == '\0' && at_f != AT_FDCWD_)
         return sys_fchown32(at_f, owner, group);
     empty_path_is_fd(path, flags);
+    if (!owners_from(&owner, &group))
+        return _EINVAL;
     FD_HELD at = at_fd(at_f, path);
     if (at == NULL)
         return _EBADF;
@@ -1842,7 +1857,7 @@ static int xattr_read_name(addr_t name_addr, char *name, enum xattr_ns *ns) {
 
 // want: 4 read, 2 write, as in the mode bits.
 static bool xattr_may(const struct statbuf *st, unsigned want) {
-    if (superuser())
+    if (root_over(st))
         return true;
     unsigned bits = st->mode;
     if (current->euid == st->uid)
@@ -1871,11 +1886,11 @@ static int xattr_permission(const struct xattr_target *t, enum xattr_ns ns, cons
         case XATTR_NS_ACL:
             if (strcmp(name, XATTR_ACL_DEFAULT) == 0 && !S_ISDIR(t->stat.mode))
                 return write ? _EACCES : _ENODATA;
-            if (write && !superuser() && current->euid != t->stat.uid)
+            if (write && !root_over(&t->stat) && current->euid != t->stat.uid)
                 return _EPERM;
             return 0;
         case XATTR_NS_SECURITY:
-            if (write && !superuser() && current->euid != t->stat.uid)
+            if (write && !root_over(&t->stat) && current->euid != t->stat.uid)
                 return _EPERM;
             return 0;
     }

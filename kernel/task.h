@@ -40,6 +40,7 @@ struct task {
     bool undumpable; // prctl(PR_SET_DUMPABLE, 0); inherited by fork, cleared by exec
     bool no_new_privs; // prctl(PR_SET_NO_NEW_PRIVS, 1); inherited by fork and exec, never cleared
     bool keepcaps; // prctl(PR_SET_KEEPCAPS): root's permissions outlive setuid; cleared by exec
+    bool ns_root; // of its user namespace, whoever it is there: it has just come in; until exec, or until it was 0 and changes that
     bool kept_setid; // they did: may still change its user and groups; until capset or exec
     dword_t dropped_caps; // prctl(PR_CAPBSET_DROP)
     qword_t affinity; // sched_setaffinity, 0 for all CPUs; kept by fork and exec, like nice
@@ -403,13 +404,22 @@ bool ish_timer_tick_hook_set(void);
 typedef int (*ish_fork_guard_t)(void);
 void ish_set_fork_guard(ish_fork_guard_t guard);
 
-#define superuser() (current != NULL && current->euid == 0)
+// Root, and so whoever has all rights (there is no other way to have some of
+// them here): in the first user namespace, which is over the whole system; or in
+// the caller's own. More of it in kernel/ns.h.
+bool superuser(void);
+bool is_root_here(void);
+// Whether a file, or a process, is one that such a root has the say over.
+struct statbuf;
+bool root_over(const struct statbuf *stat);
+bool root_over_task(struct task *task);
 // Whether the caller may change how `task` runs (its priority, limits, CPUs).
 bool may_change_task(struct task *task);
 // Whether it may look into it: memory, environment, files. With pids_lock.
 bool may_look_into(struct task *task);
 // CAP_SETUID and CAP_SETGID
-#define may_setid() (superuser() || (current != NULL && current->kept_setid))
+#define may_setid() (is_root_here() || (current != NULL && current->kept_setid))
+bool may_setgroups(void);
 
 // Update the thread name to match the current task, in the format "comm-pid".
 // Will ensure that the -pid part always fits, then will fit as much of comm as possible.

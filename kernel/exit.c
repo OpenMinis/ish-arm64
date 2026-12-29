@@ -1003,7 +1003,7 @@ retry:
                 info->child.pid = pid_nr(task->pid);
                 // Must be read before reap_if_needed: reaping runs
                 // task_destroy, which memsets the task struct.
-                info->child.uid = task->uid;
+                info->child.uid = uid_nr(task->uid);
                 if (reap_if_needed(task, info, rusage, options))
                     goto found_something;
             }
@@ -1020,7 +1020,7 @@ retry:
             goto error;
         task = task->group->leader;
         info->child.pid = pid_nr(id);
-        info->child.uid = task->uid;
+        info->child.uid = uid_nr(task->uid);
         if (reap_if_needed(task, info, rusage, options))
             goto found_something;
     }

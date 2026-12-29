@@ -583,11 +583,11 @@ void update_thread_name() {
 }
 
 bool may_change_task(struct task *task) {
-    return superuser() || task == current || current->euid == task->uid || current->euid == task->euid;
+    return task == current || current->euid == task->uid || current->euid == task->euid || root_over_task(task);
 }
 
 bool may_look_into(struct task *task) {
-    if (current == NULL || superuser() || task->tgid == current->tgid)
+    if (current == NULL || task->tgid == current->tgid || root_over_task(task))
         return true;
     return !task->undumpable &&
         current->euid == task->uid && current->euid == task->euid && current->euid == task->suid &&

@@ -88,6 +88,7 @@ bool fs_checks_owners(struct mount *mount);
 
 // A file system that is mounted, with what it keeps.
 struct mount {
+    unsigned user_ns;       // the number of the user namespace it was mounted in
     const char *point;      // where it was mounted first; where it is seen: struct vfsmount
     const char *source;
     const char *info;
@@ -118,6 +119,10 @@ struct vfsmount {
     size_t point_len;
     char *root;             // the path in the file system that is seen there, "" for all
     int flags;
+    // It came from another user namespace: it stays where it is, and these of its
+    // flags stay, too.
+    bool locked;
+    int locked_flags;
     int id;                 // for /proc/<pid>/mountinfo and fdinfo
     unsigned refcount;      // files open in it
     bool covered;           // something is mounted over it: its path leads there
@@ -205,6 +210,7 @@ bool mount_param_flag(const char *info, const char *flag);
 struct fs_ops {
     const char *name;
     int magic;
+    bool anybody;   // who is root only in a user namespace of its own may mount it
 
     int (*mount)(struct mount *mount);
     int (*umount)(struct mount *mount);

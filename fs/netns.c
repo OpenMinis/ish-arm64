@@ -64,7 +64,7 @@ bool net_ns_lo_is_up(void) {
 int net_ns_set_lo(bool up) {
     if (!net_ns_is_apart())
         return _EOPNOTSUPP;     // the host's own
-    if (!superuser())
+    if (!root_in(here()->ns.user))
         return _EPERM;
     here()->lo_up = up;
     return 0;
@@ -278,7 +278,7 @@ int netns_bind(struct fd *sock, const void *addr) {
     int err = place_of(sock, addr, &place);
     if (err < 0)
         return err;
-    if (place.port != 0 && place.port < 1024 && !superuser())
+    if (place.port != 0 && place.port < 1024 && !root_in(sock->socket.net->ns.user))
         return _EACCES;
     return has_ports(sock) ? take_port(sock, place) : 0;
 }

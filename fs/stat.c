@@ -7,6 +7,7 @@
 #include "kernel/fs.h"
 #include "fs/fd.h"
 #include "fs/path.h"
+#include "kernel/ns.h"
 
 struct newstat64 stat_convert_newstat64(struct statbuf stat) {
     struct newstat64 newstat;
@@ -15,8 +16,8 @@ struct newstat64 stat_convert_newstat64(struct statbuf stat) {
     newstat.ino = stat.inode;
     newstat.mode = stat.mode;
     newstat.nlink = stat.nlink;
-    newstat.uid = stat.uid;
-    newstat.gid = stat.gid;
+    newstat.uid = uid_nr(stat.uid);
+    newstat.gid = gid_nr(stat.gid);
     newstat.rdev = stat.rdev;
     newstat.size = stat.size;
     newstat.blksize = stat.blksize;
@@ -37,8 +38,8 @@ struct stat_arm64 stat_convert_arm64(struct statbuf stat) {
     arm64stat.ino = stat.inode;
     arm64stat.mode = stat.mode;
     arm64stat.nlink = stat.nlink;
-    arm64stat.uid = stat.uid;
-    arm64stat.gid = stat.gid;
+    arm64stat.uid = uid_nr(stat.uid);
+    arm64stat.gid = gid_nr(stat.gid);
     arm64stat.rdev = stat.rdev;
     arm64stat.__pad1 = 0;
     arm64stat.size = stat.size;
@@ -62,8 +63,8 @@ struct stat_x86_64 stat_convert_x86_64(struct statbuf stat) {
     out.ino = stat.inode;
     out.nlink = stat.nlink;
     out.mode = stat.mode;
-    out.uid = stat.uid;
-    out.gid = stat.gid;
+    out.uid = uid_nr(stat.uid);
+    out.gid = gid_nr(stat.gid);
     out.rdev = stat.rdev;
     out.size = stat.size;
     out.blksize = stat.blksize;
@@ -224,8 +225,8 @@ dword_t sys_statx(fd_t at_f, addr_t path_addr, int_t flags, uint_t mask, addr_t 
     statx.mask = STATX_BASIC_STATS_;
     statx.blksize = stat.blksize;
     statx.nlink = stat.nlink;
-    statx.uid = stat.uid;
-    statx.gid = stat.gid;
+    statx.uid = uid_nr(stat.uid);
+    statx.gid = gid_nr(stat.gid);
     statx.mode = stat.mode;
     statx.ino = stat.inode;
     statx.size = stat.size;

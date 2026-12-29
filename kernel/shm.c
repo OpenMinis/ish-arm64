@@ -157,7 +157,7 @@ static struct shm_seg *shm_find_key(int key) {
 
 // Its mode has the bits of a file's: 4 to read, 2 to write.
 static bool shm_may(struct shm_seg *seg, unsigned want) {
-    if (superuser())
+    if (root_in(ns_current(NS_IPC)->user))
         return true;
     unsigned bits = seg->mode;
     if (current->euid == seg->uid || current->euid == seg->cuid)
@@ -321,7 +321,7 @@ int_t sys_shmctl(int_t id, int_t cmd, addr_t buf) {
     int err = 0;
     if ((cmd == IPC_STAT_ || cmd == SHM_STAT_) && !shm_may(seg, 4))
         err = _EACCES;
-    if ((cmd == IPC_SET_ || cmd == IPC_RMID_) && !superuser() && current->euid != seg->uid && current->euid != seg->cuid)
+    if ((cmd == IPC_SET_ || cmd == IPC_RMID_) && !root_in(ns_current(NS_IPC)->user) && current->euid != seg->uid && current->euid != seg->cuid)
         err = _EPERM;
     if (err < 0)
         cmd = -1;
@@ -333,8 +333,8 @@ int_t sys_shmctl(int_t id, int_t cmd, addr_t buf) {
         case SHM_STAT_ANY_: {
             struct shmid64_ds_ ds = {
                 .perm = {
-                    .key = seg->key, .uid = seg->uid, .gid = seg->gid,
-                    .cuid = seg->cuid, .cgid = seg->cgid,
+                    .key = seg->key, .uid = uid_nr(seg->uid), .gid = gid_nr(seg->gid),
+                    .cuid = uid_nr(seg->cuid), .cgid = gid_nr(seg->cgid),
                     .mode = seg->mode | (seg->rmid ? SHM_DEST_ : 0),
                 },
                 .segsz = seg->size,
@@ -352,8 +352,13 @@ int_t sys_shmctl(int_t id, int_t cmd, addr_t buf) {
                 err = _EFAULT;
                 break;
             }
-            seg->uid = ds.perm.uid;
-            seg->gid = ds.perm.gid;
+            uid_t_ uid = uid_from(ds.perm.uid), gid = gid_from(ds.perm.gid);
+            if (uid == (uid_t_) -1 || gid == (uid_t_) -1) {
+                err = _EINVAL;
+                break;
+            }
+            seg->uid = uid;
+            seg->gid = gid;
             seg->mode = ds.perm.mode & 0777;
             seg->ctime = time(NULL);
             break;

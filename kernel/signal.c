@@ -243,8 +243,10 @@ void send_signal(struct task *task, int sig, struct siginfo_ info) {
         if ((inside || (sig != SIGKILL_ && sig != SIGSTOP_)) && (handlers == NULL || handlers->action[sig].handler == SIG_DFL_))
             return;
     }
-    if (info.code == SI_USER_ || info.code == SI_TKILL_ || (sig == SIGCHLD_ && info.code > 0))
+    if (info.code == SI_USER_ || info.code == SI_TKILL_ || (sig == SIGCHLD_ && info.code > 0)) {
         info.kill.pid = pid_nr_in(task->pid_ns, info.kill.pid);
+        info.kill.uid = uid_nr_for(task, info.kill.uid);
+    }
 
     // Native offload: forward signal to the host native process
     if (native_offload_forward_signal(task, sig))
@@ -1634,11 +1636,11 @@ static struct task *process_signal_target(struct task *task, int sig) {
 }
 
 static int kill_task(struct task *task, dword_t sig) {
-    if (!superuser() &&
-            current->uid != task->uid &&
+    if (current->uid != task->uid &&
             current->uid != task->suid &&
             current->euid != task->uid &&
-            current->euid != task->suid)
+            current->euid != task->suid &&
+            !root_over_task(task))
         return _EPERM;
     struct siginfo_ info = {
         .code = SI_USER_,

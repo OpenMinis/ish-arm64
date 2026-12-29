@@ -11,6 +11,7 @@
 #include "kernel/task.h"
 
 const struct ns_type *const ns_types[NS_COUNT] = {
+    [NS_USER] = &user_ns_type,
     [NS_UTS] = &uts_ns_type,
     [NS_IPC] = &ipc_ns_type,
     [NS_MNT] = &mnt_ns_type,
@@ -31,6 +32,7 @@ void ns_init(struct ns *ns, const struct ns_type *type) {
     ns->refcount = 1;
     ns->number = next++;
     ns->type = type;
+    ns->user = NULL;
 }
 
 struct ns *ns_retain(struct ns *ns) {
@@ -39,8 +41,11 @@ struct ns *ns_retain(struct ns *ns) {
 }
 
 void ns_release(struct ns *ns) {
-    if (--ns->refcount == 0)
+    while (ns != NULL && --ns->refcount == 0) {
+        struct ns *user = (struct ns *) ns->user;
         ns->type->free(ns);
+        ns = user;
+    }
 }
 
 static struct nsproxy *nsproxy_new(void) {
@@ -88,6 +93,12 @@ static struct nsproxy *nsproxy_with(struct nsproxy *old, dword_t flags, struct n
             nsproxy_release(set);
             return NULL;
         }
+        if (i != NS_USER && set->ns[i] != old->ns[i] && set->ns[i] != other) {
+            struct ns *user = ns_retain(set->ns[NS_USER]);
+            set->ns[i]->user = (struct user_ns *) user;
+            if (i == NS_MNT && user != (old->ns[i]->user != NULL ? (struct ns *) old->ns[i]->user : user_ns_type.first))
+                mnt_ns_lock((struct mnt_ns *) set->ns[i]);
+        }
     }
     return set;
 }
@@ -126,9 +137,18 @@ static dword_t ns_flags(void) {
 static int ns_check(dword_t flags) {
     if (flags & CLONE_NS_FLAGS & ~ns_flags())
         return _EINVAL;     // as Linux when it is built without them
-    if (flags & CLONE_NS_FLAGS && !superuser())
+    if (flags & CLONE_NEWUSER_)
+        return user_ns_may_make();      // and is root in there, for the others
+    if (flags & CLONE_NS_FLAGS && !is_root_here())
         return _EPERM;
     return 0;
+}
+
+// Why there is no new set.
+static int why_not(struct nsproxy *old, dword_t flags) {
+    bool full = (flags & CLONE_NEWPID_ && ((struct pid_ns *) old->ns[NS_PID])->level + 1 == PID_NS_LEVELS) ||
+        (flags & CLONE_NEWUSER_ && user_ns_is_full(old->ns[NS_USER]));
+    return full ? _ENOSPC : _ENOMEM;
 }
 
 int nsproxy_fork(struct task *task, dword_t flags) {
@@ -137,14 +157,16 @@ int nsproxy_fork(struct task *task, dword_t flags) {
         return 0;
     }
     int err = ns_check(flags);
-    if (err == 0 && ((flags & CLONE_NEWIPC_ && flags & CLONE_SYSVSEM_) || (flags & CLONE_NEWNS_ && flags & CLONE_FS_)))
+    if (err == 0 && ((flags & CLONE_NEWIPC_ && flags & CLONE_SYSVSEM_) || (flags & (CLONE_NEWNS_ | CLONE_NEWUSER_) && flags & CLONE_FS_)))
         err = _EINVAL;
     if (err < 0)
         return err;
     struct nsproxy *set = nsproxy_with(task->nsproxy, flags, NULL);
     if (set == NULL)
-        return flags & CLONE_NEWPID_ && ((struct pid_ns *) task->nsproxy->ns[NS_PID])->level + 1 == PID_NS_LEVELS ? _ENOSPC : _ENOMEM;
+        return why_not(task->nsproxy, flags);
     task->nsproxy = set;
+    if (flags & CLONE_NEWUSER_)
+        user_ns_entered(task);
     return 0;
 }
 
@@ -169,6 +191,8 @@ dword_t sys_unshare(dword_t flags) {
         return _EINVAL;
     if (flags & CLONE_NEWNS_)
         flags |= CLONE_FS_;     // its folders are in its own mounts
+    if (flags & CLONE_NEWUSER_)
+        flags |= CLONE_FS_ | CLONE_THREAD_;     // a process is in one
     // Memory, signal handlers and the process are shared by threads; one that
     // is alone has them for itself already.
     if (flags & (CLONE_VM_ | CLONE_SIGHAND_ | CLONE_THREAD_) && !is_alone())
@@ -181,7 +205,7 @@ dword_t sys_unshare(dword_t flags) {
     struct fs_info *fs = NULL;
     struct fdtable *files = NULL;
     if (flags & CLONE_NS_FLAGS && (set = nsproxy_with(current->nsproxy, flags, NULL)) == NULL)
-        goto no_memory;
+        return why_not(current->nsproxy, flags);
     if (flags & CLONE_FS_ && (fs = fs_info_copy(current->fs)) == NULL)
         goto no_memory;
     if (flags & CLONE_FILES_) {
@@ -196,6 +220,8 @@ dword_t sys_unshare(dword_t flags) {
         fs_info_follow(fs, (struct mnt_ns *) set->ns[NS_MNT]);
     if (set != NULL)
         nsproxy_become(set);
+    if (flags & CLONE_NEWUSER_)
+        user_ns_entered(current);
     lock(&current->general_lock);
     if (fs != NULL) {
         struct fs_info *old = current->fs;
@@ -266,14 +292,42 @@ static int nsfs_close(struct fd *fd) {
     return 0;
 }
 
+#define NS_GET_USERNS_ 0xb701
+#define NS_GET_PARENT_ 0xb702
 #define NS_GET_NSTYPE_ 0xb703
+#define NS_GET_OWNER_UID_ 0xb704
 
-static ssize_t nsfs_ioctl_size(int UNUSED(cmd)) {
-    return 0;
+static ssize_t nsfs_ioctl_size(int cmd) {
+    return cmd == NS_GET_OWNER_UID_ ? sizeof(dword_t) : 0;
 }
-static int nsfs_ioctl(struct fd *fd, int cmd, void *UNUSED(arg)) {
+// Another one, as a file; only those that are around what the caller is in are
+// not for it to see.
+static int ns_give(struct ns *ns, bool visible) {
+    if (!visible)
+        return _EPERM;
+    struct fd *fd = ns_open(ns_retain(ns));
+    return IS_ERR(fd) ? PTR_ERR(fd) : f_install(fd, O_CLOEXEC_);
+}
+static int nsfs_ioctl(struct fd *fd, int cmd, void *arg) {
     struct ns *ns = fd->fs_data;
+    struct ns *user = ns->user != NULL ? (struct ns *) ns->user : user_ns_type.first;
     switch (cmd) {
+        case NS_GET_PARENT_:
+            if (ns->type == &pid_ns_type) {
+                struct pid_ns *parent = ((struct pid_ns *) ns)->parent;
+                struct pid_ns *mine = current->pid_ns != NULL ? current->pid_ns : (struct pid_ns *) pid_ns_type.first;
+                return parent == NULL ? _EPERM : ns_give(&parent->ns, pid_ns_is_in(parent, mine));
+            }
+            if (ns->type != &user_ns_type)
+                return _EINVAL;
+            // fallthrough
+        case NS_GET_USERNS_:
+            return ns_give(user, ns != user_ns_type.first && user_ns_is_in((struct user_ns *) user, (struct user_ns *) ns_current(NS_USER)));
+        case NS_GET_OWNER_UID_:
+            if (ns->type != &user_ns_type)
+                return _EINVAL;
+            *(dword_t *) arg = uid_nr(user_ns_maker(ns));
+            return 0;
         case NS_GET_NSTYPE_:
             return ns->type->flag;
     }
@@ -296,7 +350,10 @@ dword_t sys_setns(fd_t f, dword_t flags) {
     struct ns *ns = fd->fs_data;
     if (flags != 0 && flags != ns->type->flag)
         return _EINVAL;
-    if (!superuser())
+    const bool user = ns->type == &user_ns_type;
+    if (user && (ns == ns_current(NS_USER) || !is_alone() || current->fs->refcount != 1))
+        return _EINVAL;
+    if (!root_in(user ? (struct user_ns *) ns : ns->user) || (!user && !is_root_here()))
         return _EPERM;
     // Its children go there: only further in.
     if (ns->type == &pid_ns_type && !pid_ns_is_in((struct pid_ns *) ns, current->pid_ns != NULL ? current->pid_ns : (struct pid_ns *) pid_ns_type.first))
@@ -313,5 +370,7 @@ dword_t sys_setns(fd_t f, dword_t flags) {
         return err;
     }
     nsproxy_become(set);
+    if (user)
+        user_ns_entered(current);
     return 0;
 }

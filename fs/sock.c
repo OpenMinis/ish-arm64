@@ -2139,6 +2139,8 @@ int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
         } else {
             *cred = sock->socket.unix_peer->socket.unix_cred;
             cred->pid = pid_nr(cred->pid);
+            cred->uid = uid_nr(cred->uid);
+            cred->gid = gid_nr(cred->gid);
         }
         unlock(&peer_lock);
     } else if (level == SOL_SOCKET_ && (option == 20 || option == 21 || option == SO_RCVTIMEO_ || option == SO_SNDTIMEO_)) {
@@ -2468,8 +2470,10 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
                     goto out_free_iov;
                 memcpy(&cred, cmsg->data, sizeof(cred));
                 cred.pid = pid_from(cred.pid);
+                cred.uid = uid_from(cred.uid);      // -1 is nobody's
+                cred.gid = gid_from(cred.gid);
                 err = _EPERM;
-                if (current->euid != 0 && (cred.pid != current->tgid ||
+                if (!is_root_here() && (cred.pid != current->tgid ||
                         (cred.uid != current->uid && cred.uid != current->euid && cred.uid != current->suid) ||
                         (cred.gid != current->gid && cred.gid != current->egid && cred.gid != current->sgid)))
                     goto out_free_iov;
@@ -2883,6 +2887,8 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
             c->level = SOL_SOCKET_;
             c->type = SCM_CREDENTIALS_;
             cred.pid = pid_nr(cred.pid);
+            cred.uid = uid_nr(cred.uid);
+            cred.gid = gid_nr(cred.gid);
             memcpy(c->data, &cred, sizeof(cred));
             if (have_buf && guest_controllen >= sizeof(cred_msg)) {
                 if (user_write(msg_fake.msg_control, cred_msg, sizeof(cred_msg))) {

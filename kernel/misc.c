@@ -1,5 +1,6 @@
 #include <string.h>
 #include "kernel/calls.h"
+#include "kernel/ns.h"
 
 #define PRCTL_SET_PDEATHSIG_ 1
 #define PRCTL_GET_PDEATHSIG_ 2
@@ -61,7 +62,7 @@ int_t sys_prctl(dword_t option, addr_t arg2, addr_t arg3, addr_t arg4, addr_t ar
                 return _EINVAL;
             return arg2 < 32 && ((ROOT_CAPS & ~current->dropped_caps) >> arg2 & 1);
         case PRCTL_CAPBSET_DROP_:
-            if (!superuser())
+            if (!is_root_here())
                 return _EPERM;
             if (arg2 > CAP_LAST_)
                 return _EINVAL;

@@ -102,6 +102,7 @@ static struct fd *proc_open(struct mount *mount, const char *path, int flags, in
         return ERR_PTR(err);
     struct fd *fd = fd_create(&procfs_fdops);
     fd->proc.entry = entry;
+    fd->proc.opener = current != NULL ? current->euid : 0;
     fd->proc.data.data = NULL;
     return fd;
 }
@@ -258,6 +259,8 @@ static ssize_t proc_pwrite(struct fd *fd, const void *buf, size_t bufsize, off_t
         return _EISDIR;
     assert(S_ISREG(mode));
     
+    if (fd->proc.entry.meta->by_opener && fd->proc.opener != current->euid)
+        return _EPERM;
     if (fd->proc.entry.meta->pwrite) {
         struct proc_data data = {(char *) buf, bufsize, bufsize};
         return fd->proc.entry.meta->pwrite(&fd->proc.entry, &data, off);
@@ -385,6 +388,7 @@ void proc_printf(struct proc_data *buf, const char *format, ...) {
 }
 
 const struct fs_ops procfs = {
+    .anybody = true,
     .name = "proc", .magic = 0x9fa0,
     .mount = proc_mount,
     .umount = proc_umount,
@@ -397,6 +401,7 @@ const struct fs_ops procfs = {
 };
 
 const struct fs_ops sysfs = {
+    .anybody = true,
     .name = "sysfs", .magic = 0x62656572,
     .open = proc_open,
     .getpath = proc_getpath,

@@ -14,6 +14,7 @@
 #include "kernel/calls.h"
 #include "kernel/task.h"
 #include "kernel/errno.h"
+#include "kernel/ns.h"
 
 // What an inotify event says about a file that is about to change. Looked up
 // only while something is being watched.
@@ -61,7 +62,7 @@ static int may_remove(struct mount *mount, const char *path, struct statbuf *sta
     int err = mount->fs->stat(mount, path, stat);
     if (err >= 0)
         err = folder_check(mount, path, &folder);
-    if (err >= 0 && folder.mode & S_ISVTX && current->euid != stat->uid && current->euid != folder.uid)
+    if (err >= 0 && folder.mode & S_ISVTX && current->euid != stat->uid && current->euid != folder.uid && !root_over(stat))
         err = _EPERM;
     return err;
 }
@@ -578,7 +579,7 @@ int generic_setattrat(struct fd *at, const char *path_raw, struct attr attr, boo
         err = mount->fs->stat(mount, path, &stat);
         if (err >= 0)
             err = attr_check(&stat, attr);
-        if (err >= 0 && attr.type == attr_mode && !in_group(stat.gid))
+        if (err >= 0 && attr.type == attr_mode && !in_group(stat.gid) && !root_over(&stat))
             attr.mode &= ~S_ISGID;
     }
     if (err >= 0)
@@ -595,7 +596,7 @@ int generic_setattrat(struct fd *at, const char *path_raw, struct attr attr, boo
 
 // Its owner may set them to anything, who may write to it only to now.
 static int times_check(struct statbuf *stat, struct timespec atime, struct timespec mtime) {
-    if (current->euid == stat->uid)
+    if (current->euid == stat->uid || root_over(stat))
         return 0;
     if (atime.tv_nsec != UTIME_NOW || mtime.tv_nsec != UTIME_NOW)
         return _EPERM;

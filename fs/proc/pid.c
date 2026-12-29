@@ -197,6 +197,7 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
     struct task *task = proc_get_task(entry);
     if (task == NULL)
         return _ESRCH;
+    const bool is_root = task_is_root(task);
     lock(&task->general_lock);
     struct mem_pages n = proc_count_pages(task);
     lock(&task->group->lock);
@@ -209,12 +210,12 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
     proc_printf(buf, "Tgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t%d\n",
             proc_nr(task->tgid), proc_nr(task->pid), task->parent ? proc_nr(task->parent->tgid) : 0,
             task->ptrace.traced && task->parent ? proc_nr(task->parent->pid) : 0);
-    proc_printf(buf, "Uid:\t%u\t%u\t%u\t%u\n", task->uid, task->euid, task->suid, task->euid);
-    proc_printf(buf, "Gid:\t%u\t%u\t%u\t%u\n", task->gid, task->egid, task->sgid, task->egid);
+    proc_printf(buf, "Uid:\t%u\t%u\t%u\t%u\n", uid_nr(task->uid), uid_nr(task->euid), uid_nr(task->suid), uid_nr(task->euid));
+    proc_printf(buf, "Gid:\t%u\t%u\t%u\t%u\n", gid_nr(task->gid), gid_nr(task->egid), gid_nr(task->sgid), gid_nr(task->egid));
     struct fdtable *files = task->files;
     proc_printf(buf, "FDSize:\t%u\nGroups:\t", files ? files->size : 0);
     for (unsigned i = 0; i < task->ngroups; i++)
-        proc_printf(buf, "%u ", task->groups[i]);
+        proc_printf(buf, "%u ", gid_nr(task->groups[i]));
     proc_printf(buf, "\n");
     if (task->mem != NULL) {
         unsigned long kb = PAGE_SIZE / 1024;
@@ -251,9 +252,9 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
     }
     proc_printf(buf, "SigPnd:\t%016llx\nShdPnd:\t%016llx\nSigBlk:\t%016llx\nSigIgn:\t%016llx\nSigCgt:\t%016llx\n",
             (unsigned long long) task->pending, 0ull, (unsigned long long) task->blocked, ignored, caught);
-    unsigned long long permitted = task->euid == 0 || task->uid == 0 || task->kept_setid ? ROOT_CAPS : 0;
+    unsigned long long permitted = is_root || task->uid == 0 || task->kept_setid ? ROOT_CAPS : 0;
     proc_printf(buf, "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\nCapAmb:\t%016llx\n",
-            0ull, permitted, task->euid == 0 ? permitted : 0ull, (unsigned long long) (ROOT_CAPS & ~task->dropped_caps), 0ull);
+            0ull, permitted, is_root ? permitted : 0ull, (unsigned long long) (ROOT_CAPS & ~task->dropped_caps), 0ull);
     proc_printf(buf, "NoNewPrivs:\t%d\nSeccomp:\t0\n", task->no_new_privs);
     qword_t cpus = task_affinity(task);
     if (cpus >> 32 != 0)
@@ -972,7 +973,6 @@ static int proc_pid_ns_pid_for_children_readlink(struct proc_entry *entry, char 
 }
 PROC_NS_LINK(time, "time:[4026531834]")
 PROC_NS_LINK(time_for_children, "time:[4026531834]")
-PROC_NS_LINK(user, "user:[4026531837]")
 static struct proc_children proc_pid_ns_children = PROC_CHILDREN({
     {"cgroup", S_IFLNK, .readlink = proc_pid_ns_cgroup_readlink, .inside = true},
     {"ipc", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
@@ -982,11 +982,11 @@ static struct proc_children proc_pid_ns_children = PROC_CHILDREN({
     {"pid_for_children", S_IFLNK, .readlink = proc_pid_ns_pid_for_children_readlink, .inside = true},
     {"time", S_IFLNK, .readlink = proc_pid_ns_time_readlink, .inside = true},
     {"time_for_children", S_IFLNK, .readlink = proc_pid_ns_time_for_children_readlink, .inside = true},
-    {"user", S_IFLNK, .readlink = proc_pid_ns_user_readlink, .inside = true},
+    {"user", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
     {"uts", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
 });
 
-// Fixed answers: the identity for a user namespace mapping, no cpusets, no
+// Fixed answers: no cpusets, no
 // wait channel to name, the default personality and core dump filter, no
 // scheduler statistics.
 #define PROC_PID_TEXT(file, text) \
@@ -996,11 +996,8 @@ static struct proc_children proc_pid_ns_children = PROC_CHILDREN({
     }
 PROC_PID_TEXT(coredump_filter, "00000033")
 PROC_PID_TEXT(cpuset, "/")
-PROC_PID_TEXT(gid_map, "         0          0 4294967295")
 PROC_PID_TEXT(personality, "00000000")
 PROC_PID_TEXT(schedstat, "0 0 0")
-PROC_PID_TEXT(setgroups, "allow")
-PROC_PID_TEXT(uid_map, "         0          0 4294967295")
 PROC_PID_TEXT(wchan, "0")
 
 // oom_adj: oom_score_adj on the old scale, -17..15 for -1000..1000
@@ -1035,6 +1032,74 @@ static ssize_t proc_pid_oom_adj_pwrite(struct proc_entry *entry, struct proc_dat
     return buf->size;
 }
 
+// The maps of the task's user namespace (kernel/user_ns.c), and whether
+// setgroups() is there in it.
+static struct ns *proc_user_ns(struct proc_entry *entry) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return NULL;
+    struct ns *ns = ns_of(task, NS_USER);
+    proc_put_task(task);
+    return ns;
+}
+static int proc_show_id_map(struct proc_entry *entry, struct proc_data *buf, bool groups) {
+    struct ns *ns = proc_user_ns(entry);
+    if (ns == NULL)
+        return _ESRCH;
+    user_ns_show_map(ns, groups, buf);
+    ns_release(ns);
+    return 0;
+}
+static int proc_pid_uid_map_show(struct proc_entry *entry, struct proc_data *buf) {
+    return proc_show_id_map(entry, buf, false);
+}
+static int proc_pid_gid_map_show(struct proc_entry *entry, struct proc_data *buf) {
+    return proc_show_id_map(entry, buf, true);
+}
+static ssize_t proc_write_id_map(struct proc_entry *entry, struct proc_data *buf, off_t offset, bool groups) {
+    char text[4096];
+    if (offset != 0 || buf->size >= sizeof(text))
+        return _EINVAL;
+    memcpy(text, buf->data, buf->size);
+    text[buf->size] = '\0';
+    struct ns *ns = proc_user_ns(entry);
+    if (ns == NULL)
+        return _ESRCH;
+    int err = user_ns_write_map(ns, groups, text);
+    ns_release(ns);
+    return err < 0 ? err : (ssize_t) buf->size;
+}
+static ssize_t proc_pid_uid_map_pwrite(struct proc_entry *entry, struct proc_data *buf, off_t offset) {
+    return proc_write_id_map(entry, buf, offset, false);
+}
+static ssize_t proc_pid_gid_map_pwrite(struct proc_entry *entry, struct proc_data *buf, off_t offset) {
+    return proc_write_id_map(entry, buf, offset, true);
+}
+static int proc_pid_setgroups_show(struct proc_entry *entry, struct proc_data *buf) {
+    struct ns *ns = proc_user_ns(entry);
+    if (ns == NULL)
+        return _ESRCH;
+    proc_printf(buf, "%s\n", user_ns_has_setgroups(ns) ? "allow" : "deny");
+    ns_release(ns);
+    return 0;
+}
+static ssize_t proc_pid_setgroups_pwrite(struct proc_entry *entry, struct proc_data *buf, off_t offset) {
+    char text[8] = "";
+    if (offset != 0 || buf->size >= sizeof(text))
+        return _EINVAL;
+    memcpy(text, buf->data, buf->size);
+    size_t len = strcspn(text, "\n \t");
+    bool on = len == 5 && memcmp(text, "allow", 5) == 0;
+    if ((!on && !(len == 4 && memcmp(text, "deny", 4) == 0)) || text[len + strspn(text + len, "\n \t")] != '\0')
+        return _EINVAL;
+    struct ns *ns = proc_user_ns(entry);
+    if (ns == NULL)
+        return _ESRCH;
+    int err = user_ns_set_setgroups(ns, on);
+    ns_release(ns);
+    return err < 0 ? err : (ssize_t) buf->size;
+}
+
 struct proc_children proc_pid_children = PROC_CHILDREN({
     {"auxv", .show = proc_pid_auxv_show, .inside = true},
     {"cgroup", .show = proc_pid_cgroup_show},
@@ -1060,14 +1125,14 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     {"net", S_IFDIR, .children = &proc_pid_net_children},
     {"coredump_filter", .show = proc_pid_coredump_filter_show},
     {"cpuset", .show = proc_pid_cpuset_show},
-    {"gid_map", .show = proc_pid_gid_map_show},
+    {"gid_map", S_IFREG | 0644, .show = proc_pid_gid_map_show, .pwrite = proc_pid_gid_map_pwrite, .by_opener = true},
     {"io", S_IFREG | 0400, .show = proc_pid_io_show, .inside = true},
     {"ns", S_IFDIR, .children = &proc_pid_ns_children},
     {"oom_adj", S_IFREG | 0644, .pread = proc_pid_oom_adj_pread, .pwrite = proc_pid_oom_adj_pwrite},
     {"personality", .show = proc_pid_personality_show, .inside = true},
     {"schedstat", .show = proc_pid_schedstat_show},
-    {"setgroups", .show = proc_pid_setgroups_show},
-    {"uid_map", .show = proc_pid_uid_map_show},
+    {"setgroups", S_IFREG | 0644, .show = proc_pid_setgroups_show, .pwrite = proc_pid_setgroups_pwrite, .by_opener = true},
+    {"uid_map", S_IFREG | 0644, .show = proc_pid_uid_map_show, .pwrite = proc_pid_uid_map_pwrite, .by_opener = true},
     {"wchan", .show = proc_pid_wchan_show},
     {"status", .show = proc_pid_status_show},
     {"task", S_IFDIR, .readdir = proc_pid_task_readdir, .nlink = proc_pid_task_nlink},

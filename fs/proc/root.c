@@ -695,10 +695,21 @@ static struct proc_children proc_sys_net_children = PROC_CHILDREN({
     {"ipv6", S_IFDIR, .children = &proc_sys_net_ipv6_children},
     {"unix", S_IFDIR, .children = &proc_sys_net_unix_children},
 });
+// How many namespaces there may be; programs look here whether there are any.
+SYSCTL_TEXT(max_namespaces, "15000")
+static struct proc_children proc_sys_user_children = PROC_CHILDREN({
+    {"max_ipc_namespaces", .show = proc_show_max_namespaces},
+    {"max_mnt_namespaces", .show = proc_show_max_namespaces},
+    {"max_net_namespaces", .show = proc_show_max_namespaces},
+    {"max_pid_namespaces", .show = proc_show_max_namespaces},
+    {"max_user_namespaces", .show = proc_show_max_namespaces},
+    {"max_uts_namespaces", .show = proc_show_max_namespaces},
+});
 static struct proc_children proc_sys_children = PROC_CHILDREN({
     {"fs", S_IFDIR, .children = &proc_sys_fs_children},
     {"kernel", S_IFDIR, .children = &proc_sys_kernel_children},
     {"net", S_IFDIR, .children = &proc_sys_net_children},
+    {"user", S_IFDIR, .children = &proc_sys_user_children},
     {"vm", S_IFDIR, .children = &proc_sys_vm_children},
 });
 

@@ -304,6 +304,7 @@ static int devpts_readdir(struct fd *fd, struct dir_entry *entry) {
 }
 
 const struct fs_ops devptsfs = {
+    .anybody = true,
     .name = "devpts", .magic = 0x1cd1,
     .open = devpts_open,
     .getpath = devpts_getpath,

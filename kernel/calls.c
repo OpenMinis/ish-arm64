@@ -20,6 +20,7 @@
 #include "fs/dev.h"
 #include "fs/notify.h"
 #include "fs/real.h"
+#include "kernel/ns.h"
 
 // Linux never maps below vm.mmap_min_addr (64KB by default), so a read there
 // always faults natively. The read-fault recoveries below emulate reads that
@@ -1760,8 +1761,8 @@ static inline int fast_fstat64(struct cpu_state *cpu) {
     arm64stat.ino = fake_stat.inode;
     arm64stat.mode = fake_stat.mode;
     arm64stat.nlink = fake_stat.nlink;
-    arm64stat.uid = fake_stat.uid;
-    arm64stat.gid = fake_stat.gid;
+    arm64stat.uid = uid_nr(fake_stat.uid);
+    arm64stat.gid = gid_nr(fake_stat.gid);
     arm64stat.rdev = fake_stat.rdev;
     arm64stat.__pad1 = 0;
     arm64stat.size = fake_stat.size;

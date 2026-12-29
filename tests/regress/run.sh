@@ -1441,6 +1441,19 @@ else
     status=1
 fi
 
+# Users by namespace.
+echo
+echo "########## users by namespace ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_user_ns" tests/regress/regress_user_ns.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_user_ns 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_user_ns"
+else
+    echo "failed to build regress_user_ns" >&2
+    status=1
+fi
+
 echo
 if [ "$status" = "0" ]; then
     echo "regress: all cases passed"

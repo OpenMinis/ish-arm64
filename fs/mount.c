@@ -435,6 +435,8 @@ static struct ns *mnt_ns_copy(struct ns *old_ns) {
         }
         copy->copy_of = place->id;
         copy->covered = place->covered;
+        copy->locked = place->locked;
+        copy->locked_flags = place->locked_flags;
         copy->ns = new;
         list_add_tail(&new->mounts, &copy->mounts);
     }
@@ -445,6 +447,17 @@ static struct ns *mnt_ns_copy(struct ns *old_ns) {
     return &new->ns;
 }
 const struct ns_type mnt_ns_type = {"mnt", CLONE_NEWNS_, &first_mnt.ns, mnt_ns_copy, mnt_ns_free};
+
+#define MS_LOCKABLE (MS_READONLY_ | MS_NOSUID_ | MS_NODEV_ | MS_NOEXEC_)
+void mnt_ns_lock(struct mnt_ns *ns) {
+    struct vfsmount *place;
+    lock(&mounts_lock);
+    list_for_each_entry(&ns->mounts, place, mounts) {
+        place->locked = place->parent != NULL;
+        place->locked_flags = place->flags & MS_LOCKABLE;
+    }
+    unlock(&mounts_lock);
+}
 
 // The same folder in the copy of its place. NULL: it is not there any more.
 static struct fd *folder_in(struct mnt_ns *ns, struct fd *folder) {
@@ -571,18 +584,31 @@ static int mount_bind(const char *source, const char *point, bool deep) {
     lock(&mounts_lock);
     struct mnt_ns *ns = mounts_here();
     struct vfsmount *place = place_find(root), *inner;
+    if (!deep && place->ns == ns) {
+        // it would show what is under one that must stay
+        list_for_each_entry(&ns->mounts, inner, mounts) {
+            if (inner != place && inner->locked && !inner->covered && place_is_in(inner, place) && path_under(inner->point, from) >= 0) {
+                unlock(&mounts_lock);
+                return _EINVAL;
+            }
+        }
+    }
     // All are made before the first one shows: it may be in what is copied.
     size_t count = 0;
     struct vfsmount **copies = calloc(list_size(&ns->mounts) + 1, sizeof(*copies));
-    if (copies != NULL && (copies[0] = place_new(place->mount, root, point, place->flags)) != NULL)
+    if (copies != NULL && (copies[0] = place_new(place->mount, root, point, place->flags)) != NULL) {
+        copies[0]->locked_flags = place->locked_flags;
         count = 1;
+    }
     if (count != 0 && deep && place->ns == ns) {
         list_for_each_entry_reverse(&ns->mounts, inner, mounts) {   // the outer ones first
             if (inner == place || inner->covered || !place_is_in(inner, place) || path_under(inner->point, from) < 0)
                 continue;
             if (snprintf(at, sizeof(at), "%s%s", point, inner->point + strlen(from)) < (int) sizeof(at) &&
-                    (copies[count] = place_new(inner->mount, inner->root, at, inner->flags)) != NULL)
-                count++;
+                    (copies[count] = place_new(inner->mount, inner->root, at, inner->flags)) != NULL) {
+                copies[count]->locked = inner->locked;
+                copies[count++]->locked_flags = inner->locked_flags;
+            }
         }
     }
     for (size_t i = 0; i < count; i++)
@@ -642,7 +668,7 @@ static int mount_move(const char *source, const char *point) {
         return err;
     lock(&mounts_lock);
     struct vfsmount *place = place_of_mount(from), *onto = place_at(mounts_here(), point);
-    if (place == NULL || place->parent == NULL)
+    if (place == NULL || place->parent == NULL || place->locked)
         err = _EINVAL;
     else if (place_is_in(onto, place))
         err = _ELOOP;
@@ -659,13 +685,20 @@ static int mount_move(const char *source, const char *point) {
 static int mount_remount(const char *point, dword_t flags) {
     lock(&mounts_lock);
     struct vfsmount *place = place_of_mount(point);
-    if (place != NULL) {
+    int err = 0;
+    if (place == NULL)
+        err = _EINVAL;
+    else if (place->locked_flags & ~flags)
+        err = _EPERM;
+    else if (!(flags & MS_BIND_) && !superuser() && place->mount->user_ns != ns_current(NS_USER)->number)
+        err = _EPERM;       // the file system itself, which is somebody else's
+    if (err >= 0) {
         place->flags = flags & MS_FLAGS;
         if (!(flags & MS_BIND_))
             place->mount->flags = (place->mount->flags & ~MS_READONLY_) | (flags & MS_READONLY_);
     }
     unlock(&mounts_lock);
-    return place != NULL ? 0 : _EINVAL;
+    return err;
 }
 
 static int mount_new(const char *source, const char *point, const char *type, const char *data, dword_t flags) {
@@ -678,6 +711,9 @@ static int mount_new(const char *source, const char *point, const char *type, co
     }
     if (fs == NULL)
         return _ENODEV;
+    // Processes are seen by who is root over their namespace.
+    if (!superuser() && (!fs->anybody || (fs == &procfs && !root_in((current->pid_ns != NULL ? &current->pid_ns->ns : pid_ns_type.first)->user))))
+        return _EPERM;
     bool folder;
     int err = mount_type(point, &folder);
     if (err < 0)
@@ -688,6 +724,7 @@ static int mount_new(const char *source, const char *point, const char *type, co
     struct mount *mount = mount_make(fs, source, point, data, flags & MS_FLAGS);
     if (IS_ERR(mount))
         return PTR_ERR(mount);
+    mount->user_ns = ns_current(NS_USER)->number;
     lock(&mounts_lock);
     err = mount_add(mount);
     unlock(&mounts_lock);
@@ -706,7 +743,7 @@ dword_t sys_mount(addr_t source_addr, addr_t point_addr, addr_t type_addr, dword
     if ((flags & 0xffff0000) == 0xc0ed0000)
         flags &= 0xffff;    // what programs had to put there long ago
     flags &= ~MS_IGNORED;
-    if (!superuser())
+    if (!root_in(mounts_here()->ns.user))
         return _EPERM;
 
     char point[MAX_PATH];
@@ -745,7 +782,7 @@ dword_t sys_umount2(addr_t target_addr, dword_t flags) {
     STRACE("umount2(\"%s\", %#x)", target_raw, flags);
     if (flags & ~(MNT_FORCE_ | MNT_DETACH_ | UMOUNT_NOFOLLOW_))
         return _EINVAL;
-    if (!superuser())
+    if (!root_in(mounts_here()->ns.user))
         return _EPERM;
     char target[MAX_PATH];
     int err = path_normalize(AT_PWD, target_raw, target,
@@ -763,6 +800,8 @@ dword_t sys_umount2(addr_t target_addr, dword_t flags) {
     }
     if (place->parent == NULL) {
         err = _EBUSY;       // the root
+    } else if (place->locked) {
+        err = _EINVAL;
     } else if (flags & MNT_DETACH_) {
         struct mnt_ns *ns = place->ns;
         place_detach(ns, place);
@@ -813,7 +852,7 @@ dword_t sys_pivot_root(addr_t new_addr, addr_t old_addr) {
     if (user_read_string(new_addr, new_raw, sizeof(new_raw)) || user_read_string(old_addr, old_raw, sizeof(old_raw)))
         return _EFAULT;
     STRACE("pivot_root(\"%s\", \"%s\")", new_raw, old_raw);
-    if (!superuser())
+    if (!root_in(mounts_here()->ns.user))
         return _EPERM;
     struct fd *new_root = generic_open(new_raw, O_RDONLY_ | O_DIRECTORY_, 0);
     if (IS_ERR(new_root))
@@ -844,7 +883,7 @@ dword_t sys_pivot_root(addr_t new_addr, addr_t old_addr) {
     err = _EINVAL;
     if (was != NULL && (place_at(ns, new) == was || place_at(ns, old) == was))
         err = _EBUSY;
-    else if (was != NULL && becomes != NULL && path_under(old, new) >= 0 && place_is_in(becomes, was)) {
+    else if (was != NULL && becomes != NULL && !becomes->locked && path_under(old, new) >= 0 && place_is_in(becomes, was)) {
         // `was` goes to where old is in the new root, and that to where `was` is
         char put[MAX_PATH];
         struct vfsmount *onto = place_at(ns, old), *above = was->parent;

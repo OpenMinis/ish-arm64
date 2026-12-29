@@ -68,6 +68,9 @@ struct proc_dir_entry {
 
     // It shows what is inside of a process: only for who may_look_into() that.
     bool inside;
+    // Only who has opened it writes to it: a program with more rights may be
+    // given it, for something else.
+    bool by_opener;
 
     struct proc_dir_entry *parent;
     atomic_int inode;   // given out by proc_entry_inode

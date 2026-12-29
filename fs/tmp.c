@@ -19,6 +19,7 @@
 #include "kernel/calls.h"
 #include "kernel/errno.h"
 #include "kernel/fs.h"
+#include "kernel/ns.h"
 #include "kernel/task.h"
 #include "util/list.h"
 #include "util/sync.h"
@@ -409,9 +410,11 @@ static int tmpfs_options(const char *info, struct tmp_fs *fs) {
         } else if (strcmp(option, "mode") == 0) {
             root->mode = S_IFDIR | (strtoul(value, &end, 8) & 07777);
         } else if (strcmp(option, "uid") == 0) {
-            root->uid = strtoul(value, &end, 10);
+            root->uid = uid_from(strtoul(value, &end, 10));
+            err = root->uid == (uid_t_) -1 ? _EINVAL : 0;
         } else if (strcmp(option, "gid") == 0) {
-            root->gid = strtoul(value, &end, 10);
+            root->gid = gid_from(strtoul(value, &end, 10));
+            err = root->gid == (uid_t_) -1 ? _EINVAL : 0;
         } else {
             continue;
         }
@@ -870,6 +873,7 @@ static int tmpfs_getpath(struct fd *fd, char *buf) {
 }
 
 const struct fs_ops tmpfs = {
+    .anybody = true,
     .name = "tmpfs", .magic = 0x01021994,
     .mount = tmpfs_mount,
     .umount = tmpfs_umount,

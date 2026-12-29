@@ -77,7 +77,7 @@ dword_t sys_uname(addr_t uts_addr) {
 }
 
 static dword_t set_name(addr_t addr, dword_t len, bool domain) {
-    if (!superuser())
+    if (!root_in(ns_current(NS_UTS)->user))
         return _EPERM;
     char name[65] = "";
     if (len >= sizeof(name))
