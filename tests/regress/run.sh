@@ -1024,6 +1024,19 @@ else
     status=1
 fi
 
+# The port of a netlink socket.
+echo
+echo "########## the port of a netlink socket ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_netlink_port" tests/regress/regress_netlink_port.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_netlink_port 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_netlink_port"
+else
+    echo "failed to build regress_netlink_port" >&2
+    status=1
+fi
+
 # add/sub/cmp (extended register), with sp and without
 if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_ext_reg" tests/regress/regress_ext_reg.c; then
     out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_ext_reg 2>/dev/null; echo "rc=$?")

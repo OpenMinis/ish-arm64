@@ -232,6 +232,15 @@ static bool sock_host_nonblock(struct fd *sock) {
 //   * a blocking reader waits in 1 s polls, checking for guest signals
 //     between them (_EINTR), until something is queued or SO_RCVTIMEO runs
 //     out.
+// A reply is for the port that the socket is bound to: bubblewrap, which binds
+// its process number, looks whether it is. One message to a datagram.
+static ssize_t netlink_to_port(struct fd *sock, char *buf, ssize_t n) {
+    uint32_t port = sock->socket.netlink_port;
+    if (port != 0 && n >= (ssize_t) sizeof(struct nlmsghdr_))
+        memcpy(buf + offsetof(struct nlmsghdr_, nlmsg_pid), &port, sizeof(port));
+    return n;
+}
+
 static ssize_t netlink_stub_dequeue(struct fd *sock, int guest_flags, char *buf, size_t cap) {
     static int logged_owed, logged_wait;
     int host_flags = MSG_DONTWAIT | ((guest_flags & MSG_PEEK_) ? MSG_PEEK : 0);
@@ -242,7 +251,7 @@ static ssize_t netlink_stub_dequeue(struct fd *sock, int guest_flags, char *buf,
     for (;;) {
         ssize_t n = recv(sock->real_fd, buf, cap, host_flags);
         if (n >= 0)
-            return n;
+            return netlink_to_port(sock, buf, n);
         if (errno == EINTR)
             continue;
         if (errno != EAGAIN && errno != EWOULDBLOCK)
@@ -256,7 +265,7 @@ static ssize_t netlink_stub_dequeue(struct fd *sock, int guest_flags, char *buf,
         unlock(&sock->lock);
         if (owed && cap >= 20) {
             netlink_stub_log_once(&logged_owed, "empty queue with a dump unfinished: NLMSG_DONE synthesized", NLMSG_DONE_, seq);
-            return (ssize_t) netlink_stub_done(buf, seq);
+            return netlink_to_port(sock, buf, netlink_stub_done(buf, seq));
         }
         if (nonblock)
             return _EAGAIN;
@@ -346,6 +355,7 @@ static fd_t netlink_stub_socket(dword_t type, dword_t protocol) {
     fd->socket.protocol = protocol;
     fd->socket.netlink_peer_fd = sv[1];
     fd->socket.netlink_groups = 0;
+    fd->socket.netlink_port = 0;
     fd->socket.netlink_owe_done = false;
     fd->socket.netlink_owe_seq = 0;
     fd->socket.netlink_rcvtimeo_ms = 0;
@@ -925,7 +935,7 @@ int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     if (fd_is_netlink_stub(sock)) {
         struct sockaddr_nl_ nl = {0};
         if (sockaddr_len >= sizeof(nl) && user_read(sockaddr_addr, &nl, sizeof(nl)) == 0)
-            sock->socket.netlink_groups = nl.nl_groups;
+            sock->socket.netlink_groups = nl.nl_groups, sock->socket.netlink_port = nl.nl_pid;
         TRACE("NETLINK_STUB bind() accepted (nl_groups=%#x, no events are delivered)\n", sock->socket.netlink_groups);
         return 0;
     }
@@ -1250,11 +1260,11 @@ int_t sys_getsockname(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
     // [STAGE-0 PROBE] netlink: report a sockaddr_nl. Go's netlinkrib calls
     // getsockname() to learn the pid the kernel assigned, then matches it
     // against nlmsg_pid on replies. Reporting the backing AF_UNIX address
-    // here is what made it fail with EINVAL. pid=0 matches the replies the
-    // stub emits (it echoes the request's pid, normally 0).
+    // here is what made it fail with EINVAL. 0, unless bind() asked for one,
+    // is what the replies say, too.
     if (fd_is_netlink_stub(sock)) {
         struct sockaddr_nl_ nl = { .nl_family = AF_NETLINK_, .nl_pad = 0,
-                                   .nl_pid = 0, .nl_groups = 0 };
+                                   .nl_pid = sock->socket.netlink_port, .nl_groups = 0 };
         dword_t out_len = sizeof(nl);
         if (room < out_len)
             out_len = room;
@@ -1262,7 +1272,7 @@ int_t sys_getsockname(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
             return _EFAULT;
         if (user_put(sockaddr_len_addr, out_len))
             return _EFAULT;
-        TRACE("NETLINK_STUB getsockname -> nl_pid=0\n");
+        TRACE("NETLINK_STUB getsockname -> nl_pid=%u\n", nl.nl_pid);
         return 0;
     }
 

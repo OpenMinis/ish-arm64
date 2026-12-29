@@ -80,6 +80,7 @@ struct fd {
             // See fs/sock.c.
             int netlink_peer_fd;
             uint32_t netlink_groups;
+            uint32_t netlink_port;  // that bind() asked for, 0 without
             uint32_t netlink_owe_seq;
             bool netlink_owe_done;
             long netlink_rcvtimeo_ms; // SO_RCVTIMEO; 0 = wait
