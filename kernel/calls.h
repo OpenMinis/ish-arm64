@@ -25,6 +25,8 @@ int must_check user_write_task_ptrace(struct task *task, addr_t addr, const void
 void user_expect_lost_pages(void);
 int must_check user_read_string(addr_t addr, char *buf, size_t max);
 int must_check user_write_string(addr_t addr, const char *buf);
+size_t user_span(addr_t addr, size_t count);
+#define USER_SPAN_SMALL (16 << 20)     // up to here it says count
 #define user_get(addr, var) user_read(addr, &(var), sizeof(var))
 #define user_put(addr, var) user_write(addr, &(var), sizeof(var))
 #define user_get_task(task, addr, var) user_read_task(task, addr, &(var), sizeof(var))

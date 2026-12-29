@@ -204,6 +204,23 @@ int user_write(addr_t addr, const void *buf, size_t count) {
     return user_write_task(current, addr, buf, count);
 }
 
+// How much of `count` bytes at addr there is, for a call that needs a buffer
+// as large: a guest may say 2 GB and have a page. Linux moves what is there
+// and then stops, too. Small counts are not looked at.
+size_t user_span(addr_t addr, size_t count) {
+    if (count <= USER_SPAN_SMALL)
+        return count;
+    struct mem *mem = __atomic_load_n(&current->mem, __ATOMIC_ACQUIRE);
+    if (mem == NULL || count > (addr_t) -1 - addr)
+        return PAGE_SIZE;       // the copy finds the error
+    size_t span = 0;
+    read_wrlock(&mem->lock);
+    while (span < count && mem_ptr(mem, addr + span, MEM_READ) != NULL)
+        span += PAGE_SIZE - PGOFFSET(addr + span);
+    read_wrunlock(&mem->lock);
+    return span == 0 ? PAGE_SIZE : span < count ? span : count;
+}
+
 int user_read_string(addr_t addr, char *buf, size_t max) {
     if (addr == 0)
         return 1;

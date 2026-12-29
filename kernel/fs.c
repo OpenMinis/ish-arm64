@@ -337,13 +337,13 @@ static inline void io_count(bool write, ssize_t res) {
 
 // No call moves more than this, as on Linux.
 #define MAX_RW_COUNT_ 0x7ffff000
-static dword_t rw_count(dword_t size) {
-    return size > MAX_RW_COUNT_ ? MAX_RW_COUNT_ : size;
+static dword_t rw_count(addr_t addr, dword_t size) {
+    return user_span(addr, size > MAX_RW_COUNT_ ? MAX_RW_COUNT_ : size);
 }
 
 dword_t sys_read(fd_t fd_no, addr_t buf_addr, dword_t size) {
     STRACE("read(%d, 0x%x, %d)", fd_no, buf_addr, size);
-    size = rw_count(size);
+    size = rw_count(buf_addr, size);
     char *buf = io_buf_get(size);
     if (buf == NULL)
         return _ENOMEM;
@@ -379,7 +379,7 @@ static ssize_t sys_write_buf(fd_t fd_no, void *buf, size_t size) {
 
 dword_t sys_write(fd_t fd_no, addr_t buf_addr, dword_t size) {
     // FIXME this is a DOS vector, should ideally use vectorized I/O
-    size = rw_count(size);
+    size = rw_count(buf_addr, size);
     char *buf = io_buf_get(size);
     if (buf == NULL)
         return _ENOMEM;
@@ -414,7 +414,10 @@ static void iovec_limit(struct iovec_ *iovec, unsigned iovec_count) {
     for (unsigned i = 0; i < iovec_count; i++) {
         if (iovec[i].len > left)
             iovec[i].len = left;
-        left -= iovec[i].len;
+        // what comes after a piece that is not all there is not reached
+        uint_t there = user_span(iovec[i].base, iovec[i].len);
+        left = there < iovec[i].len ? 0 : left - there;
+        iovec[i].len = there;
     }
 }
 
@@ -594,7 +597,7 @@ dword_t sys_pread(fd_t f, addr_t buf_addr, dword_t size, off_t_ off) {
     FD_HELD fd = f_get_io_retained(f);
     if (fd == NULL)
         return _EBADF;
-    size = rw_count(size);
+    size = rw_count(buf_addr, size);
     char *buf = io_buf_get((size_t) size + 1);
     if (buf == NULL)
         return _ENOMEM;
@@ -638,7 +641,7 @@ dword_t sys_pwrite(fd_t f, addr_t buf_addr, dword_t size, off_t_ off) {
     FD_HELD fd = f_get_io_retained(f);
     if (fd == NULL)
         return _EBADF;
-    size = rw_count(size);
+    size = rw_count(buf_addr, size);
     char *buf = io_buf_get((size_t) size + 1);
     if (buf == NULL)
         return _ENOMEM;

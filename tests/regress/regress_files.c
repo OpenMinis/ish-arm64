@@ -108,6 +108,17 @@ static void sizes(void) {
     check("pread of 4 GB less one", r == 3 && untouched(3, sizeof(big)));
     CALL(SYS_pwrite64, f, big + sizeof(big) - 8, 0xffffffffu, 0);
     check("pwrite of as much, from too little", r == -1 ? errno == EFAULT : r < (long) sizeof(big));
+    // 20 MB of which 17 are there: as many are written, and a read takes what comes
+    char *part = mmap(NULL, 20 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    munmap(part + (17 << 20), 3 << 20);
+    ftruncate(f, 0);
+    check("write of 20 MB of which 17 are there", pwrite(f, part, 20 << 20, 0) == 17 << 20);
+    struct iovec parts[2] = {{part, 20 << 20}, {part, 3}};
+    lseek(f, 0, SEEK_SET);
+    check("the same in pieces: none after the hole", writev(f, parts, 2) == 17 << 20);
+    ftruncate(f, 5);
+    check("read of five bytes into it", pread(f, part, 20 << 20, 0) == 5);
+    munmap(part, 17 << 20);
     symlink(name, "/tmp/files-link");
     check("readlink into less than nothing", FAILS(EINVAL, SYS_readlinkat, AT_FDCWD, "/tmp/files-link", big, -1) &&
             FAILS(EINVAL, SYS_readlinkat, AT_FDCWD, "/tmp/files-link", big, 0));
