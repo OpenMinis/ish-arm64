@@ -58,8 +58,10 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     // host open(): path_normalize resolves the final component itself, so by
     // the time the fs open() runs the symlink is already gone. Leaving it
     // unresolved makes the S_ISLNK check below return ELOOP, as Linux does.
+    // A file that must be new is not made where a link leads, either.
+    bool stays = flags & O_NOFOLLOW_ || (flags & O_CREAT_ && flags & O_EXCL_);
     int err = path_normalize(at, path_raw, path,
-            (flags & O_NOFOLLOW_ ? N_SYMLINK_NOFOLLOW : N_SYMLINK_FOLLOW) |
+            (stays ? N_SYMLINK_NOFOLLOW : N_SYMLINK_FOLLOW) |
             (flags & O_CREAT_ ? N_PARENT_DIR_WRITE : 0));
     // /proc/self/fd/N of a pipe or socket: the open file itself (sharing
     // its description, where Linux would make a new one on the same pipe).
@@ -499,7 +501,7 @@ ssize_t generic_readlinkat(struct fd *at, const char *path_raw, char *buf, size_
 
 int generic_mkdirat(struct fd *at, const char *path_raw, mode_t_ mode) {
     char path[MAX_PATH];
-    int err = path_normalize(at, path_raw, path, N_SYMLINK_FOLLOW | N_PARENT_DIR_WRITE);
+    int err = path_normalize(at, path_raw, path, N_SYMLINK_NOFOLLOW | N_PARENT_DIR_WRITE);
     if (err < 0)
         return err;
     bool watched = inotify_active();
@@ -519,7 +521,7 @@ int generic_mkdirat(struct fd *at, const char *path_raw, mode_t_ mode) {
 
 int generic_rmdirat(struct fd *at, const char *path_raw) {
     char path[MAX_PATH];
-    int err = path_normalize(at, path_raw, path, N_SYMLINK_FOLLOW | N_PARENT_DIR_WRITE);
+    int err = path_normalize(at, path_raw, path, N_SYMLINK_NOFOLLOW | N_PARENT_DIR_WRITE);
     if (err < 0)
         return err;
     if (contains_mount_point(path))

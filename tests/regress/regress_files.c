@@ -1,0 +1,61 @@
+// Files, each as Linux has them, also for arguments that no program should give
+// but any can: numbers below zero, lengths past everything, a descriptor of the
+// wrong kind. The emulator is the app's own process, so what a real kernel
+// answers with an error must not end it, nor hand out or write its memory.
+#define _GNU_SOURCE
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <linux/futex.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/ptrace.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int passed, failed;
+static void check(const char *what, int good) {
+    printf("%-64s %s\n", what, good ? "ok" : "FAIL");
+    fflush(stdout);
+    good ? passed++ : failed++;
+}
+// the result and errno of one call
+static __attribute__((unused)) long r;
+#define CALL(...) (errno = 0, r = (long) syscall(__VA_ARGS__))
+#define FAILS(error, ...) (CALL(__VA_ARGS__) == -1 && errno == (error))
+
+static void names(void) {
+    struct stat st;
+    unlink("/tmp/files-link"), unlink("/tmp/files-target");
+    symlink("/tmp/files-target", "/tmp/files-link");
+    check("O_CREAT | O_EXCL on a link that leads nowhere: EEXIST", FAILS(EEXIST, SYS_openat, AT_FDCWD, "/tmp/files-link", O_CREAT | O_EXCL | O_WRONLY, 0600));
+    check("and nothing was made where it leads", lstat("/tmp/files-target", &st) < 0);
+    unlink("/tmp/files-link");
+}
+
+int main(void) {
+    alarm(60);
+    names();
+    printf("%d passed, %d failed\n", passed, failed);
+    return failed != 0;
+}
