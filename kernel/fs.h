@@ -100,6 +100,8 @@ struct mount {
     bool gone;              // of the places there is none anymore: it goes with the last reference
 
     int root_fd;
+    // realfs: the host gave root_fd (realfs_mount_folder), and source is only a name.
+    bool by_folder;
     union {
         void *data;
         struct fakefs_db fakefs;
@@ -153,6 +155,8 @@ struct fd *place_open(struct vfsmount *place, const char *path, int flags);
 // In two steps: the first may take its time or look up paths, the second one
 // is for who holds mounts_lock. It takes the mount over.
 struct mount *mount_make(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags);
+// The same, of a folder that is open already, which is the mount's if there is one.
+struct mount *mount_make_of(const struct fs_ops *fs, int folder, const char *source, const char *point, const char *info, int flags);
 int mount_add(struct mount *mount);
 // must hold mounts_lock while calling these, or traversing mounts
 int do_mount(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags);

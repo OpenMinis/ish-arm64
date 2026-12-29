@@ -963,17 +963,25 @@ int realfs_getpath(struct fd *fd, char *buf) {
     if (ish_verbose_trace_enabled && strstr(buf, "minis") != NULL)
         fprintf(stderr, "realfs_getpath: bind_mount_resolve MISS: F_GETPATH=\"%s\" source=\"%s\"\n", buf, fd->mount->source);
 
-    if (strcmp(fd->mount->source, "/") != 0 || strcmp(buf, "/") == 0) {
-        size_t source_len = strlen(fd->mount->source);
+    // Where the mounted folder is, on the host.
+    char root[MAX_PATH];
+    const char *source = fd->mount->source;
+    if (fd->mount->by_folder) {
+        if ((err = getpath(fd->mount->root_fd, root)) < 0)
+            return err;
+        source = root;
+    }
+    if (strcmp(source, "/") != 0 || strcmp(buf, "/") == 0) {
+        size_t source_len = strlen(source);
         /* Verify buf actually starts with mount->source before stripping.
          * F_GETPATH resolves symlinks, so bind-mounted paths may point outside
          * mount->source when the bind mount table has been cleared (e.g. after
          * app restart before mountMinis re-registers the mounts). */
-        if (strncmp(buf, fd->mount->source, source_len) == 0) {
+        if (strncmp(buf, source, source_len) == 0) {
             memmove(buf, buf + source_len, MAX_PATH - source_len);
-        } else if (strncmp(fd->mount->source, "/var/", 5) == 0 &&
+        } else if (strncmp(source, "/var/", 5) == 0 &&
                    strncmp(buf, "/private", 8) == 0 &&
-                   strncmp(buf + 8, fd->mount->source, source_len) == 0) {
+                   strncmp(buf + 8, source, source_len) == 0) {
             /* F_GETPATH returns /private/var/... but mount->source is /var/...
              * Strip /private prefix + mount->source from buf. */
             memmove(buf, buf + 8 + source_len, MAX_PATH - 8 - source_len);
@@ -1448,7 +1456,26 @@ int realfs_statfs(struct mount *mount, struct statfsbuf *stat) {
     return 0;
 }
 
+int realfs_mount_folder(int folder, const char *name, const char *point, const char *info, int flags) {
+    fcntl(folder, F_SETFD, FD_CLOEXEC);
+    struct mount *mount = mount_make_of(&realfs, folder, name, point, info, flags);
+    if (IS_ERR(mount)) {
+        close(folder);
+        return PTR_ERR(mount);
+    }
+    lock(&mounts_lock);
+    int err = mount_add(mount);
+    unlock(&mounts_lock);
+    return err;
+}
+
 int realfs_mount(struct mount *mount) {
+    if (mount->by_folder) {
+        struct stat stat;
+        if (fstat(mount->root_fd, &stat) < 0)
+            return errno_map();
+        return S_ISDIR(stat.st_mode) ? 0 : _ENOTDIR;
+    }
     char *source_realpath = realpath(mount->source, NULL);
     if (source_realpath == NULL)
         return errno_map();

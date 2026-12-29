@@ -38,6 +38,12 @@ bool realfs_temporary(const char *wanted, char *buf, size_t size);
 // The same for a file that is not a host file of its own; `dev` and `ino` say which it is.
 int realfs_flock_as(struct fd *fd, uint64_t dev, uint64_t ino, int operation);
 int realfs_getpath(struct fd *fd, char *buf);
+// Mounts a folder that the host has open, for who has a descriptor and maybe no
+// right to the path: a folder that the user picked, one that another process
+// passed on, or that sandbox rules let in. `name` is what mounts show as the source.
+// Where the folder is may change meanwhile. The descriptor belongs to realfs from
+// here on, whatever comes of it.
+int realfs_mount_folder(int folder, const char *name, const char *point, const char *info, int flags);
 bool realfs_eintr_retry(void);
 ssize_t realfs_read_ready(int real_fd, void *buf, size_t bufsize);
 ssize_t realfs_read(struct fd *fd, void *buf, size_t bufsize);

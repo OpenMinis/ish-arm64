@@ -321,6 +321,9 @@ static void place_link(struct mnt_ns *ns, struct vfsmount *place) {
 }
 
 struct mount *mount_make(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags) {
+    return mount_make_of(fs, -1, source, point, info, flags);
+}
+struct mount *mount_make_of(const struct fs_ops *fs, int folder, const char *source, const char *point, const char *info, int flags) {
     struct mount *mount = calloc(1, sizeof(struct mount));
     if (mount == NULL)
         return ERR_PTR(_ENOMEM);
@@ -329,6 +332,8 @@ struct mount *mount_make(const struct fs_ops *fs, const char *source, const char
     mount->info = strdup(info);
     mount->flags = flags;
     mount->fs = fs;
+    mount->root_fd = folder;
+    mount->by_folder = folder >= 0;
     static _Atomic int next_id = 1;
     mount->id = next_id++;
     if (fs->mount) {

@@ -30,6 +30,7 @@
 #include "emu/tlb.h"
 #include "asbestos/recover.h"
 #include "fs/xnet.h"
+#include "fs/real.h"
 #include "fs/netpolicy.h"
 #define ISH_INTERNAL
 #include "fs/fake.h"
@@ -693,6 +694,22 @@ static int test_commit_hook(const struct fakefs_guard_request *req) {
     return FAKEFS_COMMIT_REMOVED;
 }
 
+//   ISH_TEST_FOLDER=/guest=/host   a folder mounted by its descriptor alone
+static void test_folder_install(const char *spec) {
+    char point[MAX_PATH], *host;
+    if (spec == NULL)
+        return;
+    snprintf(point, sizeof(point), "%s", spec);
+    if ((host = strchr(point, '=')) == NULL)
+        return;
+    *host++ = '\0';
+    generic_mkdirat(AT_PWD, point, 0755);
+    int folder = open(host, O_RDONLY | O_DIRECTORY);
+    int err = folder < 0 ? -errno : realfs_mount_folder(folder, "picked", point, "", 0);
+    if (err < 0)
+        fprintf(stderr, "ISH_TEST_FOLDER: %s failed (%d)\n", spec, err);
+}
+
 static void test_bind_install(const char *spec, bool readonly) {
     if (spec == NULL)
         return;
@@ -1059,6 +1076,7 @@ int main(int argc, char *const argv[]) {
     // fakefs root that xX_main_Xx just mounted.
     test_bind_install(getenv("ISH_TEST_BIND"), false);
     test_bind_install(getenv("ISH_TEST_BIND_RO"), true);
+    test_folder_install(getenv("ISH_TEST_FOLDER"));
     test_guard_install();
     test_restat_install();
 #ifdef _WIN32
