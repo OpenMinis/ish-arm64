@@ -52,6 +52,8 @@ int fd_close(struct fd *fd) {
 
         if (fd->inode)
             inode_release(fd->inode);
+        if (fd->place)
+            vfsmount_release(fd->place);
         if (fd->mount)
             mount_release(fd->mount);
         free(fd->dir_path);

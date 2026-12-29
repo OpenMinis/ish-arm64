@@ -10,6 +10,7 @@
 #include "platform/platform.h"
 #include "kernel/mm.h"
 #include "kernel/random.h"
+#include "kernel/ns.h"
 #include "util/sync.h"
 
 static int proc_show_version(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
@@ -200,90 +201,124 @@ static void proc_print_escaped(struct proc_data *buf, const char *str) {
     *(at_start) = false; \
 } while (0)
 
-int proc_show_mounts(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    struct mount *mount;
-    list_for_each_entry(&mounts, mount, mounts) {
-        const char *point = mount->point;
-        if (point[0] == '\0')
-            point = "/";
+// What a process has mounted: the places of its namespace that are under its
+// root, the root first, by the paths it knows. free_mount_table() after.
+struct mount_table {
+    size_t count;
+    struct vfsmount **places;
+    int *parents;       // the ids of what they are mounted on
+    char **points;
+};
+static void free_mount_table(struct mount_table *table) {
+    for (size_t i = 0; i < table->count; i++) {
+        vfsmount_release(table->places[i]);
+        free(table->points[i]);
+    }
+    free(table->places);
+    free(table->parents);
+    free(table->points);
+}
+static int get_mount_table(struct proc_entry *entry, struct mount_table *table) {
+    struct ns *ns = NULL;
+    struct fs_info *fs = NULL;
+    lock(&pids_lock);
+    struct task *task = entry->pid != 0 ? pid_get_task(entry->pid) : current;
+    if (task != NULL) {
+        ns = ns_of(task, NS_MNT);
+        lock(&task->general_lock);
+        fs = task->fs;
+        if (fs != NULL)
+            fs->refcount++;
+        unlock(&task->general_lock);
+    }
+    unlock(&pids_lock);
+    if (ns == NULL || fs == NULL) {
+        if (ns != NULL)
+            ns_release(ns);
+        if (fs != NULL)
+            fs_info_release(fs);
+        return _EINVAL;
+    }
+    // (from another namespace the root is nowhere: all of them then)
+    char root[MAX_PATH];
+    if (fs_root_path(fs, root) < 0 || strcmp(root, "/") == 0 || root[1] == '\1')
+        root[0] = '\0';
+    fs_info_release(fs);
 
-        proc_print_escaped(buf, mount->source);
-        proc_printf(buf, " ");
-        proc_print_escaped(buf, point);
-        proc_printf(buf, " %s ", mount->fs->name);
-        bool at_start = true;
-        proc_printf_comma(buf, &at_start, "%s", mount->flags & MS_READONLY_ ? "ro" : "rw");
-        if (mount->flags & MS_NOSUID_)
-            proc_printf_comma(buf, &at_start, "nosuid");
-        if (mount->flags & MS_NODEV_)
-            proc_printf_comma(buf, &at_start, "nodev");
-        if (mount->flags & MS_NOEXEC_)
-            proc_printf_comma(buf, &at_start, "noexec");
-        if (strcmp(mount->info, "") != 0)
-            proc_printf_comma(buf, &at_start, "%s", mount->info);
-        proc_printf(buf, " 0 0\n");
-    };
+    size_t len = strlen(root);
+    struct vfsmount *place;
+    struct list *mounts = &((struct mnt_ns *) ns)->mounts;
+    lock(&mounts_lock);
+    size_t count = list_size(mounts);
+    *table = (struct mount_table) {0, calloc(count + 1, sizeof(void *)), calloc(count + 1, sizeof(int)), calloc(count + 1, sizeof(char *))};
+    // The list has the longest first; what is mounted on something comes after that here.
+    list_for_each_entry_reverse(mounts, place, mounts) {
+        if (table->places == NULL || table->parents == NULL || table->points == NULL)
+            break;
+        if (strncmp(place->point, root, len) != 0 || (place->point[len] != '/' && place->point[len] != '\0'))
+            continue;
+        char *point = strdup(place->point[len] != '\0' ? place->point + len : "/");
+        if (point == NULL)
+            break;
+        place->refcount++;
+        table->parents[table->count] = place->parent != NULL ? place->parent->id : 1;  // an ID not in the table, as on Linux
+        table->points[table->count] = point;
+        table->places[table->count++] = place;
+    }
+    unlock(&mounts_lock);
+    ns_release(ns);
     return 0;
 }
 
-// One line per mount, root first, as Linux writes it:
+static void proc_print_mount_flags(struct proc_data *buf, struct vfsmount *place) {
+    proc_printf(buf, "%s%s%s%s", vfsmount_readonly(place) ? "ro" : "rw", place->flags & MS_NOSUID_ ? ",nosuid" : "",
+            place->flags & MS_NODEV_ ? ",nodev" : "", place->flags & MS_NOEXEC_ ? ",noexec" : "");
+}
+
+int proc_show_mounts(struct proc_entry *entry, struct proc_data *buf) {
+    struct mount_table table;
+    int err = get_mount_table(entry, &table);
+    if (err < 0)
+        return err;
+    for (size_t i = 0; i < table.count; i++) {
+        struct mount *mount = table.places[i]->mount;
+        proc_print_escaped(buf, mount->source);
+        proc_printf(buf, " ");
+        proc_print_escaped(buf, table.points[i]);
+        proc_printf(buf, " %s ", mount->fs->name);
+        proc_print_mount_flags(buf, table.places[i]);
+        proc_printf(buf, "%s%s 0 0\n", mount->info[0] != '\0' ? "," : "", mount->info);
+    }
+    free_mount_table(&table);
+    return 0;
+}
+
+// One line per mount, as Linux writes it:
 // ID PARENT MAJOR:MINOR ROOT POINT OPTIONS - TYPE SOURCE SUPER-OPTIONS
 // The device numbers are what stat says of the mount's root, so a program can
 // match a file's st_dev against this table. Each fs's stat can take its own
-// locks, so the table is copied under mounts_lock and stat runs outside it.
-int proc_show_mountinfo(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    struct mount *mount;
-    lock(&mounts_lock);
-    size_t count = 0;
-    list_for_each_entry(&mounts, mount, mounts)
-        count++;
-    struct mount **table = malloc(count * sizeof(*table));
-    if (table == NULL) {
-        unlock(&mounts_lock);
-        return _ENOMEM;
-    }
-    size_t n = 0;
-    list_for_each_entry(&mounts, mount, mounts) {
-        mount->refcount++;
-        table[n++] = mount;
-    }
-    unlock(&mounts_lock);
-
-    // The list is longest mount point first: walk it backwards for root first,
-    // and a mount's parent is the next mount on from it whose point covers it.
-    for (size_t i = n; i-- > 0;) {
-        mount = table[i];
-        int parent = 1; // root's parent: an ID not in the table, as on Linux
-        for (size_t j = i + 1; j < n; j++) {
-            size_t len = strlen(table[j]->point);
-            if (strncmp(mount->point, table[j]->point, len) == 0 && mount->point[len] == '/') {
-                parent = table[j]->id;
-                break;
-            }
-        }
+// locks, so it runs without mounts_lock.
+int proc_show_mountinfo(struct proc_entry *entry, struct proc_data *buf) {
+    struct mount_table table;
+    int err = get_mount_table(entry, &table);
+    if (err < 0)
+        return err;
+    for (size_t i = 0; i < table.count; i++) {
+        struct vfsmount *place = table.places[i];
+        struct mount *mount = place->mount;
         struct statbuf stat = {};
-        mount->fs->stat(mount, "", &stat);
-        const char *point = mount->point[0] == '\0' ? "/" : mount->point;
-
-        proc_printf(buf, "%d %d %d:%d / ", mount->id, parent, dev_major(stat.dev), dev_minor(stat.dev));
-        proc_print_escaped(buf, point);
-        proc_printf(buf, " %s", mount->flags & MS_READONLY_ ? "ro" : "rw");
-        if (mount->flags & MS_NOSUID_)
-            proc_printf(buf, ",nosuid");
-        if (mount->flags & MS_NODEV_)
-            proc_printf(buf, ",nodev");
-        if (mount->flags & MS_NOEXEC_)
-            proc_printf(buf, ",noexec");
+        mount->fs->stat(mount, place->root, &stat);
+        proc_printf(buf, "%d %d %d:%d ", place->id, table.parents[i], dev_major(stat.dev), dev_minor(stat.dev));
+        proc_print_escaped(buf, place->root[0] != '\0' ? place->root : "/");
+        proc_printf(buf, " ");
+        proc_print_escaped(buf, table.points[i]);
+        proc_printf(buf, " ");
+        proc_print_mount_flags(buf, place);
         proc_printf(buf, " - %s ", mount->fs->name);
         proc_print_escaped(buf, mount->source);
-        proc_printf(buf, " %s", mount->flags & MS_READONLY_ ? "ro" : "rw");
-        if (strcmp(mount->info, "") != 0)
-            proc_printf(buf, ",%s", mount->info);
-        proc_printf(buf, "\n");
+        proc_printf(buf, " %s%s%s\n", mount->flags & MS_READONLY_ ? "ro" : "rw", mount->info[0] != '\0' ? "," : "", mount->info);
     }
-    for (size_t i = 0; i < n; i++)
-        mount_release(table[i]);
-    free(table);
+    free_mount_table(&table);
     return 0;
 }
 

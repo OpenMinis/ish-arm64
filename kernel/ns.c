@@ -13,6 +13,7 @@
 const struct ns_type *const ns_types[NS_COUNT] = {
     [NS_UTS] = &uts_ns_type,
     [NS_IPC] = &ipc_ns_type,
+    [NS_MNT] = &mnt_ns_type,
 };
 
 int ns_type_by_name(const char *name) {
@@ -132,7 +133,7 @@ int nsproxy_fork(struct task *task, dword_t flags) {
         return 0;
     }
     int err = ns_check(flags);
-    if (err == 0 && flags & CLONE_NEWIPC_ && flags & CLONE_SYSVSEM_)
+    if (err == 0 && ((flags & CLONE_NEWIPC_ && flags & CLONE_SYSVSEM_) || (flags & CLONE_NEWNS_ && flags & CLONE_FS_)))
         err = _EINVAL;
     if (err < 0)
         return err;
@@ -162,6 +163,8 @@ dword_t sys_unshare(dword_t flags) {
     STRACE("unshare(%#x)", flags);
     if (flags & ~(CLONE_VM_ | CLONE_FS_ | CLONE_FILES_ | CLONE_SIGHAND_ | CLONE_THREAD_ | CLONE_SYSVSEM_ | CLONE_NS_FLAGS))
         return _EINVAL;
+    if (flags & CLONE_NEWNS_)
+        flags |= CLONE_FS_;     // its folders are in its own mounts
     // Memory, signal handlers and the process are shared by threads; one that
     // is alone has them for itself already.
     if (flags & (CLONE_VM_ | CLONE_SIGHAND_ | CLONE_THREAD_) && !is_alone())
@@ -185,6 +188,8 @@ dword_t sys_unshare(dword_t flags) {
         }
     }
 
+    if (flags & CLONE_NEWNS_)
+        fs_info_follow(fs, (struct mnt_ns *) set->ns[NS_MNT]);
     if (set != NULL)
         nsproxy_become(set);
     lock(&current->general_lock);
@@ -289,9 +294,17 @@ dword_t sys_setns(fd_t f, dword_t flags) {
         return _EINVAL;
     if (!superuser())
         return _EPERM;
+    struct fs_info *fs = current->fs;
+    if (ns->type == &mnt_ns_type && fs->refcount != 1)
+        return _EINVAL;     // others would be taken along
     struct nsproxy *set = nsproxy_with(current->nsproxy, 0, ns);
     if (set == NULL)
         return _ENOMEM;
+    int err = ns->type == &mnt_ns_type ? fs_info_enter(fs, (struct mnt_ns *) ns) : 0;
+    if (err < 0) {
+        nsproxy_release(set);
+        return err;
+    }
     nsproxy_become(set);
     return 0;
 }

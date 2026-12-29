@@ -150,6 +150,7 @@ syscall_t syscall_table[] = {
     [214] = (syscall_t) sys_setgid,
     [215] = (syscall_t) sys_setfsuid,
     [216] = (syscall_t) sys_setfsgid,
+    [217] = (syscall_t) sys_pivot_root,
     [218] = (syscall_t) sys_mincore,
     [219] = (syscall_t) sys_madvise,
     [220] = (syscall_t) sys_getdents64,

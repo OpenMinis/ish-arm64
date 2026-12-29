@@ -11,7 +11,7 @@
 struct fd;
 struct task;
 
-enum { NS_UTS, NS_IPC, NS_COUNT };
+enum { NS_UTS, NS_IPC, NS_MNT, NS_COUNT };
 
 // Every namespace begins with this.
 struct ns {
@@ -67,6 +67,12 @@ struct uts_ns {
     char domainname[65];
 };
 extern const struct ns_type uts_ns_type;
+// fs/mount.c
+struct mnt_ns {
+    struct ns ns;
+    struct list mounts;     // struct vfsmount, with mounts_lock
+};
+extern const struct ns_type mnt_ns_type;
 // kernel/shm.c
 extern const struct ns_type ipc_ns_type;
 

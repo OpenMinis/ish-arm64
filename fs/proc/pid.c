@@ -746,7 +746,7 @@ static int proc_pid_fdinfo_show(struct proc_entry *entry, struct proc_data *buf)
     struct statbuf stat = {};
     fd->mount->fs->fstat(fd, &stat);
     proc_printf(buf, "pos:\t%lld\nflags:\t0%o\nmnt_id:\t%d\nino:\t%llu\n",
-            pos, flags, fd->mount->id, (unsigned long long) stat.inode);
+            pos, flags, fd->place != NULL ? fd->place->id : 0, (unsigned long long) stat.inode);
     fd_close(fd);
     return 0;
 }
@@ -946,7 +946,6 @@ static int proc_pid_ns_readlink(struct proc_entry *entry, char *buf) {
         return 0; \
     }
 PROC_NS_LINK(cgroup, "cgroup:[4026531835]")
-PROC_NS_LINK(mnt, "mnt:[4026531841]")
 PROC_NS_LINK(net, "net:[4026531840]")
 PROC_NS_LINK(pid, "pid:[4026531836]")
 PROC_NS_LINK(pid_for_children, "pid:[4026531836]")
@@ -956,7 +955,7 @@ PROC_NS_LINK(user, "user:[4026531837]")
 static struct proc_children proc_pid_ns_children = PROC_CHILDREN({
     {"cgroup", S_IFLNK, .readlink = proc_pid_ns_cgroup_readlink, .inside = true},
     {"ipc", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
-    {"mnt", S_IFLNK, .readlink = proc_pid_ns_mnt_readlink, .inside = true},
+    {"mnt", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
     {"net", S_IFLNK, .readlink = proc_pid_ns_net_readlink, .inside = true},
     {"pid", S_IFLNK, .readlink = proc_pid_ns_pid_readlink, .inside = true},
     {"pid_for_children", S_IFLNK, .readlink = proc_pid_ns_pid_for_children_readlink, .inside = true},

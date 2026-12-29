@@ -11,29 +11,9 @@
 #include "fs/dev.h"
 #include "fs/notify.h"
 #include "fs/xattr.h"
+#include "kernel/calls.h"
 #include "kernel/task.h"
 #include "kernel/errno.h"
-
-struct mount *find_mount_and_trim_path(char *path) {
-    struct mount *mount = mount_find(path);
-    char *dst = path;
-    const char *src = path + strlen(mount->point);
-    while (*src != '\0')
-        *dst++ = *src++;
-    *dst = '\0';
-    return mount;
-}
-
-bool contains_mount_point(const char *path) {
-    struct mount *mount;
-    list_for_each_entry(&mounts, mount, mounts) {
-        int n = strlen(path);
-        if (strncmp(path, mount->point, n) == 0 &&
-                (mount->point[n] == '\0' || mount->point[n] == '/'))
-            return true;
-    }
-    return false;
-}
 
 // What an inotify event says about a file that is about to change. Looked up
 // only while something is being watched.
@@ -103,6 +83,73 @@ static int may_rename(struct mount *mount, const char *src, const char *dst) {
     return err;
 }
 
+// What every file has that was opened by a path: its place, its inode and what
+// it was at that moment. Takes over nothing; an error leaves it to be closed.
+static int opened_at(struct fd *fd, struct mount *mount, struct vfsmount *place, struct statbuf *stat_out) {
+    int err;
+    fd->mount = mount;
+    fd->place = place;
+    struct statbuf stat;
+    if (fd->inode != NULL) {
+        // [T-ish-openat-inode-early-ref] The filesystem already took the
+        // inode reference inside open() (fakefs does), so no concurrent
+        // path removal can orphan the row under us and fstat needs no lock.
+        // This is the hot path of a fork+exec storm: holding inodes_lock
+        // across fakefs_fstat's SQLite read was the convoy that parked 26
+        // threads here and 6 in inode_release (bt all, 2026-09-19) and
+        // 1484 in the 2026-09-18 IPS.
+        err = fd->mount->fs->fstat(fd, &stat);
+        if (err < 0)
+            return err;
+    } else {
+        // Filesystems that do not pre-acquire keep d57b6d26's guarantee:
+        // "read the stat row" and "take the inode ref" are atomic against
+        // inode_release / inode_check_orphaned under inodes_lock.
+        lock(&inodes_lock); // TODO: don't do this
+        err = fd->mount->fs->fstat(fd, &stat);
+        if (err < 0) {
+            unlock(&inodes_lock);
+            return err;
+        }
+        fd->inode = inode_get_unlocked(mount, stat.inode);
+        if (fd->inode == NULL) {
+            unlock(&inodes_lock);
+            err = _ENOMEM;
+            return err;
+        }
+        unlock(&inodes_lock);
+    }
+    *stat_out = stat;
+    return 0;
+}
+
+struct fd *place_open(struct vfsmount *place, const char *path, int flags) {
+    struct mount *mount = place->mount;
+    struct fd *fd = mount->fs->open(mount, path, flags, 0);
+    if (IS_ERR(fd))
+        return fd;
+    mount_retain(mount);
+    struct statbuf stat;
+    int err = opened_at(fd, mount, vfsmount_retain(place), &stat);
+    if (err < 0) {
+        fd_close(fd);
+        return ERR_PTR(err);
+    }
+    fd->fake_open_stat.valid = false;
+    fd->open_stat = stat;
+    fd->type = stat.mode & S_IFMT;
+    fd->flags = flags;
+    return fd;
+}
+
+// Where nothing can be written: what a call says that would make a name, or
+// change the file that has it.
+static int refused(struct mount *mount, const char *path, bool makes) {
+    struct statbuf stat = {};
+    int err = mount->fs->stat(mount, path, &stat);
+    return makes ? (err >= 0 ? _EEXIST : _EROFS) : (err < 0 ? err : _EROFS);
+}
+
 struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mode) {
     // O_PATH: a name for the file, not an open file. Linux looks at no other
     // flag with it, asks for no permission on the file, and opens anything:
@@ -146,9 +193,22 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     char full_path[MAX_PATH];
     if (watched)
         strcpy(full_path, path);
-    struct mount *mount = find_mount_and_trim_path(path);
+    struct vfsmount *place;
+    struct mount *mount = find_mount_and_place(path, &place);
     struct statbuf before;
     bool existed = true;
+    // To make a file where nothing can be written: one that is there is opened.
+    if (!path_only && vfsmount_readonly(place)) {
+        bool is_there = mount->fs->stat(mount, path, &before) >= 0;
+        if (flags & O_CREAT_ && is_there && !(flags & O_EXCL_))
+            flags &= ~O_CREAT_;
+        if ((flags & O_CREAT_ && !is_there) || (is_there && (S_ISREG(before.mode) || S_ISDIR(before.mode)) &&
+                (flags & (O_WRONLY_ | O_RDWR_) || (flags & O_TRUNC_)))) {
+            vfsmount_release(place);
+            mount_release(mount);
+            return ERR_PTR(_EROFS);
+        }
+    }
     if (watched && flags & (O_CREAT_ | O_TRUNC_))
         existed = notify_stat(mount, path, &before);
     // Before the host cuts it or makes a new one.
@@ -162,6 +222,7 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
             err = access_check(&there, (flags & O_WRONLY_ ? 0 : AC_R) | (flags & (O_WRONLY_ | O_RDWR_ | O_TRUNC_) ? AC_W : 0));
         }
         if (err < 0) {
+            vfsmount_release(place);
             mount_release(mount);
             return ERR_PTR(err);
         }
@@ -173,6 +234,7 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
         bool ask = PTR_ERR(fd) == _ENOENT && may_be_magic && mount->fs == &procfs;
         if (PTR_ERR(fd) == _ENOENT && flags & O_CREAT_ && mount->fs->mknod == NULL && mount->fs != &procfs)
             fd = ERR_PTR(_EACCES);
+        vfsmount_release(place);
         mount_release(mount);
         if (ask) {
             struct fd *magic = proc_magic_fd(at, path_raw);
@@ -181,38 +243,11 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
         }
         return fd;
     }
-    fd->mount = mount;
 
     struct statbuf stat;
-    if (fd->inode != NULL) {
-        // [T-ish-openat-inode-early-ref] The filesystem already took the
-        // inode reference inside open() (fakefs does), so no concurrent
-        // path removal can orphan the row under us and fstat needs no lock.
-        // This is the hot path of a fork+exec storm: holding inodes_lock
-        // across fakefs_fstat's SQLite read was the convoy that parked 26
-        // threads here and 6 in inode_release (bt all, 2026-09-19) and
-        // 1484 in the 2026-09-18 IPS.
-        err = fd->mount->fs->fstat(fd, &stat);
-        if (err < 0)
-            goto error;
-    } else {
-        // Filesystems that do not pre-acquire keep d57b6d26's guarantee:
-        // "read the stat row" and "take the inode ref" are atomic against
-        // inode_release / inode_check_orphaned under inodes_lock.
-        lock(&inodes_lock); // TODO: don't do this
-        err = fd->mount->fs->fstat(fd, &stat);
-        if (err < 0) {
-            unlock(&inodes_lock);
-            goto error;
-        }
-        fd->inode = inode_get_unlocked(mount, stat.inode);
-        if (fd->inode == NULL) {
-            unlock(&inodes_lock);
-            err = _ENOMEM;
-            goto error;
-        }
-        unlock(&inodes_lock);
-    }
+    err = opened_at(fd, mount, place, &stat);
+    if (err < 0)
+        goto error;
     // [T-ish-exec-fewer-meta-txns] Whatever the fs did with its open-time
     // stat cache, it must not outlive this open: a later fstat has to see
     // current metadata. Keep the stat itself for exec.
@@ -247,6 +282,9 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     }
     if ((S_ISBLK(fd->type) || S_ISCHR(fd->type)) && !path_only) {
         int type;
+        err = _EACCES;
+        if (place->flags & MS_NODEV_)
+            goto error;
         if (S_ISBLK(fd->type))
             type = DEV_BLOCK;
         else
@@ -286,10 +324,8 @@ int generic_getpath(struct fd *fd, char *buf) {
     int err = fd->mount->fs->getpath(fd, buf);
     if (err < 0)
         return err;
-    if (strlen(buf) + strlen(fd->mount->point) >= MAX_PATH)
-        return _ENAMETOOLONG;
-    memmove(buf + strlen(fd->mount->point), buf, strlen(buf) + 1);
-    memcpy(buf, fd->mount->point, strlen(fd->mount->point));
+    if (fd->place != NULL && (err = vfsmount_getpath(fd->place, buf)) < 0)
+        return err;
     if (buf[0] == '\0')
         strcpy(buf, "/");
     return 0;
@@ -301,12 +337,15 @@ int generic_accessat(struct fd *dirfd, const char *path_raw, int mode) {
     if (err < 0)
         return err;
 
-    struct mount *mount = find_mount_and_trim_path(path);
+    bool readonly;
+    struct mount *mount = find_mount_to_write(path, &readonly);
     struct statbuf stat = {};
     err = mount->fs->stat(mount, path, &stat);
     mount_release(mount);
     if (err < 0)
         return err;
+    if (readonly && mode & AC_W && (S_ISREG(stat.mode) || S_ISDIR(stat.mode) || S_ISLNK(stat.mode)))
+        return _EROFS;
     return access_check(&stat, mode);
 }
 
@@ -323,10 +362,16 @@ int generic_linkat(struct fd *src_at, const char *src_raw, struct fd *dst_at, co
     bool watched = inotify_active();
     if (watched)
         strcpy(full_path, dst);
-    struct mount *mount = find_mount_and_trim_path(src);
-    struct mount *dst_mount = find_mount_and_trim_path(dst);
-    if (mount != dst_mount)
+    struct vfsmount *place, *dst_place;
+    struct mount *mount = find_mount_and_place(src, &place);
+    struct mount *dst_mount = find_mount_and_place(dst, &dst_place);
+    bool one = place == dst_place, readonly = vfsmount_readonly(dst_place);
+    vfsmount_release(place);
+    vfsmount_release(dst_place);
+    if (!one)
         err = _EXDEV;
+    else if (readonly)
+        err = refused(mount, dst, true);
     else if (mount->fs->link == NULL)
         err = _EPERM;
     else if ((err = may_create(mount, dst)) >= 0)
@@ -362,17 +407,20 @@ int generic_unlinkat(struct fd *at, const char *path_raw) {
     int err = path_normalize(at, path_raw, path, N_SYMLINK_NOFOLLOW | N_PARENT_DIR_WRITE);
     if (err < 0)
         return err;
+    if (contains_mount_point(path))
+        return _EBUSY;      // or the file that is mounted there would go
     bool watched = inotify_active();
     char full_path[MAX_PATH];
     if (watched)
         strcpy(full_path, path);
-    struct mount *mount = find_mount_and_trim_path(path);
+    bool readonly;
+    struct mount *mount = find_mount_to_write(path, &readonly);
     struct statbuf removed;
     bool have_removed = watched && notify_stat(mount, path, &removed);
     struct statbuf victim;
     bool forget = xattr_victim(mount, path, &victim);
     struct statbuf stat;
-    err = fs_checks_owners(mount) ? may_remove(mount, path, &stat) : 0;
+    err = readonly ? _EROFS : fs_checks_owners(mount) ? may_remove(mount, path, &stat) : 0;
     const bool may = err >= 0;
     if (may)
         err = mount->fs->unlink ? mount->fs->unlink(mount, path) : without(mount, path, false);
@@ -418,7 +466,7 @@ int generic_renameat2(struct fd *src_at, const char *src_raw, struct fd *dst_at,
     err = path_normalize(dst_at, dst_raw, dst, N_SYMLINK_NOFOLLOW | N_PARENT_DIR_WRITE);
     if (err < 0)
         return err;
-    if (contains_mount_point(src))
+    if (contains_mount_point(src) || contains_mount_point(dst))
         return _EBUSY;
     bool watched = inotify_active();
     char full_src[MAX_PATH], full_dst[MAX_PATH];
@@ -426,15 +474,21 @@ int generic_renameat2(struct fd *src_at, const char *src_raw, struct fd *dst_at,
         strcpy(full_src, src);
         strcpy(full_dst, dst);
     }
-    struct mount *mount = find_mount_and_trim_path(src);
-    struct mount *dst_mount = find_mount_and_trim_path(dst);
+    struct vfsmount *place, *dst_place;
+    struct mount *mount = find_mount_and_place(src, &place);
+    struct mount *dst_mount = find_mount_and_place(dst, &dst_place);
+    bool one = place == dst_place, readonly = vfsmount_readonly(dst_place);
+    vfsmount_release(place);
+    vfsmount_release(dst_place);
     if (noreplace)
         lock(&noreplace_lock);
     struct statbuf victim;
-    bool forget = mount == dst_mount && xattr_victim(dst_mount, dst, &victim);
+    bool forget = one && !readonly && xattr_victim(dst_mount, dst, &victim);
     struct statbuf existing;
-    if (mount != dst_mount)
+    if (!one)
         err = _EXDEV;
+    else if (readonly)
+        err = _EROFS;
     else if (mount->fs->rename == NULL)
         err = mount->fs == &procfs ? _ENOENT : without(mount, src, false);
     else if (noreplace && mount->fs->stat(mount, dst, &existing) == 0)
@@ -467,8 +521,9 @@ int generic_symlinkat(const char *target, struct fd *at, const char *link_raw) {
     char full_path[MAX_PATH];
     if (watched)
         strcpy(full_path, link);
-    struct mount *mount = find_mount_and_trim_path(link);
-    err = may_create(mount, link);
+    bool readonly;
+    struct mount *mount = find_mount_to_write(link, &readonly);
+    err = readonly ? refused(mount, link, true) : may_create(mount, link);
     if (err >= 0)
         err = mount->fs->symlink ? mount->fs->symlink(mount, target, link) : without(mount, link, true);
     path_cache_invalidate();
@@ -492,8 +547,9 @@ int generic_mknodat(struct fd *at, const char *path_raw, mode_t_ mode, dev_t_ de
     char full_path[MAX_PATH];
     if (watched)
         strcpy(full_path, path);
-    struct mount *mount = find_mount_and_trim_path(path);
-    err = may_create(mount, path);
+    bool readonly;
+    struct mount *mount = find_mount_to_write(path, &readonly);
+    err = readonly ? refused(mount, path, true) : may_create(mount, path);
     if (err >= 0)
         err = mount->fs->mknod ? mount->fs->mknod(mount, path, mode, dev) : without(mount, path, true);
     if (err == _EPERM && mount->fs->mknod == NULL && S_ISREG(mode))
@@ -514,9 +570,10 @@ int generic_setattrat(struct fd *at, const char *path_raw, struct attr attr, boo
     char full_path[MAX_PATH];
     if (watched)
         strcpy(full_path, path);
-    struct mount *mount = find_mount_and_trim_path(path);
-    err = 0;
-    if (fs_checks_owners(mount)) {
+    bool readonly;
+    struct mount *mount = find_mount_to_write(path, &readonly);
+    err = readonly ? refused(mount, path, false) : 0;
+    if (err >= 0 && fs_checks_owners(mount)) {
         struct statbuf stat;
         err = mount->fs->stat(mount, path, &stat);
         if (err >= 0)
@@ -554,9 +611,10 @@ int generic_utime(struct fd *at, const char *path_raw, struct timespec atime, st
     char full_path[MAX_PATH];
     if (watched)
         strcpy(full_path, path);
-    struct mount *mount = find_mount_and_trim_path(path);
+    bool readonly;
+    struct mount *mount = find_mount_to_write(path, &readonly);
     struct statbuf stat;
-    err = fs_checks_owners(mount) ? mount->fs->stat(mount, path, &stat) : 0;
+    err = readonly ? refused(mount, path, false) : fs_checks_owners(mount) ? mount->fs->stat(mount, path, &stat) : 0;
     if (err >= 0 && fs_checks_owners(mount))
         err = times_check(&stat, atime, mtime);
     if (err >= 0)
@@ -571,6 +629,8 @@ int generic_utime(struct fd *at, const char *path_raw, struct timespec atime, st
 int generic_futime(struct fd *fd, struct timespec atime, struct timespec mtime) {
     if (fd->mount == NULL || fd->mount->fs->futime == NULL)
         return _EOPNOTSUPP;
+    if (vfsmount_readonly(fd->place))
+        return _EROFS;
     int err = 0;
     if (fs_checks_owners(fd->mount)) {
         struct statbuf stat;
@@ -622,8 +682,9 @@ int generic_mkdirat(struct fd *at, const char *path_raw, mode_t_ mode) {
     char full_path[MAX_PATH];
     if (watched)
         strcpy(full_path, path);
-    struct mount *mount = find_mount_and_trim_path(path);
-    err = may_create(mount, path);
+    bool readonly;
+    struct mount *mount = find_mount_to_write(path, &readonly);
+    err = readonly ? refused(mount, path, true) : may_create(mount, path);
     if (err >= 0)
         err = mount->fs->mkdir ? mount->fs->mkdir(mount, path, mode) : without(mount, path, true);
     path_cache_invalidate();
@@ -644,11 +705,12 @@ int generic_rmdirat(struct fd *at, const char *path_raw) {
     char full_path[MAX_PATH];
     if (watched)
         strcpy(full_path, path);
-    struct mount *mount = find_mount_and_trim_path(path);
+    bool readonly;
+    struct mount *mount = find_mount_to_write(path, &readonly);
     struct statbuf victim;
     bool forget = xattr_victim(mount, path, &victim);
     struct statbuf stat;
-    err = fs_checks_owners(mount) ? may_remove(mount, path, &stat) : 0;
+    err = readonly ? _EROFS : fs_checks_owners(mount) ? may_remove(mount, path, &stat) : 0;
     if (err >= 0)
         err = mount->fs->rmdir ? mount->fs->rmdir(mount, path) : without(mount, path, false);
     if (err == _EPERM && mount->fs->rmdir == NULL && mount->fs->stat(mount, path, &stat) >= 0 && !S_ISDIR(stat.mode))

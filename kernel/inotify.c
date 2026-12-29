@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include "kernel/calls.h"
 #include "kernel/fs.h"
+#include "kernel/ns.h"
 #include "fs/fd.h"
 #include "fs/notify.h"
 #include "fs/path.h"
@@ -60,6 +61,7 @@ struct watch {
     int wd;
     uint32_t mask;
     char *path;
+    unsigned ns;    // the mount namespace the path is of
 };
 
 atomic_uint inotify_watch_count;
@@ -122,7 +124,7 @@ static void watch_free(struct watch *watch, bool ignored) {
 static void notify_watches(const char *path, size_t len, uint32_t mask, uint32_t cookie, const char *name) {
     struct watch *watch, *tmp;
     list_for_each_entry_safe(path_bucket(path, len), watch, tmp, by_path) {
-        if (strncmp(watch->path, path, len) != 0 || watch->path[len] != '\0')
+        if (strncmp(watch->path, path, len) != 0 || watch->path[len] != '\0' || watch->ns != ns_current(NS_MNT)->number)
             continue;
         if (!(watch->mask & mask & IN_ALL_EVENTS_))
             continue;
@@ -165,7 +167,7 @@ void inotify_removed(const char *path, bool is_dir, bool last_link) {
         size_t len = strlen(path);
         struct watch *watch, *tmp;
         list_for_each_entry_safe(path_bucket(path, len), watch, tmp, by_path) {
-            if (strcmp(watch->path, path) != 0)
+            if (strcmp(watch->path, path) != 0 || watch->ns != ns_current(NS_MNT)->number)
                 continue;
             if (watch->mask & IN_DELETE_SELF_)
                 queue_event(watch->inotify, watch->wd, IN_DELETE_SELF_, 0, NULL);
@@ -189,7 +191,7 @@ void inotify_renamed(const char *src, const char *dst, bool is_dir) {
     list_init(&moved);
     struct watch *watch, *tmp;
     list_for_each_entry_safe(path_bucket(dst, dst_len), watch, tmp, by_path) {
-        if (strcmp(watch->path, dst) != 0)
+        if (strcmp(watch->path, dst) != 0 || watch->ns != ns_current(NS_MNT)->number)
             continue;
         if (watch->mask & IN_DELETE_SELF_)
             queue_event(watch->inotify, watch->wd, IN_DELETE_SELF_, 0, NULL);
@@ -200,7 +202,7 @@ void inotify_renamed(const char *src, const char *dst, bool is_dir) {
         struct list *bucket = is_dir ? &path_buckets[i] : path_bucket(src, src_len);
         if (!list_null(bucket)) {
             list_for_each_entry_safe(bucket, watch, tmp, by_path) {
-                if (strncmp(watch->path, src, src_len) != 0 ||
+                if (watch->ns != ns_current(NS_MNT)->number || strncmp(watch->path, src, src_len) != 0 ||
                         (watch->path[src_len] != '\0' && watch->path[src_len] != '/'))
                     continue;
                 size_t rest = strlen(watch->path + src_len);
@@ -312,7 +314,7 @@ int_t sys_inotify_add_watch(fd_t inotify_f, addr_t path_addr, uint_t mask) {
     lock(&inotify_lock);
     struct watch *watch;
     list_for_each_entry(path_bucket(full, len), watch, by_path) {
-        if (watch->inotify != in || strcmp(watch->path, full) != 0)
+        if (watch->inotify != in || strcmp(watch->path, full) != 0 || watch->ns != ns_current(NS_MNT)->number)
             continue;
         err = _EEXIST;
         if (!(mask & IN_MASK_CREATE_)) {
@@ -331,6 +333,7 @@ int_t sys_inotify_add_watch(fd_t inotify_f, addr_t path_addr, uint_t mask) {
         goto out_unlock;
     }
     watch->inotify = in;
+    watch->ns = ns_current(NS_MNT)->number;
     watch->mask = mask;
     err = watch->wd = in->next_wd++;
     list_add_tail(&in->watches, &watch->by_inotify);

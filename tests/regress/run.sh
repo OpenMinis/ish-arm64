@@ -1402,6 +1402,19 @@ else
     status=1
 fi
 
+# Mounts by namespace, bind mounts and pivot_root().
+echo
+echo "########## mounts by namespace, bind mounts and pivot_root() ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_mount_ns" tests/regress/regress_mount_ns.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_mount_ns 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_mount_ns"
+else
+    echo "failed to build regress_mount_ns" >&2
+    status=1
+fi
+
 echo
 if [ "$status" = "0" ]; then
     echo "regress: all cases passed"

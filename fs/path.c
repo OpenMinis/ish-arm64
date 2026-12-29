@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 #include "kernel/calls.h"
+#include "kernel/ns.h"
 #include "util/sync.h"
 #include "util/timer.h"
 #include "fs/path.h"
@@ -49,6 +50,7 @@ struct path_cache_entry {
     int flags;                     // N_SYMLINK_FOLLOW or N_SYMLINK_NOFOLLOW
     uid_t_ euid, egid;             // who was let through
     uint64_t groups;               // groups_key() of who asked
+    unsigned ns;                   // the mount namespace the paths are of
     bool valid;
 };
 
@@ -119,6 +121,7 @@ static int path_cache_get(const char *full_path, int flags, char *out, uint64_t 
     else if (now - entry->timestamp > PATH_CACHE_TTL_NS)          why = &pc_miss_ttl;
     else if (entry->flags != flags)                                why = &pc_miss_flags;
     else if (entry->euid != current->euid || entry->egid != current->egid || entry->groups != groups_key()) why = &pc_miss_flags;
+    else if (entry->ns != ns_current(NS_MNT)->number)              why = &pc_miss_flags;
     bool hit = (why == NULL);
     if (hit)
         strcpy(out, entry->normalized);
@@ -142,6 +145,7 @@ static void path_cache_set(const char *full_path, int flags, const char *normali
     entry->euid = current->euid;
     entry->egid = current->egid;
     entry->groups = groups_key();
+    entry->ns = ns_current(NS_MNT)->number;
     entry->timestamp = now;
     entry->gen = gen;   // the snapshot taken before the walk, not now
     entry->valid = true;
@@ -168,6 +172,7 @@ enum { DC_EMPTY, DC_SYMLINK, DC_DIR, DC_FILE, DC_NOTLINK };   // NOTLINK: exists
 struct dentry_cache_entry {
     uint64_t gen, stamp;
     uint32_t hash;
+    unsigned ns;
     uint16_t kind, target_len;
     dword_t mode, uid, gid;
     char key[DC_KEY];
@@ -189,8 +194,9 @@ static bool dentry_cache_get(const char *key, uint64_t gen, struct dentry_cache_
     uint32_t h = path_hash(key);
     struct dentry_cache_entry *e = &dentry_cache[h % DC_SIZE];
     uint64_t now = get_time_ns();
+    unsigned ns = ns_current(NS_MNT)->number;
     lock(&dentry_cache_lock);
-    bool hit = e->kind != DC_EMPTY && e->hash == h && e->gen == gen && now - e->stamp <= PATH_CACHE_TTL_NS &&
+    bool hit = e->kind != DC_EMPTY && e->hash == h && e->ns == ns && e->gen == gen && now - e->stamp <= PATH_CACHE_TTL_NS &&
                strcmp(e->key, key) == 0;
     if (hit) {
         out->kind = e->kind;
@@ -216,6 +222,7 @@ static void dentry_cache_set(const char *key, uint64_t gen, int kind, const stru
     lock(&dentry_cache_lock);
     e->kind = kind;
     e->hash = h;
+    e->ns = ns_current(NS_MNT)->number;
     e->gen = gen;
     e->stamp = now;
     memcpy(e->key, key, len + 1);
@@ -462,6 +469,14 @@ static int __path_normalize(const char *root, const char *at_path, const char *p
 }
 
 void path_from_root(char *path) {
+    // In another namespace, or taken away: from its own beginning on.
+    if (path[0] == '/' && path[1] == '\1') {
+        size_t number = strcspn(path + 1, "/") + 1;
+        memmove(path, path + number, strlen(path + number) + 1);
+        if (path[0] == '\0')
+            strcpy(path, "/");
+        return;
+    }
     char root[MAX_PATH];
     if (fs_root_path(current->fs, root) < 0 || strcmp(root, "/") == 0 || !path_is_in(path, root))
         return;

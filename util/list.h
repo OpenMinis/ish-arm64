@@ -68,6 +68,8 @@ static inline void list_remove_safe(struct list *item) {
     container_of(item, type, member)
 #define list_first_entry(list, type, member) \
     list_entry((list)->next, type, member)
+#define list_last_entry(list, type, member) \
+    list_entry((list)->prev, type, member)
 #define list_next_entry(item, member) \
     list_entry((item)->member.next, typeof(*(item)), member)
 
@@ -81,6 +83,10 @@ static inline void list_remove_safe(struct list *item) {
     for (item = list_entry((list)->next, typeof(*item), member); \
             &item->member != (list); \
             item = list_entry(item->member.next, typeof(*item), member))
+#define list_for_each_entry_reverse(list, item, member) \
+    for (item = list_entry((list)->prev, __typeof__(*item), member); \
+            &item->member != (list); \
+            item = list_entry(item->member.prev, __typeof__(*item), member))
 #define list_for_each_entry_safe(list, item, tmp, member) \
     for (item = list_first_entry(list, typeof(*(item)), member), \
             tmp = list_next_entry(item, member); \

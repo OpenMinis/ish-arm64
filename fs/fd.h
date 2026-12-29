@@ -141,6 +141,7 @@ struct fd {
 
     // fs/inode data
     struct mount *mount;
+    struct vfsmount *place;     // where in it, NULL for what is in no namespace (fs/adhoc.c)
     int real_fd; // seeks on this fd require the lock TODO think about making a special lock just for that
     // [T-ish-flock-proxy] host fd + 1 of this open file's flock proxy (see
     // realfs_flock), 0 if it never took a flock

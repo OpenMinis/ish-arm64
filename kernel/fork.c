@@ -216,6 +216,8 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
         task->fs = fs_info_copy(task->fs);
         if (task->fs == NULL)
             goto fail_free_files;
+        if (flags & CLONE_NEWNS_)
+            fs_info_follow(task->fs, (struct mnt_ns *) task->nsproxy->ns[NS_MNT]);
     }
 
     if (flags & CLONE_SIGHAND_) {

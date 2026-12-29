@@ -764,10 +764,7 @@ static void halt_system(int status) {
 
     // unmount all filesystems
     lock(&mounts_lock);
-    struct mount *mount, *tmp;
-    list_for_each_entry_safe(&mounts, mount, tmp, mounts) {
-        mount_remove(mount);
-    }
+    umount_all();
     unlock(&mounts_lock);
 #ifdef _WIN32
     px_boot_mark("unmounted");

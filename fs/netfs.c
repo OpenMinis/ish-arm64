@@ -16,6 +16,7 @@
 #include "kernel/fs.h"
 #include "kernel/task.h"
 #include "kernel/signal.h"
+#include "kernel/ns.h"
 #include "fs/fd.h"
 #include "fs/inode.h"
 #include "fs/netfs.h"
@@ -1401,9 +1402,10 @@ int netfs_mount(const char *point, const char *source, const char *options, bool
 int netfs_set_readonly(const char *point, bool readonly) {
     lock(&mounts_lock);
     int err = _ENOENT;
-    struct mount *m;
-    list_for_each_entry(&mounts, m, mounts) {
-        if (m->fs == &netfs && strcmp(m->point, point) == 0) {
+    struct vfsmount *place;
+    list_for_each_entry(&mounts_here()->mounts, place, mounts) {
+        struct mount *m = place->mount;
+        if (m->fs == &netfs && strcmp(place->point, point) == 0) {
             if (readonly)
                 m->flags |= MS_READONLY_;
             else
@@ -1420,10 +1422,10 @@ int netfs_umount(const char *point) {
     lock(&mounts_lock);
     int err = do_umount(point);
     if (err == _EBUSY) {
-        struct mount *m;
-        list_for_each_entry(&mounts, m, mounts) {
-            if (strcmp(m->point, point) == 0) {
-                printk("netfs: umount %s busy: refcount=%u\n", point, m->refcount);
+        struct vfsmount *place;
+        list_for_each_entry(&mounts_here()->mounts, place, mounts) {
+            if (strcmp(place->point, point) == 0) {
+                printk("netfs: umount %s busy: refcount=%u\n", point, place->mount->refcount);
                 break;
             }
         }

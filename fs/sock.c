@@ -658,7 +658,8 @@ static int unix_socket_get(const char *path_raw, struct fd *bind_fd, uint32_t *s
     int err = path_normalize(AT_PWD, path_raw, path, N_SYMLINK_FOLLOW);
     if (err < 0)
         return err;
-    struct mount *mount = find_mount_and_trim_path(path);
+    bool readonly;
+    struct mount *mount = find_mount_to_write(path, &readonly);
     struct statbuf stat;
     err = mount->fs->stat(mount, path, &stat);
 
@@ -670,6 +671,10 @@ static int unix_socket_get(const char *path_raw, struct fd *bind_fd, uint32_t *s
             goto out;
         }
         // If the file can't be found, try to create it as a socket.
+        if (readonly) {
+            err = _EROFS;
+            goto out;
+        }
         if (err < 0) {
             mode_t_ mode = 0777;
             struct fs_info *fs = current->fs;

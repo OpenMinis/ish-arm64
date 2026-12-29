@@ -1315,6 +1315,8 @@ dword_t sys_utime(addr_t path_addr, addr_t times_addr) {
 }
 
 static int generic_fsetattr(struct fd *fd, struct attr attr) {
+    if (attr.type != attr_size && vfsmount_readonly(fd->place))
+        return _EROFS;
     if (fd->mount->fs->fsetattr == NULL)
         return _EPERM;
     int err = 0;
@@ -1748,7 +1750,7 @@ struct xattr_target {
     char path[MAX_PATH];
     struct fd *fd;
     bool release_mount;
-    bool close_fd;
+    bool close_fd, readonly;
     struct statbuf stat;
 };
 
@@ -1766,7 +1768,7 @@ static int xattr_target_path(addr_t path_addr, bool follow, struct xattr_target 
     int err = path_normalize(AT_PWD, raw, t->path, follow ? N_SYMLINK_FOLLOW : N_SYMLINK_NOFOLLOW);
     bool in_proc = false;
     if (err >= 0) {
-        t->mount = find_mount_and_trim_path(t->path);
+        t->mount = find_mount_to_write(t->path, &t->readonly);
         t->release_mount = true;
         in_proc = t->mount->fs == &procfs;
         err = t->mount->fs->stat(t->mount, t->path, &t->stat);
@@ -1800,6 +1802,7 @@ static int xattr_target_fd(fd_t f, struct xattr_target *t) {
     t->fd = fd;
     t->close_fd = true;
     t->mount = fd->mount;
+    t->readonly = vfsmount_readonly(fd->place);
     int err = fd->mount->fs->fstat(fd, &t->stat);
     if (err < 0)
         xattr_target_release(t);
@@ -1852,7 +1855,7 @@ static bool xattr_may(const struct statbuf *st, unsigned want) {
 // Linux's xattr_permission. Reading a name the file cannot carry is ENODATA,
 // writing it EPERM.
 static int xattr_permission(const struct xattr_target *t, enum xattr_ns ns, const char *name, bool write) {
-    if (write && (t->mount->flags & MS_READONLY_))
+    if (write && t->readonly)
         return _EROFS;
     switch (ns) {
         case XATTR_NS_TRUSTED:

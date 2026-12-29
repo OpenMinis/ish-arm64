@@ -858,16 +858,17 @@ int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) 
     int err;
 
     // if nobody has permission to execute, it should be safe to not execute
-    if (!(stat.mode & 0111) || !S_ISREG(stat.mode)) {
+    const int mounted = fd->place != NULL ? fd->place->flags : 0;
+    if (!(stat.mode & 0111) || !S_ISREG(stat.mode) || mounted & MS_NOEXEC_) {
         fd_close(fd);
         return _EACCES;
     }
 
-    // setuid/setgid, which no_new_privs turns off, and somebody who looks on
-    // and could not become that user
+    // setuid/setgid, which no_new_privs and nosuid turn off, and somebody who
+    // looks on and could not become that user
     becomes.euid = current->euid;
     becomes.egid = current->egid;
-    if (!current->no_new_privs && !is_watched()) {
+    if (!current->no_new_privs && !is_watched() && !(mounted & MS_NOSUID_)) {
         if (stat.mode & S_ISUID)
             becomes.euid = stat.uid;
         if ((stat.mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP))

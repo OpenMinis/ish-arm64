@@ -86,17 +86,17 @@ int attr_check(struct statbuf *stat, struct attr attr);
 // guest's made them: what may be done with them the host decides alone.
 bool fs_checks_owners(struct mount *mount);
 
+// A file system that is mounted, with what it keeps.
 struct mount {
-    const char *point;
+    const char *point;      // where it was mounted first; where it is seen: struct vfsmount
     const char *source;
     const char *info;
     int flags;
     const struct fs_ops *fs;
     unsigned refcount;
-    struct list mounts;
-    // The mount ID /proc/<pid>/mountinfo and /proc/<pid>/fdinfo/<n> show;
-    // 0 for the internal mounts that are never in the list.
-    int id;
+    unsigned places;
+    int id;                 // no other one has it, also later (fs/xattr.c)
+    bool gone;              // of the places there is none anymore: it goes with the last reference
 
     int root_fd;
     union {
@@ -104,19 +104,57 @@ struct mount {
         struct fakefs_db fakefs;
     };
 };
+
+// A place where a file system is seen: in one mount namespace (struct mnt_ns),
+// all of it or a part (mount --bind). File systems know nothing of it; a file
+// that is open knows where it was opened (fd->place).
+struct vfsmount {
+    struct list mounts;     // in ns->mounts, the longest point first
+    struct list all;
+    struct mount *mount;
+    struct mnt_ns *ns;      // NULL: taken away, but a file is open in it
+    struct vfsmount *parent;    // what it is mounted on; NULL: the root of its namespace
+    char *point;            // the path in the namespace, "" for its root
+    size_t point_len;
+    char *root;             // the path in the file system that is seen there, "" for all
+    int flags;
+    int id;                 // for /proc/<pid>/mountinfo and fdinfo
+    unsigned refcount;      // files open in it
+    bool covered;           // something is mounted over it: its path leads there
+    int copy_of;            // the id of the one it was copied from with its namespace
+    // while the lock is held
+    struct vfsmount *copy;
+    char *moved;
+};
 extern lock_t mounts_lock;
+struct mnt_ns;
+struct mnt_ns *mounts_here(void);
 
 // returns a reference, which must be released
 struct mount *mount_find(char *path);
 void mount_retain(struct mount *mount);
 void mount_release(struct mount *mount);
+struct vfsmount *vfsmount_retain(struct vfsmount *place);
+void vfsmount_release(struct vfsmount *place);
+bool vfsmount_readonly(struct vfsmount *place);
+// Makes of a path in the file system the one the caller finds it by.
+int vfsmount_getpath(struct vfsmount *place, char *path);
+// Opens a path in the file system, for the kernel: nobody is asked whether it may.
+struct fd *place_open(struct vfsmount *place, const char *path, int flags);
 
+// In two steps: the first may take its time or look up paths, the second one
+// is for who holds mounts_lock. It takes the mount over.
+struct mount *mount_make(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags);
+int mount_add(struct mount *mount);
 // must hold mounts_lock while calling these, or traversing mounts
 int do_mount(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags);
 int do_umount(const char *point);
-int mount_remove(struct mount *mount);
-extern struct list mounts;
+void umount_all(void);  // everything stops
 
+// The same root and working folder in a copy of their namespace.
+void fs_info_follow(struct fs_info *fs, struct mnt_ns *ns);
+// Both are the root of another namespace.
+int fs_info_enter(struct fs_info *fs, struct mnt_ns *ns);
 bool mount_param_flag(const char *info, const char *flag);
 
 // open flags
@@ -212,6 +250,10 @@ struct fs_ops {
 };
 
 struct mount *find_mount_and_trim_path(char *path);
+struct mount *find_mount_and_place(char *path, struct vfsmount **place);    // two references
+// For a change at path: `readonly` says that it is EROFS.
+struct mount *find_mount_to_write(char *path, bool *readonly);
+bool contains_mount_point(const char *path);
 
 // adhoc fs
 struct fd *adhoc_fd_create(const struct fd_ops *ops);
