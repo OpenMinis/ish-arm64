@@ -286,7 +286,7 @@ static void name_unlink(struct tmp_fs *fs, struct tmp_name *name) {
 }
 
 static bool has_host_file(const struct tmp_node *node) {
-    return S_ISREG(node->stat.mode) || S_ISFIFO(node->stat.mode);
+    return S_ISREG(node->stat.mode);    // (a named pipe is a name only: fs/pipenode.h)
 }
 
 static void account(struct tmp_fs *fs, off_t change) {
@@ -521,8 +521,6 @@ static struct fd *open_name(struct mount *mount, struct tmp_name *name, int flag
     struct tmp_node *node = name->node;
     char file[32];
     host_name(file, node);
-    if (S_ISFIFO(node->stat.mode) && !(flags & O_PATH_))
-        return realfs.open(mount, file, flags & ~(O_CREAT_ | O_EXCL_), 0);
     int host = -1;
     const struct fd_ops *ops = &tmpfs_fdops;
     if (S_ISREG(node->stat.mode) && !(flags & O_PATH_)) {

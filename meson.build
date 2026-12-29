@@ -1844,6 +1844,7 @@ if get_option('kernel') == 'ish'
         'fs/path.c',
         'fs/real.c',
         'fs/fake.c',
+        'fs/pipenode.c',
         'fs/netfs.c',
 
         'fs/proc.c',

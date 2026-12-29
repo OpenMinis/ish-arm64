@@ -1550,7 +1550,8 @@ static int fakefs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev
     if (bind_mount_translate_path(path, host_chk, sizeof(host_chk)) && bind_mount_is_path_too_long(host_chk))
         return _ENAMETOOLONG;
     mode_t_ real_mode = 0666;
-    if (S_ISBLK(mode) || S_ISCHR(mode) || S_ISSOCK(mode))
+    // A named pipe is only a name, too: fs/fifo.h.
+    if (S_ISBLK(mode) || S_ISCHR(mode) || S_ISSOCK(mode) || S_ISFIFO(mode))
         real_mode |= S_IFREG;
     else
         real_mode |= mode & S_IFMT;

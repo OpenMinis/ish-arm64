@@ -5,6 +5,7 @@
 #include "kernel/fs.h"
 #include "fs/fd.h"
 #include "fs/fifo.h"
+#include "fs/pipenode.h"
 #include "fs/real.h"
 #include "fs/inode.h"
 #include "fs/path.h"
@@ -276,8 +277,14 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     // The host open of a FIFO did not wait for the other side, this does.
     // (fakefs's fd ops are realfs's with its own readdir: the poll op tells
     // a host-backed descriptor, as fs/poll.c does)
-    if (S_ISFIFO(fd->type) && !path_only && fd->ops->poll == realfs_poll) {
-        err = fifo_open(fd, flags);
+    // Where it is a name only, and no FIFO of the host's, the pipe is here.
+    err = _ENOTDIR;
+    if (S_ISFIFO(fd->type) && flags & O_DIRECTORY_)
+        goto error;
+    if (S_ISFIFO(fd->type) && !path_only) {
+        struct stat host;
+        bool is_hosts = fd->ops->poll == realfs_poll && fstat(fd->real_fd, &host) == 0 && S_ISFIFO(host.st_mode);
+        err = is_hosts ? fifo_open(fd, flags) : pipe_node_open(fd, flags);
         if (err < 0)
             goto error;
     }

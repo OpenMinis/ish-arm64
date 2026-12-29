@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include "util/list.h"
 #include "kernel/fs.h"
+#include "fs/pipenode.h"
 #include "fs/inode.h"
 #include "debug.h"
 
@@ -33,6 +34,7 @@ struct inode_data *inode_get_unlocked(struct mount *mount, ino_t ino) {
         mount_retain(mount);
         inode->mount = mount;
         inode->socket_id = 0;
+        inode->pipe = NULL;
         inode->orphan_pending = false;
         cond_init(&inode->posix_unlock);
         list_init(&inode->posix_locks);
@@ -87,6 +89,7 @@ void inode_release(struct inode_data *inode) {
             inode->mount->fs->inode_orphaned(inode->mount, inode->number);
         unlock(&inodes_lock);
         mount_release(inode->mount);
+        pipe_node_free(inode->pipe);
         free(inode);
     } else {
         unlock(&inode->lock);
