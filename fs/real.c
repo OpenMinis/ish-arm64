@@ -1298,13 +1298,10 @@ static const char *flock_proxy_dir(void) {
     return flock_dir;
 }
 
-static int flock_proxy_fd(struct fd *fd) {
+static int flock_proxy_fd(struct fd *fd, uint64_t dev, uint64_t ino) {
     int have = atomic_load(&fd->flock_proxy);
     if (have != 0)
         return have - 1;
-    struct stat st;
-    if (fstat(fd->real_fd, &st) < 0)
-        return -1;
     const char *dir = flock_proxy_dir();
     if (dir[0] == '\0') {
         atomic_store(&flock_proxy_dir_broken, 1);
@@ -1313,7 +1310,7 @@ static int flock_proxy_fd(struct fd *fd) {
     }
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/%llx-%llx", dir,
-             (unsigned long long) st.st_dev, (unsigned long long) st.st_ino);
+             (unsigned long long) dev, (unsigned long long) ino);
     int pfd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (pfd < 0 && errno == ENOENT) {
         flock_proxy_dir_recreate();
@@ -1332,12 +1329,19 @@ static int flock_proxy_fd(struct fd *fd) {
 }
 
 int realfs_flock(struct fd *fd, int operation) {
+    struct stat st;
+    if (fstat(fd->real_fd, &st) < 0)
+        return errno_map();
+    return realfs_flock_as(fd, st.st_dev, st.st_ino, operation);
+}
+
+int realfs_flock_as(struct fd *fd, uint64_t dev, uint64_t ino, int operation) {
     int real_op = 0;
     if (operation & LOCK_SH_) real_op |= LOCK_SH;
     if (operation & LOCK_EX_) real_op |= LOCK_EX;
     if (operation & LOCK_UN_) real_op |= LOCK_UN;
     if (operation & LOCK_NB_) real_op |= LOCK_NB;
-    int pfd = flock_proxy_fd(fd);
+    int pfd = flock_proxy_fd(fd, dev, ino);
     if (pfd < 0 && atomic_load(&flock_proxy_dir_broken)) {
         // No usable directory for the proxies. Locking the real file risks the
         // 0xdead10cc kill this proxy exists to avoid, but a process where every

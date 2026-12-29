@@ -27,6 +27,11 @@ static const struct fs_ops *filesystems[MAX_FILESYSTEMS] = {
     &netfs,
 };
 
+dev_t_ mount_new_dev(void) {
+    static _Atomic int number = 40;
+    return dev_make(0, number++);
+}
+
 void fs_register(const struct fs_ops *fs) {
     for (unsigned i = 0; i < MAX_FILESYSTEMS; i++) {
         if (filesystems[i] == NULL) {

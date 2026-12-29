@@ -155,6 +155,8 @@ struct mount *mount_make(const struct fs_ops *fs, const char *source, const char
 int mount_add(struct mount *mount);
 // must hold mounts_lock while calling these, or traversing mounts
 int do_mount(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags);
+// What stat says is the device, for a file system that is on none.
+dev_t_ mount_new_dev(void);
 int do_umount(const char *point);
 void umount_all(void);  // everything stops
 
@@ -255,6 +257,19 @@ struct fs_ops {
     int (*getpath)(struct fd *fd, char *buf); // required
 
     int (*flock)(struct fd *fd, int operation);
+
+    // For a file system on top of this one (fs/overlay.h). Optional.
+    // An extended attribute's size, with the value in `value`. _ENODATA: there is none; _ERANGE: `size` is too small.
+    ssize_t (*getxattr)(struct mount *mount, const char *path, const char *name, void *value, size_t size);
+    // NULL as `value` takes it away.
+    int (*setxattr)(struct mount *mount, const char *path, const char *name, const void *value, size_t size);
+    // What a thread changes between GROUP_BEGIN_ and GROUP_END_ is done as a whole or not at all, also after a sudden end;
+    // GROUP_UNDO_ takes it back. Others wait meanwhile. An error of the first one: no group was begun; of the second one: it
+    // was taken back.
+    int (*group)(struct mount *mount, int step);
+#define GROUP_BEGIN_ 0
+#define GROUP_END_ 1
+#define GROUP_UNDO_ 2
 
     // If present, called when all references to an inode_data for this
     // filesystem go away.

@@ -35,6 +35,8 @@ int realfs_flock_keyed(struct fd *fd, const char *key, int operation);
 void realfs_flock_proxy_close(struct fd *fd);
 // A folder of the host's for temporary files: `wanted`, if it can be used.
 bool realfs_temporary(const char *wanted, char *buf, size_t size);
+// The same for a file that is not a host file of its own; `dev` and `ino` say which it is.
+int realfs_flock_as(struct fd *fd, uint64_t dev, uint64_t ino, int operation);
 int realfs_getpath(struct fd *fd, char *buf);
 bool realfs_eintr_retry(void);
 ssize_t realfs_read_ready(int real_fd, void *buf, size_t bufsize);

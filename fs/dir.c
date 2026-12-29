@@ -105,6 +105,7 @@ int_t sys_getdents_common(fd_t f, addr_t dirents, dword_t count,
             free(fd->dir_pending);
             fd->dir_pending = NULL;
         } else {
+            entry.type = 0;
             err = fd->ops->readdir(fd, &entry);
             if (err < 0)
                 return err;
@@ -117,7 +118,7 @@ int_t sys_getdents_common(fd_t f, addr_t dirents, dword_t count,
         char dirent_data[max_reclen];
         ino_t inode = entry.inode;
         const char *name = entry.name;
-        int type = 0;
+        int type = entry.type;
         size_t reclen = fill_dirent(dirent_data, inode, offset, name, type);
         if (printed < 20) {
             STRACE(" {inode=%d, offset=%d, name=%s, type=%d, reclen=%d}",

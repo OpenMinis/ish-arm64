@@ -227,6 +227,7 @@ int fd_setflags(struct fd *fd, int flags);
 #define NAME_MAX 255
 struct dir_entry {
     qword_t inode;
+    byte_t type;    // Linux's DT_ number, S_IFMT >> 12; 0 when the file system does not say (whoever asks sets it to that before)
     char name[NAME_MAX + 1];
 };
 
