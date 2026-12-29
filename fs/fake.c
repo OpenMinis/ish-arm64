@@ -1571,12 +1571,13 @@ static int fakefs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev
     stat.rdev = 0;
     if (S_ISBLK(mode) || S_ISCHR(mode))
         stat.rdev = dev;
-    if (path_get_inode(fs, path) == 0)
+    err = path_get_inode(fs, path) != 0 ? _EEXIST : 0;
+    if (err == 0)
         path_create(fs, path, &stat);
     db_commit(fs);
     if (!under_bind)
         path_unlock(fs, pl);
-    return 0;
+    return err;
 }
 
 /* [FIX-261119-LP-W] A meta.db row that says "folder" where the host has a

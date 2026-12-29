@@ -918,6 +918,18 @@ else
     echo "failed to build regress_inotify" >&2
     status=1
 fi
+# mkfifo() on a name that is taken fails, and so does missing/..
+echo
+echo "########## names that are taken, and missing/.. ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_names" tests/regress/regress_names.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_names 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_names"
+else
+    echo "failed to build regress_names" >&2
+    status=1
+fi
 
 # add/sub/cmp (extended register), with sp and without
 if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_ext_reg" tests/regress/regress_ext_reg.c; then

@@ -426,6 +426,9 @@ static int __path_normalize(const char *root, const char *at_path, const char *p
                     err = access_check(&stat, AC_X);
                     if (err < 0)
                         return err;
+                } else if (*p != '\0') {
+                    // "missing/.." is not where it began.
+                    return err;
                 }
             } else {
                 mount_release(mount);
