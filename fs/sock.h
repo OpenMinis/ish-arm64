@@ -98,6 +98,8 @@ struct cmsghdr_ {
 
 struct scm {
     struct list queue;
+    uint64_t serial;    // of those that were queued, no two alike
+    struct scm *next_to_free;
     // SCM_CREDENTIALS: given by the sender, or its own when either end set
     // SO_PASSCRED (then a message may carry credentials and no fds)
     bool has_cred;

@@ -49,6 +49,19 @@ static void *closes(void *arg) {
     return NULL;
 }
 
+static ssize_t send_file(int s, int f) {
+    char byte = 'x';
+    struct iovec iov = {&byte, 1};
+    union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
+    memset(&u, 0, sizeof(u));
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof(u.buf)};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &f, sizeof(int));
+    return sendmsg(s, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
 
 
 int main(void) {
@@ -123,6 +136,60 @@ int main(void) {
     pthread_join(other[0], NULL);
     pthread_join(other[1], NULL);
     check("connections closed before accept() returns", came > 0);
+
+    // one of a pair that goes to somebody else, twice
+    unlink(name.sun_path);
+    s = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    bind(s, (struct sockaddr *) &name, sizeof(name));
+    socketpair(AF_UNIX, SOCK_DGRAM, 0, pair);
+    check("one of a datagram pair connects, and again", connect(pair[0], (struct sockaddr *) &name, sizeof(name)) == 0 &&
+          connect(pair[0], (struct sockaddr *) &name, sizeof(name)) == 0);
+    char got[16] = "";
+    check("the first message is the first that was sent", send(pair[0], "hello", 5, 0) == 5 &&
+          recv(s, got, sizeof(got), 0) == 5 && memcmp(got, "hello", 5) == 0 && recv(s, got, sizeof(got), 0) == -1);
+    close(pair[0]);
+    close(pair[1]);
+    close(s);
+
+    // a descriptor for who never accepts: the sender can be ended
+    unlink(name.sun_path);
+    s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    bind(s, (struct sockaddr *) &name, sizeof(name));
+    listen(s, 4);
+    pid_t child = fork();
+    if (child == 0) {
+        int c = socket(AF_UNIX, SOCK_STREAM, 0);
+        connect(c, (struct sockaddr *) &name, sizeof(name));
+        send_file(c, 0);
+        pause();
+    }
+    usleep(400000);
+    kill(child, SIGKILL);
+    int gone = 0;
+    for (int i = 0; i < 100 && !gone; i++) {
+        gone = waitpid(child, NULL, WNOHANG) == child;
+        usleep(30000);
+    }
+    check("who sends to one that never accepts can be ended", gone);
+    close(s);
+
+    // a socket in the queue of a socket in the queue of a socket ...
+    int inner[2], outer[2], deep = 0;
+    socketpair(AF_UNIX, SOCK_STREAM, 0, inner);
+    while (deep < 20000 && socketpair(AF_UNIX, SOCK_STREAM, 0, outer) == 0) {
+        ssize_t n = send_file(outer[0], inner[0]);
+        int more = n == 1 && send_file(outer[0], inner[1]) == 1;
+        close(inner[0]);
+        close(inner[1]);
+        memcpy(inner, outer, sizeof(inner));
+        if (!more)
+            break;
+        deep++;
+    }
+    close(inner[0]);
+    close(inner[1]);
+    printf("  %d deep\n", deep);
+    check("sockets in the queues of sockets", deep > 10 && socketpair(AF_UNIX, SOCK_STREAM, 0, inner) == 0);
 
     printf("%d passed, %d failed\n", passed, failed);
     return failed != 0;

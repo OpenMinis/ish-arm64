@@ -378,9 +378,28 @@ static uint64_t unix_next_token;
 
 // Wait (peer_lock held) until accept() has paired a socket whose connect()
 // is still pending, for the few users that need the peer itself.
-static void unix_wait_for_peer(struct fd *sock) {
-    while (sock->socket.unix_peer == NULL && sock->socket.unix_connect_token != 0)
-        wait_for_ignore_signals(&sock->socket.unix_got_peer, &peer_lock, NULL);
+// The other side may never call accept(): a signal ends the wait, and so does
+// a socket that has nobody at its other end any more.
+static int unix_wait_for_peer(struct fd *sock) {
+    while (sock->socket.unix_peer == NULL && sock->socket.unix_connect_token != 0) {
+        struct timespec look = {.tv_nsec = 100000000};
+        int err = wait_for(&sock->socket.unix_got_peer, &peer_lock, &look);
+        if (err == _EINTR)
+            return err;
+        struct pollfd end = {.fd = sock->real_fd, .events = POLLIN | POLLOUT};
+        if (err == _ETIMEDOUT && poll(&end, 1, 0) > 0 && end.revents & (POLLHUP | POLLERR | POLLNVAL))
+            break;
+    }
+    return 0;
+}
+// With peer_lock held: this one is tied to no other, nor waits to be.
+static void unix_forget_peer(struct fd *sock) {
+    if (sock->socket.unix_peer != NULL)
+        sock->socket.unix_peer->socket.unix_peer = NULL;
+    sock->socket.unix_peer = NULL;
+    if (sock->socket.unix_connect_token != 0)
+        list_remove(&sock->socket.unix_pending);
+    sock->socket.unix_connect_token = 0;
 }
 
 // [T-ish-host-fd-double-close] Owns sock_fd from here on: on any failure it is
@@ -999,15 +1018,18 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
 
     if (sock->socket.domain == AF_LOCAL_) {
         fill_cred(&sock->socket.unix_cred);
-        assert(sock->socket.unix_peer == NULL);
-        // Send our token to the other end so accept() can set up the peer
-        // pointers; do not wait for it.
         lock(&peer_lock);
-        uint64_t token = ++unix_next_token;
-        ssize_t res = write(sock->real_fd, &token, sizeof(token));
-        if (res == sizeof(token)) {
-            sock->socket.unix_connect_token = token;
-            list_add_tail(&unix_pending_connects, &sock->socket.unix_pending);
+        unix_forget_peer(sock);     // a datagram socket may connect again, one of a pair, too
+        // Send our token to the other end so accept() can set up the peer
+        // pointers; do not wait for it. Nobody accepts a datagram socket: to
+        // the other end the token would be a message.
+        if (sock->socket.type != SOCK_DGRAM_) {
+            uint64_t token = ++unix_next_token;
+            ssize_t res = write(sock->real_fd, &token, sizeof(token));
+            if (res == sizeof(token)) {
+                sock->socket.unix_connect_token = token;
+                list_add_tail(&unix_pending_connects, &sock->socket.unix_pending);
+            }
         }
         unlock(&peer_lock);
     }
@@ -1954,7 +1976,11 @@ int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
         if (value_len != sizeof(*cred))
             return _EINVAL;
         lock(&peer_lock);
-        unix_wait_for_peer(sock);
+        int err = unix_wait_for_peer(sock);
+        if (err < 0) {
+            unlock(&peer_lock);
+            return err;
+        }
         if (sock->socket.domain != AF_LOCAL_ || sock->socket.unix_peer == NULL) {
             cred->pid = 0;
             cred->uid = cred->gid = -1;
@@ -2086,10 +2112,48 @@ int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     return 0;
 }
 
+// What is in it may be a socket with others in its queue, and so on: one after
+// the other, not one inside the other, which a program could make as deep as it
+// likes.
 static void scm_free(struct scm *scm) {
-    for (unsigned i = 0; i < scm->num_fds; i++)
-        fd_close(scm->fds[i]);
-    free(scm);
+    static __thread struct scm *left;
+    static __thread bool busy;
+    scm->next_to_free = left;
+    left = scm;
+    if (busy)
+        return;
+    busy = true;
+    while ((scm = left) != NULL) {
+        left = scm->next_to_free;
+        for (unsigned i = 0; i < scm->num_fds; i++)
+            fd_close(scm->fds[i]);
+        free(scm);
+    }
+    busy = false;
+}
+static uint64_t scm_serials;    // with peer_lock held
+// Takes back what could not be sent. False if it is not in the queue any more:
+// the other end took it with another message, or closed, and it is freed there.
+static bool scm_unqueue(struct fd *sock, uint64_t serial) {
+    if (serial == 0)
+        return true;    // it was in none
+    bool found = false;
+    lock(&peer_lock);
+    struct fd *peer = sock->socket.unix_peer;
+    if (peer != NULL) {
+        lock(&peer->lock);
+        struct scm *scm;
+        list_for_each_entry(&peer->socket.unix_scm, scm, queue) {
+            if (scm->serial == serial) {
+                list_remove(&scm->queue);
+                found = true;
+                break;
+            }
+        }
+        unlock(&peer->lock);
+    }
+    unlock(&peer_lock);
+    return found;
 }
 
 #define MSG_MAXIOV 1024     // Linux's UIO_MAXIOV
@@ -2223,6 +2287,7 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     msg.msg_controllen = 0;
 
     struct scm *scm = NULL;
+    uint64_t queued = 0;    // its serial, once the other end may take it
     char real_msg_control[CMSG_SPACE(sizeof(int))]; // only used if actually sending an fd
     if (sock->socket.domain == AF_LOCAL_) {
         // figure out how many file descriptors we're sending, and whether
@@ -2321,7 +2386,11 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
                 }
             }
             lock(&peer_lock);
-            unix_wait_for_peer(sock);
+            err = unix_wait_for_peer(sock);
+            if (err < 0) {
+                unlock(&peer_lock);
+                goto out_free_scm;
+            }
             struct fd *peer = sock->socket.unix_peer;
             if (peer == NULL) {
                 unlock(&peer_lock);
@@ -2337,6 +2406,7 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
                 msg.msg_controllen = 0;
             } else {
                 lock(&peer->lock);
+                queued = scm->serial = ++scm_serials;
                 list_add_tail(&peer->socket.unix_scm, &scm->queue);
                 unlock(&peer->lock);
                 unlock(&peer_lock);
@@ -2369,17 +2439,8 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     goto out_free_iov;
 
 out_free_scm:
-    if (scm != NULL) {
-        lock(&peer_lock);
-        struct fd *peer = sock->socket.unix_peer;
-        if (peer != NULL) {
-            lock(&peer->lock);
-            list_remove_safe(&scm->queue);
-            unlock(&peer->lock);
-        }
-        unlock(&peer_lock);
+    if (scm != NULL && scm_unqueue(sock, queued))
         scm_free(scm);
-    }
 out_free_iov:
     for (size_t i = 0; i < (size_t) msg.msg_iovlen; i++)
         free(msg_iov[i].iov_base);
@@ -2962,11 +3023,7 @@ static int sock_close(struct fd *fd) {
     if (fd->socket.unix_name_abstract != NULL)
         unix_abstract_release(fd->socket.unix_name_abstract);
     lock(&peer_lock);
-    struct fd *peer = fd->socket.unix_peer;
-    if (peer != NULL)
-        peer->socket.unix_peer = NULL;
-    if (fd->socket.unix_connect_token != 0)
-        list_remove(&fd->socket.unix_pending);
+    unix_forget_peer(fd);
     unlock(&peer_lock);
     if (fd->socket.domain == AF_LOCAL_) {
         lock(&fd->lock);
