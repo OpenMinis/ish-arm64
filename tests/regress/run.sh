@@ -887,6 +887,18 @@ else
     echo "failed to build regress_no_access" >&2
     status=1
 fi
+# What a thread writes while another one forks is in the parent after it.
+echo
+echo "########## fork() with threads that write ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_fork_threads" tests/regress/regress_fork_threads.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_fork_threads 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_fork_threads"
+else
+    echo "failed to build regress_fork_threads" >&2
+    status=1
+fi
 # integer vector instructions against known results
 if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_simd_int" tests/regress/regress_simd_int.c; then
     out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_simd_int 2>/dev/null; echo "rc=$?")

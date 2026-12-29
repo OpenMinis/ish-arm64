@@ -3010,9 +3010,11 @@ have_entry:
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
         }
         // if page is cow, ~~milk~~ copy it
-        if (entry->flags & P_COW) {
+        while (entry->flags & P_COW) {
             void *copy = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, 0, 0);
+            if (copy == MAP_FAILED)
+                return NULL;
 
             read_wrunlock(&mem->lock);
 #ifndef NDEBUG
@@ -3050,6 +3052,11 @@ have_entry:
             }
             write_wrunlock(&mem->lock);
             read_wrlock(&mem->lock);
+            // Without the lock for a moment: another thread may have forked, and the page is to be copied once more, or it may
+            // be gone.
+            entry = mem_pt(mem, page);
+            if (entry == NULL || (type != MEM_WRITE_PTRACE && !(entry->flags & P_WRITE)))
+                return NULL;
         }
     }
 
