@@ -718,6 +718,18 @@ else
     echo "failed to build regress_jit_hoist" >&2
     status=1
 fi
+# A call that waits goes on with the file it was given when another thread closes the number.
+echo
+echo "########## closed by another thread meanwhile ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_close_in_use" tests/regress/regress_close_in_use.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_close_in_use 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_close_in_use"
+else
+    echo "failed to build regress_close_in_use" >&2
+    status=1
+fi
 # A process above the fastmem window (a static Go binary's heap is at 2^38):
 # a guest register's window check remembered across the TLB slow path, and
 # the live-flags TLB hit test's shift (51469d54). A host fault in native code

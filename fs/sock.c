@@ -476,10 +476,13 @@ static void inode_release_if_exist(struct inode_data *inode) {
         inode_release(inode);
 }
 
+// With a reference: for FD_HELD.
 static struct fd *sock_getfd(fd_t sock_fd) {
-    struct fd *sock = f_get(sock_fd);
-    if (sock == NULL || sock->ops != &socket_fdops)
+    struct fd *sock = f_get_retained(sock_fd);
+    if (sock != NULL && sock->ops != &socket_fdops) {
+        fd_close(sock);
         return NULL;
+    }
     return sock;
 }
 
@@ -836,7 +839,7 @@ static int sockaddr_write(addr_t sockaddr_addr, void *sockaddr, uint_t buffer_le
 
 int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     STRACE("bind(%d, 0x%x, %d)", sock_fd, sockaddr_addr, sockaddr_len);
-    struct fd *sock = sock_getfd(sock_fd);
+    FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
     // netlink bind: accepted. nl_groups is remembered for the log only: no
@@ -891,7 +894,7 @@ static void fill_cred(struct ucred_ *cred) {
 
 int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     STRACE("connect(%d, 0x%x, %d)", sock_fd, sockaddr_addr, sockaddr_len);
-    struct fd *sock = sock_getfd(sock_fd);
+    FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
     // connect(AF_UNSPEC) dissolves a connected datagram socket. sockaddr_read
@@ -992,7 +995,7 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
 
 int_t sys_listen(fd_t sock_fd, int_t backlog) {
     STRACE("listen(%d, %d)", sock_fd, backlog);
-    struct fd *sock = sock_getfd(sock_fd);
+    FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
     // Linux keeps SYNs waiting when the accept queue is full; Darwin drops a
@@ -1013,7 +1016,7 @@ int_t sys_listen(fd_t sock_fd, int_t backlog) {
 
 int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
     STRACE("accept(%d, 0x%x, 0x%x)", sock_fd, sockaddr_addr, sockaddr_len_addr);
-    struct fd *sock = sock_getfd(sock_fd);
+    FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
     dword_t sockaddr_len = 0;
@@ -1144,7 +1147,7 @@ static void copy_unix_name(char *sockaddr, dword_t *sockaddr_len, struct fd *soc
 
 int_t sys_getsockname(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
     STRACE("getsockname(%d, 0x%x, 0x%x)", sock_fd, sockaddr_addr, sockaddr_len_addr);
-    struct fd *sock = sock_getfd(sock_fd);
+    FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
     dword_t sockaddr_len;
@@ -1203,7 +1206,7 @@ int_t sys_getsockname(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
 
 int_t sys_getpeername(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
     STRACE("getpeername(%d, 0x%x, 0x%x)", sock_fd, sockaddr_addr, sockaddr_len_addr);
-    struct fd *sock = sock_getfd(sock_fd);
+    FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
     dword_t sockaddr_len;
@@ -1301,7 +1304,7 @@ int_t sys_socketpair(dword_t domain, dword_t type, dword_t protocol, addr_t sock
 }
 
 int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, addr_t sockaddr_addr, dword_t sockaddr_len) {
-    struct fd *sock = sock_getfd(sock_fd);
+    FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
     int gate = sock_xnet_gate(sock, flags);
@@ -1453,7 +1456,7 @@ static int sock_wait_readable(int real_fd) {
 
 int_t sys_recvfrom(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
     STRACE("recvfrom(%d, 0x%x, %d, %d, 0x%x, 0x%x)", sock_fd, buffer_addr, len, flags, sockaddr_addr, sockaddr_len_addr);
-    struct fd *sock = sock_getfd(sock_fd);
+    FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
     int gate = sock_xnet_gate(sock, flags);
@@ -1598,7 +1601,7 @@ int_t sys_recv(fd_t sock_fd, addr_t buf, dword_t len, int_t flags) {
 
 int_t sys_shutdown(fd_t sock_fd, dword_t how) {
     STRACE("shutdown(%d, %d)", sock_fd, how);
-    struct fd *sock = sock_getfd(sock_fd);
+    FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
     int err = shutdown(sock->real_fd, how);
@@ -1690,7 +1693,7 @@ static int sock_set_ip_multicast(int real_fd, dword_t option, const char *value,
 
 int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_addr, dword_t value_len) {
     STRACE("setsockopt(%d, %d, %d, 0x%x, %d)", sock_fd, level, option, value_addr, value_len);
-    struct fd *sock = sock_getfd(sock_fd);
+    FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
     char value[value_len];
@@ -1861,7 +1864,7 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
 
 int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_addr, addr_t len_addr) {
     STRACE("getsockopt(%d, %d, %d, %#x, %#x)", sock_fd, level, option, value_addr, len_addr);
-    struct fd *sock = sock_getfd(sock_fd);
+    FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
     dword_t value_len;
@@ -2031,7 +2034,7 @@ static void scm_free(struct scm *scm) {
 int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     int err;
     STRACE("sendmsg(%d, %#x, %d)", sock_fd, msghdr_addr, flags);
-    struct fd *sock = sock_getfd(sock_fd);
+    FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
     if (fd_is_netlink_stub(sock))
@@ -2327,7 +2330,7 @@ static int sock_cmsgs_to_guest(struct msghdr *msg, addr_t control, uint_t *contr
 
 int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     STRACE("recvmsg(%d, %#x, %d)", sock_fd, msghdr_addr, flags);
-    struct fd *sock = sock_getfd(sock_fd);
+    FD_HELD sock = sock_getfd(sock_fd);
     if (sock == NULL)
         return _EBADF;
     if (fd_is_netlink_stub(sock))

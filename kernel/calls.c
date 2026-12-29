@@ -1709,7 +1709,7 @@ static inline int fast_fstat64(struct cpu_state *cpu) {
     addr_t statbuf_addr = (addr_t)cpu->regs[1];
 
     // Quick validation: fd must be valid
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL)
         return -1;  // Fall back to slow path
 
@@ -1789,7 +1789,7 @@ static inline int fast_read(struct cpu_state *cpu) {
     if (size > 4096)
         return -1;
 
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL || fd->ops != &realfs_fdops)
         return -1;
 
@@ -1826,7 +1826,7 @@ static inline int fast_write(struct cpu_state *cpu) {
     if (size > 4096)
         return -1;
 
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL || fd->ops != &realfs_fdops)
         return -1;
 

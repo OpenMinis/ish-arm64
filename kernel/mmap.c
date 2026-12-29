@@ -543,7 +543,7 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
         }
     } else {
         // fd must be valid
-        struct fd *fd = f_get_io(fd_no);
+        FD_HELD fd = f_get_io_retained(fd_no);
         if (fd == NULL)
             return _EBADF;
         if (fd->ops->mmap == NULL)

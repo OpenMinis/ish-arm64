@@ -920,7 +920,7 @@ int_t sys_timerfd_settime(fd_t f, int_t flags, addr_t new_value_addr, addr_t old
     STRACE("timerfd_settime(%d, %d, %#x, %#x)", f, flags, new_value_addr, old_value_addr);
     if (flags & ~(TIMER_ABSTIME_))
         return _EINVAL;
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     if (fd->ops != &timerfd_ops)
@@ -954,7 +954,7 @@ int_t sys_timerfd_settime(fd_t f, int_t flags, addr_t new_value_addr, addr_t old
 
 int_t sys_timerfd_gettime(fd_t f, addr_t curr_value_addr) {
     STRACE("timerfd_gettime(%d, %#x)", f, curr_value_addr);
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     if (fd->ops != &timerfd_ops)
