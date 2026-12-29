@@ -242,6 +242,9 @@ struct data {
     struct fd *fd;
     size_t file_offset;
     const char *name;
+    // Memory that somebody else keeps (a device's mmap) is given back with this, not with munmap().
+    void (*release)(void *owner);
+    void *owner;
     // Guest module id + 1 for the ARM64 JIT (asbestos/guest-arm64/jit.c), 0
     // until looked up. Not under ISH_JIT: app code sees this struct too.
     int jit_mod;
@@ -338,6 +341,8 @@ page_t pt_find_hole_for_reservation(struct mem *mem, pages_t size);
 // ownership of memory. It will be freed with:
 // munmap(memory, pages * PAGE_SIZE)
 int pt_map(struct mem *mem, page_t start, pages_t pages, void *memory, size_t offset, unsigned flags);
+// Says that what is mapped at `page` is the file of `fd`, from `offset` on. For each mapping of a file, after the fd's mmap.
+void mem_mapped_file(struct mem *mem, page_t page, struct fd *fd, size_t offset);
 // Map empty space into fake memory
 int pt_map_nothing(struct mem *mem, page_t page, pages_t pages, unsigned flags);
 // Unmap fake memory, return -1 if any part of the range isn't mapped and 0 otherwise

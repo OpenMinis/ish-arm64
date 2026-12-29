@@ -181,9 +181,7 @@ static int load_entry(exec_prg_header ph, addr_t bias, struct fd *fd) {
         if ((err = fd->ops->mmap(fd, current->mem, PAGE(addr), file_pages,
                         offset - PGOFFSET(addr), flags, MMAP_PRIVATE)) < 0)
             return err;
-        // TODO find a better place for these to avoid code duplication
-        mem_pt(current->mem, PAGE(addr))->data->fd = fd_retain(fd);
-        mem_pt(current->mem, PAGE(addr))->data->file_offset = offset - PGOFFSET(addr);
+        mem_mapped_file(current->mem, PAGE(addr), fd, offset - PGOFFSET(addr));
     }
 
     if (memsize > filesize) {

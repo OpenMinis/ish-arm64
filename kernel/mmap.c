@@ -555,11 +555,9 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
         if ((err = fd->ops->mmap(fd, current->mem, page, pages, offset, prot, flags)) < 0)
             return err;
         struct pt_entry *first = mem_pt(current->mem, page);
+        if (first != NULL)   // a lazy file mapping (realfs_mmap) set its own
+            mem_mapped_file(current->mem, page, fd, offset);
         user_expect_lost_pages();
-        if (first != NULL) {   // a lazy file mapping (realfs_mmap) set its own
-            first->data->fd = fd_retain(fd);
-            first->data->file_offset = offset;
-        }
     }
     return page << PAGE_BITS;
 }

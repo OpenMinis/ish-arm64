@@ -13,6 +13,7 @@
 
 #define DEFAULT_CHANNEL memory
 #include "debug.h"
+#include "kernel/calls.h"
 #include "kernel/errno.h"
 #include "kernel/diag.h"
 #include "kernel/signal.h"
@@ -1223,6 +1224,13 @@ int pt_map_data(struct mem *mem, page_t start, pages_t pages, struct data *data,
     return 0;
 }
 
+void mem_mapped_file(struct mem *mem, page_t page, struct fd *fd, size_t offset) {
+    struct data *data = mem_pt(mem, page)->data;
+    data->fd = fd_retain(fd);
+    data->file_offset = offset;
+    user_expect_lost_pages();
+}
+
 int pt_unmap(struct mem *mem, page_t start, pages_t pages) {
     for (page_t page = start; page < start + pages; page++)
         if (mem_pt(mem, page) == NULL)
@@ -1231,6 +1239,8 @@ int pt_unmap(struct mem *mem, page_t start, pages_t pages) {
 }
 
 static bool data_frees_host(struct data *data) {
+    if (data->release != NULL)
+        return false;
 #if ISH_SBA
     if (data->sba)
         return false;
@@ -1258,6 +1268,8 @@ static void data_free(struct data *data) {
         px_vm_forget_host(data->data, data->size);   // a VM may have it mapped
 #endif
         munmap(data->data, data->size);
+    } else if (data->release != NULL) {
+        data->release(data->owner);
     }
     if (data->fd != NULL)
         fd_close(data->fd);
