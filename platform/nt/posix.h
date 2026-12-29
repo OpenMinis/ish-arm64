@@ -980,6 +980,7 @@ typedef volatile int sig_atomic_t;
 typedef struct px_ucontext ucontext_t;
 #define AT_HWCAP 16
 #define getauxval(what) ((what) == AT_HWCAP ? px_hwcap() : 0)
+#define HWCAP_SHA512 (1 << 21)
 static inline int getloadavg(double *load, int count) { (void) load, (void) count; return -1; }
 // Nothing here knows an address's symbol.
 typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info;
