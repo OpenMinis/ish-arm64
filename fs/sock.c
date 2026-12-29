@@ -30,6 +30,7 @@
 #include "fs/xnet_internal.h"
 #include "fs/netpolicy.h"
 #include "debug.h"
+#include "util/hostfd.h"
 
 #define SOCKET_TYPE_MASK 0xf
 
@@ -330,7 +331,7 @@ static int netlink_stub_recvmsg(struct fd *sock, addr_t msghdr_addr, int flags) 
 
 static fd_t netlink_stub_socket(dword_t type, dword_t protocol) {
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) < 0)
+    if (host_socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) < 0)
         return errno_map();
     struct fd *fd = adhoc_fd_create(&socket_fdops);
     if (fd == NULL) {
@@ -457,15 +458,15 @@ int_t sys_socket(dword_t domain, dword_t type, dword_t protocol) {
     // no reply. A raw one then, or the refusal that has ping ask for the other.
     if ((type & SOCKET_TYPE_MASK) == SOCK_RAW_ && domain == AF_INET_ && protocol == IPPROTO_ICMP &&
             !xnet_icmp_possible()) {
-        int raw = socket(AF_INET, SOCK_RAW, protocol);
+        int raw = host_socket(AF_INET, SOCK_RAW, protocol);
         return raw < 0 ? errno_map() : sock_fd_create(raw, domain, type, protocol);
     }
 #endif
-    int sock = socket(real_domain, real_type, protocol);
+    int sock = host_socket(real_domain, real_type, protocol);
     if (sock < 0 && domain == AF_INET_ && protocol == IPPROTO_ICMP && xnet_icmp_possible()) {
         // This host lets nobody have one (Linux's ping_group_range), but ping
         // may go through the entry, which needs only UDP (fs/xnet.h).
-        sock = socket(AF_INET, SOCK_DGRAM, 0);
+        sock = host_socket(AF_INET, SOCK_DGRAM, 0);
         if (sock < 0)
             return errno_map();
         fd_t f = sock_fd_create(sock, domain, type, protocol);
@@ -1111,7 +1112,7 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
     do {
         sockrestart_begin_listen_wait(sock);
         errno = 0;
-        client = accept(sock->real_fd,
+        client = host_accept(sock->real_fd,
                 sockaddr_addr != 0 ? (void *) sockaddr : NULL,
                 sockaddr_addr != 0 ? &sockaddr_len : NULL);
         sockrestart_end_listen_wait(sock);
@@ -1344,7 +1345,7 @@ int_t sys_socketpair(dword_t domain, dword_t type, dword_t protocol, addr_t sock
         return _EINVAL;
 
     int sockets[2];
-    int err = socketpair(real_domain, real_type, protocol, sockets);
+    int err = host_socketpair(real_domain, real_type, protocol, sockets);
     if (err < 0)
         return errno_map();
 
@@ -2383,7 +2384,7 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
             // send one (1) real fd and put the rest in a struct scm
             static int real_fd = -1;
             if (real_fd == -1) {
-                real_fd = open(".", O_RDONLY);
+                real_fd = open(".", O_RDONLY | O_CLOEXEC);
                 if (real_fd < 0)
                     ERRNO_DIE("no");
             }
@@ -3220,7 +3221,7 @@ static int sock_ifreq(int cmd, struct ifreq_ *req) {
             if (cmd == SIOCGIFMTU_) {
                 struct ifreq ifr = {0};
                 snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", name);
-                int probe = socket(AF_INET, SOCK_DGRAM, 0);
+                int probe = host_socket(AF_INET, SOCK_DGRAM, 0);
                 if (probe >= 0 && ioctl(probe, SIOCGIFMTU, &ifr) == 0) {
                     req->ivalue = ifr.ifr_mtu;
                     err = 0;

@@ -3226,7 +3226,7 @@ __attribute__((constructor)) static void get_real_page_size() {
 }
 
 void mem_coredump(struct mem *mem, const char *file) {
-    int fd = open(file, O_CREAT | O_RDWR | O_TRUNC, 0666);
+    int fd = open(file, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0666);
     if (fd < 0) {
         perror("open");
         return;

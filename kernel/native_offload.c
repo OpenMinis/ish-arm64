@@ -39,6 +39,7 @@
 #include "kernel/fs.h"
 #include "fs/fd.h"
 #include "fs/fake-db.h"
+#include "util/hostfd.h"
 #ifdef ISH_INTERNAL
 #include "fs/fake.h"
 #else
@@ -709,12 +710,12 @@ static int exec_handler(native_handler_func handler, const char *guest_file,
     if (guest_stdin && guest_stdin->real_fd >= 0)
         handler_stdin = guest_stdin->real_fd;
 
-    if (guest_stdout && pipe(stdout_pipe) == 0)
+    if (guest_stdout && host_pipe(stdout_pipe) == 0)
         handler_stdout = stdout_pipe[1];
     else
         stdout_pipe[0] = stdout_pipe[1] = -1;
 
-    if (guest_stderr && pipe(stderr_pipe) == 0)
+    if (guest_stderr && host_pipe(stderr_pipe) == 0)
         handler_stderr = stderr_pipe[1];
     else
         stderr_pipe[0] = stderr_pipe[1] = -1;
@@ -810,8 +811,8 @@ static int exec_posix_spawn(const char *native_path, const char *guest_file,
     int stdout_pipe[2] = {-1, -1}, stderr_pipe[2] = {-1, -1};
     int stdout_dest = stdout_fd, stderr_dest = stderr_fd;
 
-    if (stdout_fd >= 0 && pipe(stdout_pipe) == 0) {} else stdout_pipe[0] = stdout_pipe[1] = -1;
-    if (stderr_fd >= 0 && pipe(stderr_pipe) == 0) {} else stderr_pipe[0] = stderr_pipe[1] = -1;
+    if (stdout_fd >= 0 && host_pipe(stdout_pipe) == 0) {} else stdout_pipe[0] = stdout_pipe[1] = -1;
+    if (stderr_fd >= 0 && host_pipe(stderr_pipe) == 0) {} else stderr_pipe[0] = stderr_pipe[1] = -1;
 
     // posix_spawn setup
     posix_spawn_file_actions_t actions;

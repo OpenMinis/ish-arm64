@@ -41,6 +41,7 @@
 #include "fs/fake.h"
 #include "fs/tty.h"
 #include "util/fchdir.h"
+#include "util/hostfd.h"
 #include "util/strl.h"
 
 static int getpath(int fd, char *buf) {
@@ -128,7 +129,7 @@ static dev_t_ realfs_devnum_for_path(const char *path) {
 }
 
 struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mode) {
-    int real_flags = open_flags_real_from_fake(flags);
+    int real_flags = open_flags_real_from_fake(flags) | O_CLOEXEC;
     // A FIFO node must not make the open wait for its other side:
     // generic_openat does that (fifo_open), as Linux does and with every
     // open counted. Nothing else notices O_NONBLOCK on an open
@@ -147,7 +148,7 @@ struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mod
     // there for as long as it takes, the open goes through; fifo_open then
     // waits for a real one.
     if (fd_no < 0 && errno == ENXIO && nonblock_extra) {
-        int reader = openat(mount->root_fd, fix_path(path), O_RDONLY | O_NONBLOCK);
+        int reader = openat(mount->root_fd, fix_path(path), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (reader >= 0) {
             fd_no = openat(mount->root_fd, fix_path(path), real_flags, mode);
             int err = errno;
@@ -375,7 +376,7 @@ ssize_t realfs_pwrite(struct fd *fd, const void *buf, size_t bufsize, off_t off)
 
 void realfs_opendir(struct fd *fd) {
     if (fd->dir == NULL) {
-        int dirfd = dup(fd->real_fd);
+        int dirfd = host_dup(fd->real_fd);
         if (dirfd < 0) return;
         fd->dir = fdopendir(dirfd);
         if (fd->dir == NULL) {
@@ -869,11 +870,11 @@ static int realfs_mknod_socket(struct mount *mount, const char *path, mode_t_ mo
             return _ENAMETOOLONG;
         memcpy(dir, rel, dir_len);
         dir[dir_len] = '\0';
-        dir_fd = openat(mount->root_fd, dir_len ? dir : ".", O_RDONLY | O_DIRECTORY);
+        dir_fd = openat(mount->root_fd, dir_len ? dir : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (dir_fd < 0)
             return errno_map();
     }
-    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    int sock = host_socket(AF_UNIX, SOCK_STREAM, 0);
     int err = 0;
     if (sock < 0) {
         err = errno_map();
@@ -903,7 +904,7 @@ int realfs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev_t_ UNU
         err = mkfifo(fix_path(path), mode & ~S_IFMT);
         unlock_fchdir();
     } else if (S_ISREG(mode)) {
-        err = openat(mount->root_fd, fix_path(path), O_CREAT|O_EXCL|O_RDONLY, mode & ~S_IFMT);
+        err = openat(mount->root_fd, fix_path(path), O_CREAT|O_EXCL|O_RDONLY|O_CLOEXEC, mode & ~S_IFMT);
         if (err >= 0)
             err = close(err);
     } else {
@@ -915,7 +916,7 @@ int realfs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev_t_ UNU
 }
 
 int realfs_truncate(struct mount *mount, const char *path, off_t_ size) {
-    int fd = openat(mount->root_fd, fix_path(path), O_RDWR);
+    int fd = openat(mount->root_fd, fix_path(path), O_RDWR | O_CLOEXEC);
     if (fd < 0)
         return errno_map();
     int err = 0;
@@ -1219,7 +1220,7 @@ int realfs_mount(struct mount *mount) {
     free((void *) mount->source);
     mount->source = source_realpath;
 
-    mount->root_fd = open(mount->source, O_DIRECTORY);
+    mount->root_fd = open(mount->source, O_DIRECTORY | O_CLOEXEC);
     if (mount->root_fd < 0)
         return errno_map();
     return 0;

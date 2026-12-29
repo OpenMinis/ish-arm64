@@ -6,6 +6,7 @@
 #include "fs/sock.h"
 #include "kernel/task.h"
 #include "util/list.h"
+#include "util/hostfd.h"
 extern const struct fd_ops socket_fdops;
 
 static lock_t sockrestart_lock = LOCK_INITIALIZER;
@@ -130,7 +131,7 @@ void sockrestart_on_resume() {
     struct saved_socket *saved, *tmp;
     list_for_each_entry_safe(&saved_sockets, saved, tmp, saved) {
         list_remove(&saved->saved);
-        int new_sock = socket(saved->name_addr.sa_family, saved->type, saved->proto);
+        int new_sock = host_socket(saved->name_addr.sa_family, saved->type, saved->proto);
         if (new_sock < 0) {
             printk("restarting socket(%d, %d, %d) failed: %s\n",
                     saved->name_addr.sa_family, saved->type, saved->proto, strerror(errno));
@@ -140,7 +141,7 @@ void sockrestart_on_resume() {
             printk("rebinding socket failed: %s\n", strerror(errno));
             goto thank_u_next;
         }
-        dup2(new_sock, saved->sock->real_fd);
+        host_dup2(new_sock, saved->sock->real_fd);
 
 thank_u_next:
         fd_close(saved->sock);

@@ -482,6 +482,24 @@ else
     echo "failed to build or stage regress_signal_pushcall" >&2
     status=1
 fi
+# What a program would get that an embedding app starts: nothing of the emulator's.
+echo
+echo "########## host descriptors are close-on-exec ##########"
+fds_dir=$(mktemp -d)
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_host_cloexec" tests/regress/regress_host_cloexec.c &&
+        cc -O1 -o "$fds_dir/host_open_fds" tests/regress/host_open_fds.c; then
+    "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_host_cloexec 5 > "$fds_dir/said" 2>/dev/null & fds_pid=$!
+    for _ in $(seq 100); do grep -q open "$fds_dir/said" && break; sleep 0.1; done
+    # 666 is the command line's own, for its log.
+    grep -q open "$fds_dir/said" && "$fds_dir/host_open_fds" "$fds_pid" 666 || { echo "FAIL: see above"; status=1; }
+    wait "$fds_pid"
+    rm -f "$GUEST_ROOT/tmp/regress_host_cloexec"
+else
+    echo "failed to build regress_host_cloexec" >&2
+    status=1
+fi
+rm -rf "$fds_dir"
+
 rm -f "$push_bin"
 
 # UDP multicast over the loopback: joining and leaving groups, IP_PKTINFO

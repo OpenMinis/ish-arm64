@@ -2,6 +2,7 @@
 // says so) read-write. See fs/netfs.h for the contract; the design is
 // docs/internal/network-mount-design.md §3-A in the Minis app repository.
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -583,6 +584,7 @@ static int stage_create(void) {
     int fd = mkstemp(tmpl);
     if (fd < 0)
         return errno_map();
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
     unlink(tmpl);
     return fd;
 }

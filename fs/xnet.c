@@ -45,6 +45,7 @@
 #include "fs/xnet.h"
 #include "fs/xnet_internal.h"
 #include "util/sync.h"
+#include "util/hostfd.h"
 #include "debug.h"
 
 #define XNET_SUPPORTED 1
@@ -571,7 +572,7 @@ static int xfer(int s, void *buf, size_t len, bool sending, long deadline,
 static int entry_open(int domain, uint16_t port, const char *user, const char *pass,
         const char **stage) {
     *stage = "socket";
-    int s = socket(domain, SOCK_STREAM, 0);
+    int s = host_socket(domain, SOCK_STREAM, 0);
     if (s < 0)
         return -1;
 #ifdef SO_NOSIGPIPE
@@ -691,7 +692,7 @@ static const struct { int level, name; } carried_options[] = {
 };
 
 static void carry_options(int from, int to, int domain) {
-    int fresh = socket(domain, SOCK_STREAM, 0);
+    int fresh = host_socket(domain, SOCK_STREAM, 0);
     if (fresh < 0)
         return;
     for (size_t i = 0; i < sizeof(carried_options) / sizeof(carried_options[0]); i++) {
@@ -719,11 +720,8 @@ static void swap_in(struct xnet_conn *c, struct fd *fd) {
     int s = c->side_fd;
     c->side_fd = -1;
     carry_options(fd->real_fd, s, c->domain);
-    int fd_flags = fcntl(fd->real_fd, F_GETFD);
-    if (dup2(s, fd->real_fd) < 0)
+    if (host_dup2(s, fd->real_fd) < 0)
         printk("[Net][Xparent] x%x dup2 failed: %d\n", c->id, errno);
-    if (fd_flags > 0)
-        fcntl(fd->real_fd, F_SETFD, fd_flags);
     close(s);
 }
 
@@ -1450,14 +1448,11 @@ int xnet_connect(struct fd *sock, const struct sockaddr *addr, socklen_t len) {
 // connect() after the failure was reported. Linux allows that; the host
 // socket, shut down, would refuse it.
 static void reset_socket(struct fd *sock, struct xnet_conn *c) {
-    int fresh = socket(c->domain, SOCK_STREAM, 0);
+    int fresh = host_socket(c->domain, SOCK_STREAM, 0);
     if (fresh < 0)
         return;
     carry_options(sock->real_fd, fresh, c->domain);
-    int fd_flags = fcntl(sock->real_fd, F_GETFD);
-    dup2(fresh, sock->real_fd);
-    if (fd_flags > 0)
-        fcntl(sock->real_fd, F_SETFD, fd_flags);
+    host_dup2(fresh, sock->real_fd);
     close(fresh);
     poll_refresh_real_fd(sock);
 }
@@ -1734,7 +1729,7 @@ static bool is_icmp(const struct fd *sock) {
 static int icmp_socket(struct fd *sock, struct xnet_udp *u, bool relay) {
     if (u->icmp == relay)
         return 0;
-    int s = socket(AF_INET, SOCK_DGRAM, relay ? 0 : IPPROTO_ICMP);
+    int s = host_socket(AF_INET, SOCK_DGRAM, relay ? 0 : IPPROTO_ICMP);
     if (s < 0)
         return -1;
 #if defined(__APPLE__) || defined(_WIN32)
@@ -1758,7 +1753,7 @@ static int icmp_socket(struct fd *sock, struct xnet_udp *u, bool relay) {
     int flags = fcntl(sock->real_fd, F_GETFL), fd_flags = fcntl(sock->real_fd, F_GETFD);
     if (flags >= 0)
         fcntl(s, F_SETFL, flags);
-    int res = dup2(s, sock->real_fd);
+    int res = host_dup2(s, sock->real_fd);
     int saved = errno;
     close(s);
     if (res < 0) {
@@ -1925,7 +1920,6 @@ static int assoc_open(struct xnet_udp *u, int real_fd, int kind, const char **st
     wipe(pass, sizeof(pass));
     if (s < 0)
         return -1;
-    fcntl(s, F_SETFD, FD_CLOEXEC);
 
     // UDP ASSOCIATE, declaring where the datagrams come from: the guest
     // socket's port on the loopback (the entry takes no others).

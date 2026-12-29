@@ -740,7 +740,7 @@ static struct fd *fakefs_open_(struct mount *mount, const char *path, int flags,
          * the guest's mode, so the host file's own bits are the mode: create
          * it with what the guest asked for (already umasked). Static bind
          * mounts keep 0666, their mode lives in meta.db. */
-        int fd_no = open(host_abs, real_flags, via_hook ? (mode & 07777) : 0666);
+        int fd_no = open(host_abs, real_flags | O_CLOEXEC, via_hook ? (mode & 07777) : 0666);
         if (fd_no < 0) {
             return ERR_PTR(errno_map());
         }
@@ -1509,7 +1509,7 @@ static int fakefs_symlink(struct mount *mount, const char *target, const char *l
     if (!link_bind)
         pl = path_lock(link);
     // create a file containing the target
-    int fd = openat(mount->root_fd, fix_path(link), O_WRONLY | O_CREAT | O_EXCL, 0666);
+    int fd = openat(mount->root_fd, fix_path(link), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
     if (fd < 0) {
         int err = errno_map();
         if (!link_bind)
@@ -2030,7 +2030,7 @@ static int fakefs_mkdir(struct mount *mount, const char *path, mode_t_ mode) {
 
 static ssize_t file_readlink(struct mount *mount, const char *path, char *buf, size_t bufsize) {
     // broken symlinks can't be included in an iOS app or else Xcode craps out
-    int fd = openat(mount->root_fd, fix_path(path), O_RDONLY);
+    int fd = openat(mount->root_fd, fix_path(path), O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return errno_map();
     int err = read(fd, buf, bufsize);
@@ -2235,7 +2235,7 @@ static int create_relative_symlink(int root_fd, const char *host_link,
 /* Recursively remove a directory tree relative to dir_fd.
  * Handles non-empty directories that unlinkat(AT_REMOVEDIR) can't delete. */
 static void remove_tree_at(int dir_fd, const char *path) {
-    int fd = openat(dir_fd, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    int fd = openat(dir_fd, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         /* Not a directory or doesn't exist — try plain unlink */
         unlinkat(dir_fd, path, 0);

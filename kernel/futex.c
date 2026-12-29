@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include "kernel/calls.h"
+#include "util/hostfd.h"
 
 #define FUTEX_WAIT_ 0
 #define FUTEX_WAKE_ 1
@@ -278,7 +279,7 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
         px_wake_clear(current->futex_wake);
 #else
         if (current->futex_pipe[0] == -1) {
-            if (pipe(current->futex_pipe) < 0) {
+            if (host_pipe(current->futex_pipe) < 0) {
                 atomic_fetch_sub_explicit(&futex_waiters[futex->bucket], 1, memory_order_seq_cst);
                 futex_put(futex);
                 return _ENOMEM;

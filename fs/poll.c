@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include "misc.h"
 #include "util/list.h"
+#include "util/hostfd.h"
 #include "kernel/errno.h"
 #include "kernel/fs.h"
 #include "fs/fd.h"
@@ -83,7 +84,7 @@ static int notify_pipe_get(int p[2]) {
         return 0;
     }
     pthread_mutex_unlock(&notify_pool_lock);
-    if (pipe(p) < 0)
+    if (host_pipe(p) < 0)
         return -1;
     fcntl(p[0], F_SETFL, O_NONBLOCK);
     fcntl(p[1], F_SETFL, O_NONBLOCK);
@@ -1024,7 +1025,7 @@ void poll_destroy(struct poll *poll) {
 #if HAVE_EPOLL
 
 static int real_poll_init(struct real_poll *real) {
-    real->fd = epoll_create1(0);
+    real->fd = epoll_create1(EPOLL_CLOEXEC);
     if (real->fd < 0)
         return -1;
     return 0;
