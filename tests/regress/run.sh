@@ -1428,6 +1428,19 @@ else
     status=1
 fi
 
+# The network by namespace.
+echo
+echo "########## the network by namespace ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_net_ns" tests/regress/regress_net_ns.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_net_ns 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_net_ns"
+else
+    echo "failed to build regress_net_ns" >&2
+    status=1
+fi
+
 echo
 if [ "$status" = "0" ]; then
     echo "regress: all cases passed"

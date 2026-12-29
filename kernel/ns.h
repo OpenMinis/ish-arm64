@@ -7,11 +7,12 @@
 #include <stdbool.h>
 #include "misc.h"
 #include "util/list.h"
+#include "util/sync.h"
 
 struct fd;
 struct task;
 
-enum { NS_UTS, NS_IPC, NS_MNT, NS_PID, NS_COUNT };
+enum { NS_UTS, NS_IPC, NS_MNT, NS_PID, NS_NET, NS_COUNT };
 
 // Every namespace begins with this.
 struct ns {
@@ -102,6 +103,8 @@ struct task *pid_ns_init_of(struct task *task);
 bool pid_ns_is_init(struct task *task);
 // The end of number 1: all others end, before it does. pids_lock goes meanwhile.
 void pid_ns_end(void);
+// fs/netns.c
+extern const struct ns_type net_ns_type;
 // kernel/shm.c
 extern const struct ns_type ipc_ns_type;
 

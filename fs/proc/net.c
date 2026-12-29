@@ -9,6 +9,7 @@
 #include "fs/proc.h"
 #include "fs/netlink.h"
 #include "fs/sock.h"
+#include "fs/netns.h"
 #include "kernel/task.h"
 
 // /proc/net/dev - one line per interface the host has, with the host's own
@@ -253,7 +254,7 @@ static void net_sockets(net_sock_fn fn, void *arg) {
         lock(&files->lock);
         for (unsigned i = 0; i < files->size; i++) {
             struct fd *fd = files->files[i];
-            if (fd == NULL || fd->ops != &socket_fdops)
+            if (fd == NULL || fd->ops != &socket_fdops || (fd->socket.net != NULL && &fd->socket.net->ns != ns_current(NS_NET)))
                 continue;
             size_t k = 0;
             while (k < n_done && done[k] != fd)
@@ -277,7 +278,12 @@ static void net_sockets(net_sock_fn fn, void *arg) {
                 socklen_t len = sizeof(on);
                 if (getsockopt(fd->real_fd, SOL_SOCKET, SO_ACCEPTCONN, &on, &len) == 0 && on)
                     s.listening = true;
-                if (s.domain == AF_INET_ || s.domain == AF_INET6_) {
+                if (netns_apart(fd)) {
+                    netns_getsockname(fd, &s.local, &s.local_len);
+                    s.connected = netns_getpeername(fd, &s.remote, &s.remote_len) == 0;
+                    if (!s.connected)
+                        s.remote_len = 0;
+                } else if (s.domain == AF_INET_ || s.domain == AF_INET6_) {
                     s.local_len = sizeof(s.local);
                     if (getsockname(fd->real_fd, (struct sockaddr *) &s.local, &s.local_len) < 0)
                         s.local_len = 0;

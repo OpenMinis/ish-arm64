@@ -101,6 +101,7 @@ reintroduces one of them fails here instead of in a user's shell.
 | Namespaces | `clone()`, `unshare()` and `setns()` with `CLONE_NEWUTS` and `CLONE_NEWIPC`, and the files in `/proc/<pid>/ns`: there were none, and a host name could not be set. | `regress_namespaces.c` |
 | Mounts by namespace | `CLONE_NEWNS`; `mount()` with `MS_BIND`, `MS_REC`, `MS_MOVE` and `MS_REMOUNT`; `umount2()` of what is in use; `pivot_root()`: there was one list of mounts for all, a read-only one could be written, and `umount()` was for everybody. | `regress_mount_ns.c` |
 | Processes by namespace | `CLONE_NEWPID`: numbers of their own in every call and in `/proc`, number 1 that gets the orphans, and whose end is that of all. | `regress_pid_ns.c` |
+| The network by namespace | `CLONE_NEWNET`: a loopback of its own and nothing else, down until `ip link set lo up`; ports and abstract names that others do not see. | `regress_net_ns.c` |
 
 ## Running
 

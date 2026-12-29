@@ -1850,6 +1850,7 @@ if get_option('kernel') == 'ish'
 
         'fs/adhoc.c',
         'fs/sock.c',
+        'fs/netns.c',
         'fs/netlink.c',
         'fs/xnet.c',
         'fs/netpolicy.c',

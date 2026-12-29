@@ -30,6 +30,7 @@
 #include "fs/netlink.h"
 #include "fs/xnet_internal.h"
 #include "fs/netpolicy.h"
+#include "fs/netns.h"
 #include "debug.h"
 #include "util/hostfd.h"
 
@@ -434,6 +435,7 @@ static struct fd *sock_fd_new(int sock_fd, int domain, int type, int protocol) {
         cond_init(&fd->socket.unix_got_peer);
         list_init(&fd->socket.unix_scm);
     }
+    netns_created(fd);
     return fd;
 }
 static fd_t sock_fd_create(int sock_fd, int domain, int type, int protocol) {
@@ -525,6 +527,8 @@ static struct fd *sock_getfd(fd_t sock_fd) {
 // socket while the switch is on, or one that already sent through the
 // entry's relay. Otherwise one flag load and the socket's own host calls.
 static inline bool sock_xudp_send(struct fd *sock) {
+    if (netns_apart(sock))
+        return false;
     if ((sock->socket.type != SOCK_DGRAM_ &&
             !(sock->socket.type == SOCK_RAW_ && sock->socket.protocol == IPPROTO_ICMP)) ||
             (sock->socket.domain != AF_INET_ && sock->socket.domain != AF_INET6_))
@@ -534,8 +538,42 @@ static inline bool sock_xudp_send(struct fd *sock) {
              __atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL);
 }
 
+// Datagrams in a network of its own (fs/netns.h): only from who is in there,
+// with the address they have there. msg_name may be absent.
+static ssize_t sock_apart_recvmsg(struct fd *sock, struct msghdr *msg, int flags) {
+    void *name = msg->msg_name;
+    const socklen_t room = name != NULL ? msg->msg_namelen : 0;
+    const size_t control = msg->msg_controllen;
+    for (;;) {
+        struct sockaddr_storage from;
+        msg->msg_name = &from;
+        msg->msg_namelen = sizeof(from);
+        msg->msg_controllen = control;
+        ssize_t res = recvmsg(sock->real_fd, msg, flags);
+        socklen_t len = msg->msg_namelen;
+        msg->msg_name = name;
+        msg->msg_namelen = room;
+        if (res < 0) {
+            msg->msg_controllen = control;      // the caller waits, and asks again
+            return res;
+        }
+        if (len > 0 && !netns_from(sock, &from, &len)) {
+            char byte;
+            if (flags & MSG_PEEK)               // it is still there
+                recv(sock->real_fd, &byte, 1, MSG_DONTWAIT);
+            continue;
+        }
+        if (name != NULL)
+            memcpy(name, &from, room < len ? room : len);
+        msg->msg_namelen = len;
+        return res;
+    }
+}
+
 // Receiving goes through fs/xnet.c only once the socket has used the relay.
 static ssize_t sock_host_recvmsg(struct fd *sock, struct msghdr *msg, int flags) {
+    if (sock->socket.type != SOCK_STREAM_ && netns_apart(sock))
+        return sock_apart_recvmsg(sock, msg, flags);
     if (__atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
         ssize_t res;
         if (xnet_udp_recvmsg(sock, msg, flags, &res))
@@ -579,6 +617,15 @@ static ssize_t unix_host_recv(struct fd *sock, void *buf, size_t len, int flags,
 
 static ssize_t sock_host_recvfrom(struct fd *sock, void *buf, size_t len, int flags,
         void *addr, socklen_t *addr_len) {
+    if (sock->socket.type != SOCK_STREAM_ && netns_apart(sock)) {
+        struct iovec iov = {buf, len};
+        struct msghdr msg = {.msg_name = addr, .msg_namelen = addr_len != NULL ? *addr_len : 0,
+                .msg_iov = &iov, .msg_iovlen = 1};
+        ssize_t res = sock_apart_recvmsg(sock, &msg, flags);
+        if (res >= 0 && addr_len != NULL)
+            *addr_len = msg.msg_namelen;
+        return res;
+    }
     if (__atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
         struct iovec iov = {buf, len};
         struct msghdr msg = {.msg_name = addr, .msg_namelen = addr_len != NULL ? *addr_len : 0,
@@ -746,6 +793,7 @@ struct unix_abstract {
     unsigned refcount;
     uint32_t hash;
     uint32_t socket_id;
+    struct net_ns *net;     // whose name it is; the sockets that have it keep that
     struct list links;
 };
 #define ABSTRACT_HASH_SIZE 1024
@@ -761,7 +809,7 @@ static int unix_abstract_get(const char *name, struct fd *bind_fd, uint32_t *soc
     if (list_null(bucket))
         list_init(bucket);
     list_for_each_entry(bucket, sock_tmp, links) {
-        if (sock_tmp->hash == hash) {
+        if (sock_tmp->hash == hash && sock_tmp->net == (struct net_ns *) ns_current(NS_NET)) {
             sock = sock_tmp;
             break;
         }
@@ -781,6 +829,7 @@ static int unix_abstract_get(const char *name, struct fd *bind_fd, uint32_t *soc
         sock->refcount = 0;
         sock->hash = hash;
         sock->socket_id = unix_socket_next_id();
+        sock->net = (struct net_ns *) ns_current(NS_NET);
         list_add(bucket, &sock->links);
     }
 
@@ -955,6 +1004,9 @@ int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     if (err < 0)
         return err;
 
+    if (netns_apart(sock))
+        return netns_bind(sock, &sockaddr);
+
     err = bind(sock->real_fd, (void *) &sockaddr, sockaddr_len);
     if (err < 0) {
         // sockaddr_read_bind() already stashed the freshly-retained inode (and/or
@@ -1012,6 +1064,14 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     if (err < 0)
         return err;
 
+    const bool apart = netns_apart(sock);
+    if (apart) {
+        err = netns_to(sock, &sockaddr, &sockaddr_len, true);
+        if (err < 0)
+            return err;
+        goto direct;
+    }
+
     // Transparent forwarding (fs/xnet.h). Off by default; then this is one
     // load of a flag and one of a NULL pointer.
     if (sock_xnet(sock)) {
@@ -1033,6 +1093,7 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
             return err;
     }
 
+direct:
     err = connect(sock->real_fd, (void *) &sockaddr, sockaddr_len);
     if (err < 0) {
         int ce = errno;
@@ -1128,13 +1189,16 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
 
     sockaddr_buf sockaddr = {};
     int client;
+    const bool apart = netns_apart(sock);
+    const bool wants_name = sockaddr_addr != 0 || apart;
+accept_next:
     sockaddr_len = sizeof(sockaddr);
     do {
         sockrestart_begin_listen_wait(sock);
         errno = 0;
         client = host_accept(sock->real_fd,
-                sockaddr_addr != 0 ? (void *) sockaddr : NULL,
-                sockaddr_addr != 0 ? &sockaddr_len : NULL);
+                wants_name ? (void *) sockaddr : NULL,
+                wants_name ? &sockaddr_len : NULL);
         sockrestart_end_listen_wait(sock);
     } while (sockrestart_should_restart_listen_wait() && errno == EINTR);
     if (client < 0)
@@ -1145,6 +1209,15 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
     int client_flags = fcntl(client, F_GETFL);
     if (client_flags >= 0 && (client_flags & O_NONBLOCK))
         fcntl(client, F_SETFL, client_flags & ~O_NONBLOCK);
+    if (apart && !netns_from(sock, sockaddr, &sockaddr_len)) {
+        // another program of the host's that tried this port
+        struct linger reset = {.l_onoff = 1, .l_linger = 0};
+        setsockopt(client, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
+        close(client);
+        goto accept_next;
+    }
+    sockaddr_buf peer;
+    memcpy(peer, sockaddr, sizeof(peer));
 
     if (sockaddr_addr != 0) {
         // [T-ish-host-fd-double-close] Neither failure may leak the accepted
@@ -1163,6 +1236,7 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
             sock->socket.domain, sock->socket.type, sock->socket.protocol);
     if (made == NULL)
         return _ENOMEM;
+    netns_accepted(made, sock, peer);
     // held: once it has a number, another thread may close it
     FD_HELD client_fd = fd_retain(made);
     fd_t client_f = f_install(made, 0);
@@ -1300,8 +1374,10 @@ int_t sys_getsockname(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
             return sock_xnet_write_addr(sockaddr_addr, sockaddr_len_addr, room, &xaddr, xlen);
     }
 
-    int res = getsockname(sock->real_fd, (void *) sockaddr, &sockaddr_len);
-    if (res < 0)
+    int res = 0;
+    if (netns_apart(sock))
+        netns_getsockname(sock, sockaddr, &sockaddr_len);
+    else if ((res = getsockname(sock->real_fd, (void *) sockaddr, &sockaddr_len)) < 0)
         return errno_map();
 
     err = sockaddr_write(sockaddr_addr, sockaddr, room, &sockaddr_len);
@@ -1343,9 +1419,14 @@ int_t sys_getpeername(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
 
     sockaddr_buf sockaddr = {};
     dword_t sockaddr_len = sizeof(sockaddr);
-    int res = getpeername(sock->real_fd, (void *) sockaddr, &sockaddr_len);
-    if (res < 0)
+    int res = 0;
+    if (netns_apart(sock)) {
+        err = netns_getpeername(sock, sockaddr, &sockaddr_len);
+        if (err < 0)
+            return err;
+    } else if ((res = getpeername(sock->real_fd, (void *) sockaddr, &sockaddr_len)) < 0) {
         return errno_map();
+    }
 
     err = sockaddr_write(sockaddr_addr, sockaddr, room, &sockaddr_len);
     if (err < 0)
@@ -1462,6 +1543,8 @@ int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, a
         if (err < 0)
             goto error;
         err = sock_policy(sock, ISH_NETPOL_OP_SEND, &sockaddr);
+        if (err >= 0 && netns_apart(sock))
+            err = netns_to(sock, &sockaddr, &sockaddr_len, false);
         if (err < 0)
             goto error;
     }
@@ -1896,6 +1979,14 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     // ICMP6_FILTER can only be set on real SOCK_RAW
     if (level == IPPROTO_ICMPV6 && option == ICMP6_FILTER_)
         return 0;
+    if (level == IPPROTO_IPV6 && option == IPV6_V6ONLY_ && netns_apart(sock)) {
+        int on;
+        if (value_len < sizeof(on))
+            return _EINVAL;
+        memcpy(&on, value, sizeof(on));
+        sock->socket.net_v6_only = on != 0;     // (all of it is IPv4 to the host)
+        return sock->socket.net_port != NULL ? _EINVAL : 0;
+    }
     // IP_MTU_DISCOVER has no equivalent on Darwin
     if (level == IPPROTO_IP && option == IP_MTU_DISCOVER_)
         return 0;
@@ -1909,9 +2000,9 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     if (ish_netpolicy_on()) {
         int err = 0;
         if (level == IPPROTO_IP && option == IP_ADD_MEMBERSHIP_ && value_len >= 4)
-            err = sock_policy_addr(sock, ISH_NETPOL_OP_JOIN, 4, value, 0);
+            err = netns_apart(sock) ? _ENODEV : sock_policy_addr(sock, ISH_NETPOL_OP_JOIN, 4, value, 0);
         else if (level == IPPROTO_IPV6 && option == IPV6_ADD_MEMBERSHIP_ && value_len >= 16)
-            err = sock_policy_addr(sock, ISH_NETPOL_OP_JOIN, 6, value, 0);
+            err = netns_apart(sock) ? _ENODEV : sock_policy_addr(sock, ISH_NETPOL_OP_JOIN, 6, value, 0);
         if (err < 0)
             return err;
     }
@@ -2011,7 +2102,12 @@ int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     if (user_read(value_addr, value, value_len))
         return _EFAULT;
 
-    if (level == SOL_SOCKET_ && (option == SO_DOMAIN_ || option == SO_TYPE_ || option == SO_PROTOCOL_)) {
+    if (level == IPPROTO_IPV6 && option == IPV6_V6ONLY_ && netns_apart(sock)) {
+        int on = sock->socket.net_v6_only;
+        if (value_len > sizeof(on))
+            value_len = sizeof(on);
+        memcpy(value, &on, value_len);
+    } else if (level == SOL_SOCKET_ && (option == SO_DOMAIN_ || option == SO_TYPE_ || option == SO_PROTOCOL_)) {
         dword_t *value_p = (dword_t *) value;
         if (value_len != sizeof(*value_p))
             return _EINVAL;
@@ -2276,6 +2372,8 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
         if (err < 0)
             return err;
         err = sock_policy(sock, ISH_NETPOL_OP_SEND, &msg_name);
+        if (err >= 0 && netns_apart(sock))
+            err = netns_to(sock, &msg_name, &msg_fake.msg_namelen, false);
         if (err < 0)
             return err;
         msg.msg_name = &msg_name;
@@ -2998,7 +3096,7 @@ static ssize_t sock_read(struct fd *fd, void *buf, size_t size) {
     int eintr_count = 0;
     for (;;) {
         ssize_t res;
-        if (__atomic_load_n(&fd->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
+        if (__atomic_load_n(&fd->socket.xudp, __ATOMIC_ACQUIRE) != NULL || (fd->socket.type != SOCK_STREAM_ && netns_apart(fd))) {
             struct iovec iov = {buf, size};
             struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
             res = sock_host_recvmsg(fd, &msg, 0);
@@ -3077,6 +3175,7 @@ static int sock_close(struct fd *fd) {
         fd->socket.netlink_peer_fd = -1;
     }
     sockrestart_end_listen(fd);
+    netns_closed(fd);
     if (fd->socket.xnet != NULL)
         xnet_release(fd);
     if (fd->socket.xudp != NULL)
@@ -3107,6 +3206,7 @@ static int sock_close(struct fd *fd) {
 #define SIOCGIFNAME_ 0x8910
 #define SIOCGIFCONF_ 0x8912
 #define SIOCGIFFLAGS_ 0x8913
+#define SIOCSIFFLAGS_ 0x8914
 #define SIOCGIFADDR_ 0x8915
 #define SIOCGIFBRDADDR_ 0x8919
 #define SIOCGIFNETMASK_ 0x891b
@@ -3129,7 +3229,6 @@ struct ifconf_ {
     int32_t len;
     addr_t buf;
 };
-#ifdef _WIN32
 // struct sockaddr_in: family, port, then the address in network order
 static void sock_lo_addr(struct sockaddr_ *sa, uint32_t addr) {
     memset(sa, 0, sizeof(*sa));
@@ -3137,7 +3236,7 @@ static void sock_lo_addr(struct sockaddr_ *sa, uint32_t addr) {
     uint32_t net = htonl(addr);
     memcpy(sa->data + 2, &net, 4);
 }
-#else
+#ifndef _WIN32
 
 static int ifflags_from_host(unsigned host) {
     static const struct { unsigned host; int linux_; } map[] = {
@@ -3290,22 +3389,24 @@ static ssize_t sock_ioctl_size(int cmd) {
         case SIOCGIFCONF_:
             return sizeof(struct ifconf_);
         case SIOCGIFNAME_: case SIOCGIFFLAGS_: case SIOCGIFADDR_: case SIOCGIFBRDADDR_: case SIOCGIFNETMASK_:
-        case SIOCGIFMTU_: case SIOCGIFHWADDR_: case SIOCGIFINDEX_: case SIOCGIFTXQLEN_: case SIOCETHTOOL_:
+        case SIOCGIFMTU_: case SIOCGIFHWADDR_: case SIOCGIFINDEX_: case SIOCGIFTXQLEN_: case SIOCETHTOOL_: case SIOCSIFFLAGS_:
             return sizeof(struct ifreq_);
     }
     return realfs_ioctl_size(cmd);
 }
 
-static int sock_ioctl(struct fd *fd, int cmd, void *arg) {
-    // No ethtool: the answer for an interface without a driver for it (lo on
-    // Linux). psutil's net_if_stats takes this one and stops at any other.
-    if (cmd == SIOCETHTOOL_)
-        return _EOPNOTSUPP;
-#ifdef _WIN32
+// With nothing but a loopback: on a host that does not say what it has, and in a
+// network namespace.
+static int sock_lo_ioctl(int cmd, void *arg) {
+    const bool up = net_ns_lo_is_up();
     if (cmd == SIOCGIFCONF_) {
         struct ifconf_ *conf = arg;
         struct ifreq_ lo = {.name = "lo"};
         sock_lo_addr(&lo.addr, 0x7f000001);
+        if (!up) {
+            conf->len = 0;
+            return 0;
+        }
         if (conf->buf == 0) {
             conf->len = sizeof(lo);
             return 0;
@@ -3319,7 +3420,7 @@ static int sock_ioctl(struct fd *fd, int cmd, void *arg) {
         conf->len = sizeof(lo);
         return 0;
     }
-    if (sock_ioctl_size(cmd) == sizeof(struct ifreq_) && realfs_ioctl_size(cmd) < 0) {
+    if (cmd != SIOCGIFCONF_) {
         struct ifreq_ *req = arg;
         if (cmd == SIOCGIFNAME_) {
             if (req->ivalue != 1)
@@ -3329,9 +3430,13 @@ static int sock_ioctl(struct fd *fd, int cmd, void *arg) {
         }
         if (strncmp(req->name, "lo", sizeof(req->name)) != 0)
             return _ENODEV;
+        if (cmd == SIOCSIFFLAGS_)
+            return net_ns_set_lo(req->flags & 0x1);
+        if (!up && (cmd == SIOCGIFADDR_ || cmd == SIOCGIFBRDADDR_ || cmd == SIOCGIFNETMASK_))
+            return _EADDRNOTAVAIL;
         memset(req->pad, 0, sizeof(req->pad));
         switch (cmd) {
-            case SIOCGIFFLAGS_: req->flags = 0x1 | 0x8 | 0x40; break;   // IFF_UP, IFF_LOOPBACK, IFF_RUNNING
+            case SIOCGIFFLAGS_: req->flags = up ? 0x1 | 0x8 | 0x40 : 0x8; break;   // IFF_UP, IFF_LOOPBACK, IFF_RUNNING
             case SIOCGIFADDR_: sock_lo_addr(&req->addr, 0x7f000001); break;
             case SIOCGIFBRDADDR_: sock_lo_addr(&req->addr, 0); break;
             case SIOCGIFNETMASK_: sock_lo_addr(&req->addr, 0xff000000); break;
@@ -3341,7 +3446,23 @@ static int sock_ioctl(struct fd *fd, int cmd, void *arg) {
         }
         return 0;
     }
+    return _EINVAL;
+}
+static int sock_ioctl(struct fd *fd, int cmd, void *arg) {
+    // No ethtool: the answer for an interface without a driver for it (lo on
+    // Linux). psutil's net_if_stats takes this one and stops at any other.
+    if (cmd == SIOCETHTOOL_)
+        return _EOPNOTSUPP;
+#ifdef _WIN32
+    const bool lo_only = true;
 #else
+    const bool lo_only = net_ns_is_apart();
+#endif
+    if (cmd == SIOCSIFFLAGS_ && !lo_only)
+        return _EPERM;      // the host's
+    if (lo_only && (cmd == SIOCGIFCONF_ || (sock_ioctl_size(cmd) == sizeof(struct ifreq_) && realfs_ioctl_size(cmd) < 0)))
+        return sock_lo_ioctl(cmd, arg);
+#ifndef _WIN32
     switch (cmd) {
         case SIOCGIFCONF_:
             return sock_ifconf(arg);

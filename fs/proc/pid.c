@@ -959,7 +959,6 @@ static int proc_pid_ns_readlink(struct proc_entry *entry, char *buf) {
         return 0; \
     }
 PROC_NS_LINK(cgroup, "cgroup:[4026531835]")
-PROC_NS_LINK(net, "net:[4026531840]")
 static int proc_pid_ns_pid_for_children_readlink(struct proc_entry *entry, char *buf) {
     struct task *task = proc_get_task(entry);
     if (task == NULL)
@@ -978,7 +977,7 @@ static struct proc_children proc_pid_ns_children = PROC_CHILDREN({
     {"cgroup", S_IFLNK, .readlink = proc_pid_ns_cgroup_readlink, .inside = true},
     {"ipc", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
     {"mnt", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
-    {"net", S_IFLNK, .readlink = proc_pid_ns_net_readlink, .inside = true},
+    {"net", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
     {"pid", S_IFLNK, .readlink = proc_pid_ns_readlink, .inside = true},
     {"pid_for_children", S_IFLNK, .readlink = proc_pid_ns_pid_for_children_readlink, .inside = true},
     {"time", S_IFLNK, .readlink = proc_pid_ns_time_readlink, .inside = true},

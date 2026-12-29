@@ -27,6 +27,8 @@
 #include <sys/types.h>
 
 #include "fs/netlink.h"
+#include "fs/netns.h"
+#include "kernel/task.h"
 #include "util/sync.h"
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -135,6 +137,7 @@ struct rtmsg_l {
 #define RT_SCOPE_LINK_L 253
 #define RT_SCOPE_HOST_L 254
 
+#define EPERM_L 1
 #define ENODEV_L 19
 #define EINVAL_L 22
 #define EOPNOTSUPP_L 95
@@ -425,6 +428,19 @@ int netlink_host_snapshot(struct netlink_host_link **links, size_t *n_links,
     static struct timespec c_at;
     static bool c_valid;
 
+    if (net_ns_is_apart()) {
+        *links = NULL;
+        *addrs = NULL;
+        *n_links = *n_addrs = 0;
+        loopback_only(links, n_links, addrs, n_addrs);
+        if (!net_ns_lo_is_up()) {
+            for (size_t i = 0; i < *n_links; i++)
+                (*links)[i].flags = IFF_LOOPBACK_L;
+            *n_addrs = 0;
+        }
+        return 0;
+    }
+
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     lock(&cache_lock);
@@ -677,6 +693,8 @@ static int answer_getaddr(const struct nlmsghdr_l *h, netlink_stub_emit_t emit, 
 
 size_t netlink_host_routes4(struct netlink_host_route4 **out) {
     *out = NULL;
+    if (net_ns_is_apart())
+        return 0;
 #if defined(__APPLE__)
     struct rt_msghdr_d {
         uint16_t msglen;
@@ -884,6 +902,25 @@ static int answer_getroute(const struct nlmsghdr_l *h, netlink_stub_emit_t emit,
 #endif
 }
 
+// `ip link set lo up`, and what sandboxes do before that: `ip addr add
+// 127.0.0.1/8 dev lo`, which it has by itself.
+static int change_loopback(const struct nlmsghdr_l *h) {
+    const bool address = h->nlmsg_type == RTM_NEWADDR_L;
+    if (h->nlmsg_len < sizeof(*h) + (address ? 8 : sizeof(struct ifinfomsg_l)))
+        return EINVAL_L;
+    if (!superuser())
+        return EPERM_L;
+    if (address)
+        return ((const uint32_t *) (h + 1))[1] == 1 ? 0 : ENODEV_L;
+    const struct ifinfomsg_l *info = (const struct ifinfomsg_l *) (h + 1);
+    const char *name = wanted_ifname(h);
+    if (info->ifi_index != 1 && (info->ifi_index != 0 || name == NULL || strcmp(name, "lo") != 0))
+        return ENODEV_L;
+    if ((info->ifi_change != 0 ? info->ifi_change : ~0u) & IFF_UP_L)
+        net_ns_set_lo(info->ifi_flags & IFF_UP_L);
+    return 0;
+}
+
 int netlink_stub_answer(int protocol, const void *req, size_t req_len,
                         netlink_stub_emit_t emit, void *ctx,
                         struct netlink_stub_req *last) {
@@ -926,6 +963,8 @@ int netlink_stub_answer(int protocol, const void *req, size_t req_len,
         } else if (protocol != 0) {
             // Only NETLINK_ROUTE has anything behind it.
             err = emit_error(&one.h, EOPNOTSUPP_L, emit, ctx);
+        } else if ((h.nlmsg_type == RTM_NEWLINK_L || h.nlmsg_type == RTM_NEWADDR_L) && net_ns_is_apart()) {
+            err = emit_error(&one.h, change_loopback(&one.h), emit, ctx);
         } else if (h.nlmsg_type == RTM_GETLINK_L) {
             err = answer_getlink(&one.h, emit, ctx);
         } else if (h.nlmsg_type == RTM_GETADDR_L) {
