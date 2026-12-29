@@ -287,6 +287,26 @@ int_t sys_setitimer(int_t which, addr_t new_val_addr, addr_t old_val_addr) {
     return 0;
 }
 
+int_t sys_getitimer(int_t which, addr_t val_addr) {
+    STRACE("getitimer(%d, 0x%x)", which, val_addr);
+    if (which != ITIMER_REAL_ && which != ITIMER_VIRTUAL_ && which != ITIMER_PROF_)
+        return _EINVAL;
+    struct timer_spec spec = {};    // (the other two cannot be set)
+    struct tgroup *group = current->group;
+    lock(&group->lock);
+    if (which == ITIMER_REAL_ && group->itimer != NULL)
+        timer_get(group->itimer, &spec);
+    unlock(&group->lock);
+    struct itimerval_ val;
+    val.interval.sec = spec.interval.tv_sec;
+    val.interval.usec = spec.interval.tv_nsec / 1000;
+    val.value.sec = spec.value.tv_sec;
+    val.value.usec = spec.value.tv_nsec / 1000;
+    if (user_put(val_addr, val))
+        return _EFAULT;
+    return 0;
+}
+
 uint_t sys_alarm(uint_t seconds) {
     STRACE("alarm(%d)", seconds);
     struct timer_spec spec = {
@@ -819,16 +839,7 @@ int_t sys_timer_gettime(dword_t timer_id, addr_t curr_value_addr) {
     timer_note_inherited(pt, DIAG_TIMER_CALL_GETTIME);
 
     struct timer_spec spec;
-    spec.interval = pt->timer->interval;
-    if (pt->timer->active) {
-        struct timespec now = timespec_now(pt->timer->clockid);
-        if (timespec_positive(timespec_subtract(pt->timer->end, now)))
-            spec.value = timespec_subtract(pt->timer->end, now);
-        else
-            spec.value = (struct timespec) {0, 0};
-    } else {
-        spec.value = (struct timespec) {0, 0};
-    }
+    timer_get(pt->timer, &spec);
     unlock(&current->group->lock);
 
     struct itimerspec_ value = timer_spec_from_real(spec);

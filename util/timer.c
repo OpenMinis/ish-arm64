@@ -80,6 +80,13 @@ static void *timer_thread(void *param) {
         }
         if (timer->active) {
             unsigned sets = timer->sets;
+            // Before the program hears of it: it may ask at once what is left.
+            if (timespec_positive(timer->interval)) {
+                timer->start = timer->end;
+                timer->end = timespec_add(timer->start, timer->interval);
+            } else {
+                timer->active = false;
+            }
             firing = timer;
             timer->callback(timer->data);
             firing = NULL;
@@ -87,12 +94,8 @@ static void *timer_thread(void *param) {
             if (timer->sets != sets)
                 continue;
         }
-        if (timer->active && timespec_positive(timer->interval)) {
-            timer->start = timer->end;
-            timer->end = timespec_add(timer->start, timer->interval);
-        } else {
+        if (!timer->active)
             break;
-        }
     }
     timer->thread_running = false;
     ish_diag_add(DIAG_TIMER_THREADS_LIVE, (uint64_t) -1);   // [FIX-261031-04]
@@ -103,6 +106,22 @@ static void *timer_thread(void *param) {
     return NULL;
 }
 
+static struct timer_spec timer_left(struct timer *timer, struct timespec now) {
+    struct timer_spec spec = {.interval = timer->interval};
+    struct timespec left = timespec_subtract(timer->end, now);
+    if (timer->active && timespec_positive(left))
+        spec.value = left;
+    else if (timer->active)
+        spec.value.tv_nsec = 1000;  // it is about to: no 0, also in microseconds
+    return spec;
+}
+
+void timer_get(struct timer *timer, struct timer_spec *spec) {
+    lock(&timer->lock);
+    *spec = timer_left(timer, timespec_now(timer->clockid));
+    unlock(&timer->lock);
+}
+
 int timer_set(struct timer *timer, struct timer_spec spec, struct timer_spec *oldspec) {
     uint32_t magic = __atomic_load_n(&timer->magic, __ATOMIC_RELAXED);
     if (magic != TIMER_LIVE_MAGIC) {   // [INV-261109-03] see timer_free
@@ -111,10 +130,8 @@ int timer_set(struct timer *timer, struct timer_spec spec, struct timer_spec *ol
     }
     lock(&timer->lock);
     struct timespec now = timespec_now(timer->clockid);
-    if (oldspec != NULL) {
-        oldspec->value = timespec_subtract(timer->end, now);
-        oldspec->interval = timer->interval;
-    }
+    if (oldspec != NULL)
+        *oldspec = timer_left(timer, now);
 
     timer->start = now;
     timer->end = timespec_add(timer->start, spec.value);

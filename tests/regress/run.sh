@@ -843,6 +843,19 @@ else
     echo "failed to build regress_timer_again" >&2
     status=1
 fi
+
+# What is left of a timer.
+echo
+echo "########## what is left of a timer ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_alarm" tests/regress/regress_alarm.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_alarm 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_alarm"
+else
+    echo "failed to build regress_alarm" >&2
+    status=1
+fi
 # A fault and another signal together, and what a handler blocks.
 echo
 echo "########## several signals at once ##########"

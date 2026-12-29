@@ -91,6 +91,7 @@ struct tms_ {
 };
 
 int_t sys_setitimer(int_t which, addr_t new_val, addr_t old_val);
+int_t sys_getitimer(int_t which, addr_t val);
 uint_t sys_alarm(uint_t seconds);
 int_t sys_timer_create(dword_t clock, addr_t sigevent_addr, addr_t timer_addr);
 int_t sys_timer_settime(dword_t timer, int_t flags, addr_t new_value_addr, addr_t old_value_addr);

@@ -105,6 +105,8 @@ struct timer_spec {
     struct timespec interval;
 };
 int timer_set(struct timer *timer, struct timer_spec spec, struct timer_spec *oldspec);
+// Its interval, and the time until it goes off next: 0 if it does not.
+void timer_get(struct timer *timer, struct timer_spec *spec);
 // [INV-261109-03] The timer whose callback this thread is running (NULL
 // outside a callback), so a callback can check its data still belongs to it.
 struct timer *timer_firing(void);
