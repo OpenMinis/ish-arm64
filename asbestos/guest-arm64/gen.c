@@ -1324,7 +1324,7 @@ static bool simd_modimm_pattern(uint32_t cmode, uint8_t imm8, uint64_t *pattern)
  * Returns true if successful, false if read fails.
  */
 static bool gen_peek_next_insn(struct gen_state *state, uint32_t *next_insn) {
-    return tlb_read(state->tlb, state->ip, next_insn, sizeof(*next_insn));
+    return tlb_read_code(state->tlb, state->ip, next_insn);
 }
 
 // Integer vector instructions of three registers: a gadget for each element
@@ -1733,7 +1733,7 @@ static bool gen_carry_chain(struct gen_state *state, uint32_t insn) {
     unsigned n = 1;
     for (; n < 4; n++) {
         uint32_t next;
-        if (!tlb_read(state->tlb, state->ip + 4 * (n - 1), &next, sizeof(next)) || (regs = carry_regs(next, next_op)) < 0)
+        if (!tlb_read_code(state->tlb, state->ip + 4 * (n - 1), &next) || (regs = carry_regs(next, next_op)) < 0)
             break;
         arg |= (uint64_t) regs << (15 * n);
     }
@@ -2189,7 +2189,7 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
                     if (!cmp_sh && cmp_rd == 31 && cmp_rn == rd) {
                         // Peek 2nd insn (B.cond)
                         addr_t br_ip = state->ip + 4;
-                        if (tlb_read(state->tlb, br_ip, &br_insn, sizeof(br_insn)) &&
+                        if (tlb_read_code(state->tlb, br_ip, &br_insn) &&
                             (br_insn & 0xff000010) == 0x54000000) {
                             uint32_t cond = br_insn & 0xf;
                             init_fused_bcond_tables();

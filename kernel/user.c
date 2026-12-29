@@ -6,9 +6,8 @@
 #include "kernel/calls.h"
 #include "fs/fd.h"
 #include "asbestos/recover.h"
+#include "kernel/touch.h"
 #if !defined(_WIN32) && !defined(PLATFORM_NT)   // a mapped file cannot be cut there
-#include <setjmp.h>
-#include <stdatomic.h>
 #ifndef __APPLE__   // <signal.h> has it there
 #include <ucontext.h>
 #endif
@@ -20,25 +19,20 @@
 // an address has to say EFAULT, but the access is the host's here, and ended
 // the whole process: write(fd, map, n) after ftruncate(file, 0).
 #if !defined(_WIN32) && !defined(PLATFORM_NT)   // a mapped file cannot be cut there
-struct file_copy {
-    const char *guest;   // the side that may be gone
-    size_t size;
-    jmp_buf back;
-};
-static __thread struct file_copy *volatile file_copy;
+__thread struct touch *volatile touching;
 
-// Runs in place of the memcpy, and not in the handler: that has returned, so
-// the signal mask and the alternate stack are as they were.
-static _Noreturn void file_copy_failed(void) {
-    struct file_copy *copy = file_copy;
-    file_copy = NULL;
-    _longjmp(copy->back, 1);
+// Runs in place of what touched it, and not in the handler: that has returned,
+// so the signal mask and the alternate stack are as they were.
+static _Noreturn void touch_failed(void) {
+    struct touch *touch = touching;
+    touching = NULL;
+    _longjmp(touch->back, 1);
 }
 
 bool user_copy_fault(int sig, void *addr, void *context) {
-    struct file_copy *copy = file_copy;
-    return sig == SIGBUS && copy != NULL && (uintptr_t) addr - (uintptr_t) copy->guest < copy->size &&
-            fault_go_on_at(context, file_copy_failed);
+    struct touch *touch = touching;
+    return sig == SIGBUS && touch != NULL && (uintptr_t) addr - (uintptr_t) touch->guest < touch->size &&
+            fault_go_on_at(context, touch_failed);
 }
 
 void user_expect_lost_pages(void) {
@@ -47,15 +41,7 @@ void user_expect_lost_pages(void) {
 
 // guest is to or from. Nonzero if the page is gone.
 static __attribute__((noinline)) int copy_file_page(void *to, const void *from, size_t size, const void *guest) {
-    struct file_copy copy = {.guest = guest, .size = size};
-    if (_setjmp(copy.back))
-        return 1;
-    file_copy = &copy;
-    atomic_signal_fence(memory_order_seq_cst);
-    memcpy(to, from, size);
-    atomic_signal_fence(memory_order_seq_cst);
-    file_copy = NULL;
-    return 0;
+    return !touch_guest(guest, size, memcpy(to, from, size));
 }
 #else
 bool user_copy_fault(int UNUSED(sig), void *UNUSED(addr), void *UNUSED(context)) { return false; }

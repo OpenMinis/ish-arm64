@@ -141,6 +141,18 @@ forceinline __no_instrument void *__tlb_read_ptr(struct tlb *tlb, addr_t addr) {
     return tlb_handle_miss(tlb, addr, MEM_READ);
 }
 bool __tlb_read_cross_page(struct tlb *tlb, addr_t addr, char *out, unsigned size);
+#if defined(GUEST_ARM64) && defined(ENGINE_ASBESTOS) && defined(__aarch64__)
+// An instruction. Its page may be of a file that was cut meanwhile: false then, too.
+extern bool host_load32(const uint32_t *from, uint32_t *to);
+extern bool host_same32(const uint32_t *from, const uint32_t *as, size_t count);
+forceinline __no_instrument bool tlb_read_code(struct tlb *tlb, addr_t addr, uint32_t *insn) {
+    void *ptr = __tlb_read_ptr(tlb, addr & ~(addr_t) 3);
+    return ptr != NULL && host_load32(ptr, insn);
+}
+#elif defined(GUEST_ARM64)
+#define tlb_read_code(tlb, addr, insn) tlb_read(tlb, addr, insn, 4)
+#endif
+
 forceinline __no_instrument bool tlb_read(struct tlb *tlb, addr_t addr, void *out, unsigned size) {
     if (PGOFFSET(addr) > PAGE_SIZE - size)
         return __tlb_read_cross_page(tlb, addr, out, size);

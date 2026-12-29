@@ -569,13 +569,53 @@ check_highbits_alert:
  *
  * The crash_handler has already:
  *   1. Written segfault_addr and segfault_was_write to cpu_state via _cpu (x1)
- *   2. Restored cpu->pc to the block start PC (from jit_saved_pc TLS)
- *   3. Restored SP from frame->jit_exit_sp so fiber_exit can pop correctly
- *   4. Set x0 to a crash marker value
+ *   2. Restored SP from frame->jit_exit_sp so fiber_exit can pop correctly
+ *   3. Cleared _pc in native code, where it says nothing: then cpu->pc is the
+ *      start of the block (from jit_saved_pc TLS)
  *
- * We just need to return INT_GPF to the dispatch loop via fiber_exit.
+ * We just need to return INT_JIT_CRASH to the dispatch loop via fiber_exit,
+ * which finds the instruction by _pc.
  */
 .global NAME(jit_crash_trampoline)
 NAME(jit_crash_trampoline):
     mov w0, #0x100           // INT_JIT_CRASH
     b fiber_exit
+
+// The same from C that a gadget called: save_c kept where that was.
+.global NAME(jit_crash_trampoline_c)
+NAME(jit_crash_trampoline_c):
+    ldr _pc, [_cpu, #LOCAL_fault_stream]
+    mov w27, #1024           // (the count of blocks is lost)
+    mov w0, #0x100
+    b fiber_exit
+
+// bool host_load32(const uint32_t *from, uint32_t *to): false if the page is
+// gone, as one of a file that was cut (cpu_recover_fault goes on at _lost)
+.global NAME(host_load32)
+.global NAME(host_load32_at)
+.global NAME(host_load32_lost)
+NAME(host_load32):
+NAME(host_load32_at):
+    ldr w2, [x0]
+    str w2, [x1]
+    mov w0, #1
+    ret
+NAME(host_load32_lost):
+    mov w0, #0
+    ret
+
+// bool host_same32(const uint32_t *from, const uint32_t *as, size_t count): the
+// same with a comparison
+.global NAME(host_same32)
+.global NAME(host_same32_at)
+NAME(host_same32):
+    cbz x2, 1f
+NAME(host_same32_at):
+    ldr w3, [x0], #4
+    ldr w4, [x1], #4
+    cmp w3, w4
+    b.ne NAME(host_load32_lost)
+    subs x2, x2, #1
+    b.ne NAME(host_same32_at)
+1:  mov w0, #1
+    ret

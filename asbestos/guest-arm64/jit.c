@@ -816,6 +816,10 @@ struct em {
     // fastmem: each access and where its slow path starts (fm_shadow)
     struct { unsigned acc, slow; } fm[512];
     unsigned nfm;
+    // each lookup in the TLB, and its unit: a fault of the access after it goes on in
+    // that one's gadget (fm_record())
+    struct { unsigned at, spos; } look[512];
+    unsigned nlook;
 #endif
     bool fail;
     bool hflags;   // host NZCV currently equals the guest flags
@@ -1470,6 +1474,12 @@ static void TLB_LOOKUP_INLINE(struct em *e, unsigned bytes, bool write, unsigned
     put(e, 0xF9400000u | ((offsetof(struct tlb_entry, data_minus_addr) / 8) << 10) | (T_I << 5) | T_E);  // ldr x11, [x10, #dma]
     put(e, 0x8B000000u | (T_A << 16) | (T_E << 5) | T_A);      // add x9, x11, x9
     set_role(e, role);
+#if ISH_JIT_OPT
+    if (e->nlook < sizeof(e->look) / sizeof(e->look[0])) {
+        e->look[e->nlook].at = e->n;
+        e->look[e->nlook++].spos = spos;
+    }
+#endif
 }
 
 #if ISH_JIT_OPT
@@ -2657,17 +2667,24 @@ static struct rec_seg *record_segment(const struct em *e) {
 // fastmem: for each word of the code region, where the slow path of the access
 // there starts (word index + 1), 0 for anything else; the top bits count the
 // faults that went there (FM_COUNT). jit_fastmem_fault() looks the faulting
-// access up here.
+// access up here. And for the word behind each lookup in the TLB, where the stub
+// of its unit starts (FM_STUB): the access is at most FM_NEAR words from there.
 static uint32_t *fm_shadow;
 #define FM_IDX 0x1ffffffu      // 32M words: 128MB of code
 #define FM_COUNT (1u << 25)
+#define FM_STUB (127 * FM_COUNT)
+#define FM_NEAR 6
 #define FM_PATCH 8             // faults sent to the slow path before the access goes there for good
 
-static void fm_record(struct em *e, uint8_t *dst) {
-    if (!fastmem || !fm_shadow)
+static void fm_record(struct em *e, uint8_t *dst, const unsigned *stub_pos, const unsigned *stub_at, unsigned nstubs) {
+    if (!fm_shadow)
         return;
     uintptr_t base = (uintptr_t) (dst - region) / 4;
-    for (unsigned i = 0; i < e->nfm; i++)
+    for (unsigned i = 0; i < e->nlook; i++)
+        for (unsigned s = 0; s < nstubs; s++)
+            if (stub_pos[s] == e->look[i].spos)
+                __atomic_store_n(&fm_shadow[base + e->look[i].at], (uint32_t) (base + stub_at[s] + 1) | FM_STUB, __ATOMIC_RELEASE);
+    for (unsigned i = 0; fastmem && i < e->nfm; i++)
         __atomic_store_n(&fm_shadow[base + e->fm[i].acc], (uint32_t) (base + e->fm[i].slow + 1), __ATOMIC_RELEASE);
 }
 
@@ -2706,11 +2723,24 @@ static uint64_t fm_linux_esr(ucontext_t *uc) {
 bool jit_fastmem_fault(void *ucontext) {
     ucontext_t *uc = ucontext;
     uintptr_t pc = FM_PC(uc);
-    if (!fastmem || !fm_shadow || pc < (uintptr_t) region || pc >= (uintptr_t) region + REGION_SIZE)
+    if (!fm_shadow || pc < (uintptr_t) region || pc >= (uintptr_t) region + REGION_SIZE)
         return false;
     uint32_t *sh = &fm_shadow[(pc - (uintptr_t) region) / 4];
     uint32_t ent = __atomic_load_n(sh, __ATOMIC_ACQUIRE);
-    if (!(ent & FM_IDX))
+    if (!(ent & FM_IDX) || ent >= FM_STUB) {
+        // An access that found its page in the TLB: that may be stale, or the page of
+        // a file that was cut. The gadget does it again, and faults in a place that
+        // is known (cpu_recover_fault()); so far the guest's registers are as before.
+        for (unsigned back = 0; back <= FM_NEAR && sh - back >= fm_shadow; back++) {
+            ent = __atomic_load_n(sh - back, __ATOMIC_ACQUIRE);
+            if (ent >= FM_STUB) {
+                FM_PC(uc) = (uintptr_t) region + 4 * (uintptr_t) ((ent & FM_IDX) - 1);
+                return true;
+            }
+        }
+        return false;
+    }
+    if (!fastmem)
         return false;
     uintptr_t far = FM_FAR(uc);
     if (poll_on && far == FM_X(uc, 15) && far) {
@@ -2885,7 +2915,7 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
     }
     install_code(dst, e->buf, e->n);
 #if ISH_JIT_OPT
-    fm_record(e, dst);
+    fm_record(e, dst, stub_pos, stub_at, ns);
 #endif
     if (e->loop) {
         b->native_loop = (uint32_t *) (dst + 4 * e->loop_head);
@@ -3889,6 +3919,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     e->nrel = 0;
 #if ISH_JIT_OPT
     e->noop = 0;
+    e->nlook = 0;
 #endif
     LINKS_RESET(e);
     e->nmid = 0;
@@ -5230,6 +5261,11 @@ static void jit_translate(struct fiber_block *b, const struct jit_units *U, stru
 // Host fault inside native code: the pinned guest registers only live in host
 // registers, so copy them from the signal context into cpu_state before the
 // crash-recovery path re-runs the block.
+bool jit_is_native(uintptr_t pc) {
+    const struct aot_module *img;
+    return region && ((pc >= (uintptr_t) region && pc < (uintptr_t) region + REGION_SIZE) || in_aot_text(pc, &img));
+}
+
 bool jit_crash_sync_regs(uintptr_t pc, const uint64_t *x, uint64_t pstate) {
     if (!region || n_pinned <= 0)
         return false;
@@ -5927,13 +5963,11 @@ static void jit_init(void) {
 #else
     sba_jit = fastmem = false;   // no shadow window on this host (yet)
 #endif
-    if (fastmem) {
-        void *sh = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-        if (sh == MAP_FAILED)
-            fastmem = false;
-        else
-            fm_shadow = sh;
-    }
+    void *sh = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (sh == MAP_FAILED)
+        fastmem = false;
+    else
+        fm_shadow = sh;
 #endif
     // AOT images are PIC code, so PIC is the default once one is linked in.
     // On macOS it is the default anyway: translations are shared by every
@@ -6092,7 +6126,7 @@ void jit_step_end(struct jit_units *U, const struct jit_step *step,
     u->n = consumed == 4 ? 1 : consumed == 8 ? 2 : 0;
     u->w[0] = u->w[1] = 0;
     for (unsigned k = 0; k < u->n; k++)
-        tlb_read(tlb, step->ip + 4 * k, &u->w[k], 4);
+        tlb_read_code(tlb, step->ip + 4 * k, &u->w[k]);
 }
 
 void jit_block_init(struct fiber_block *b) {
@@ -6344,7 +6378,7 @@ static bool stream_verify(const struct stream_entry *e, struct tlb *tlb) {
             if (n > left)
                 n = left;
             const void *p = __tlb_read_ptr(tlb, pc);
-            if (!p || memcmp(p, gw, n * 4) != 0) {
+            if (!p || !host_same32(p, gw, n)) {
                 atomic_fetch_add_explicit(&st_stream_stale, 1, memory_order_relaxed);
                 return false;
             }

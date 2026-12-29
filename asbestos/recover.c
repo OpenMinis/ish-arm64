@@ -16,6 +16,7 @@
 #include "asbestos/frame.h"
 #include "asbestos/recover.h"
 #include "kernel/calls.h"
+#include "kernel/diag.h"
 #include "kernel/sba.h"
 #include "platform/host_context_aarch64.h"
 #if defined(ISH_JIT) && defined(GUEST_ARM64)
@@ -29,19 +30,46 @@ extern __thread void *volatile jit_frame;
 extern __thread volatile uint64_t jit_last_host_fault, jit_last_x7, jit_last_x10;
 extern __thread volatile int jit_crash_count;
 extern void jit_crash_trampoline(void);
+extern void jit_crash_trampoline_c(void);
+extern void host_load32_at(void), host_same32_at(void), host_load32_lost(void);
 
 bool cpu_recover_fault(siginfo_t *info, void *context) {
     ucontext_t *uc = context;
-#if defined(ISH_JIT) && ISH_SBA
-    if (jit_fastmem_fault(uc))
+    // An instruction is read (tlb_read_code, stream_verify)
+    uintptr_t pc = host_ctx_aarch64_pc(uc);
+    if (pc == (uintptr_t) host_load32_at || pc == (uintptr_t) host_same32_at) {
+        host_ctx_aarch64_set_pc(uc, (uintptr_t) host_load32_lost);
         return true;
+    }
+#if defined(ISH_JIT) && ISH_SBA
+    if (jit_fastmem_fault(uc)) {
+        ish_diag_add(DIAG_HOST_FAULTS_FM, 1);
+        return true;
+    }
 #endif
-    // Not while a C helper runs: x1 is anything there.
     struct fiber_frame *frame = jit_frame;
-    if (!in_jit || frame == NULL || host_ctx_aarch64_reg(uc, 1) != (uintptr_t) &frame->cpu)
+    if (!in_jit || frame == NULL)
         return false;
+    void (*back)(void) = jit_crash_trampoline;
+    if (frame->fault_stream != 0) {
+        // In C that a gadget called, where x1 is anything. It holds nothing that has
+        // to be given back when it touches guest memory, but only that faults like
+        // this: a page that is gone, or is written to by a stale address.
+        if (info->si_signo != SIGBUS)
+            return false;
+        host_ctx_aarch64_set_reg(uc, 1, (uintptr_t) &frame->cpu);
+        back = jit_crash_trampoline_c;
+    } else if (host_ctx_aarch64_reg(uc, 1) != (uintptr_t) &frame->cpu) {
+        return false;
+    }
 #ifdef ISH_JIT
-    jit_crash_sync(uc);
+    else if (jit_is_native(pc)) {
+        // Nothing but the start of the first block is known of the place. (An access
+        // that native code makes by the TLB goes on in its gadget: jit_fastmem_fault.)
+        jit_crash_sync(uc);
+        host_ctx_aarch64_set_reg(uc, 28, 0);
+        frame->cpu.pc = jit_saved_pc;
+    }
 #endif
     jit_last_host_fault = (uintptr_t) info->si_addr;
     jit_last_x7 = host_ctx_aarch64_reg(uc, 7);
@@ -50,9 +78,8 @@ bool cpu_recover_fault(siginfo_t *info, void *context) {
     // A guess, which the TLB mends (asbestos.c, tlb_find_host_addr).
     frame->cpu.segfault_addr = (jit_last_x7 - jit_last_x10) & 0xffffffffffffull;
     frame->cpu.segfault_was_write = (host_ctx_aarch64_esr(uc) & 0x40) != 0;
-    frame->cpu.pc = jit_saved_pc;
     host_ctx_aarch64_set_sp(uc, frame->jit_exit_sp);
-    host_ctx_aarch64_set_pc(uc, (uintptr_t) jit_crash_trampoline);
+    host_ctx_aarch64_set_pc(uc, (uintptr_t) back);
     return true;
 }
 #elif !defined(ENGINE_DYNARMIC)   // dynarmic/engine.c
@@ -87,6 +114,7 @@ static struct sigaction before[NSIG];
 
 static void host_fault(int sig, siginfo_t *info, void *context) {
     int saved_errno = errno;
+    ish_diag_add(DIAG_HOST_FAULTS, 1);
     bool ours = user_copy_fault(sig, info->si_addr, context) || cpu_recover_fault(info, context);
     errno = saved_errno;
     if (ours)

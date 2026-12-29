@@ -111,28 +111,8 @@ static bool guest_code_fault(struct px_fault *f) {
 }
 #endif
 
-#if defined(__linux__) && defined(__aarch64__) && defined(GUEST_ARM64)
+#if defined(__linux__) && defined(__aarch64__)
 #include <ucontext.h>
-// The fault's ESR, from the records the kernel puts after the registers
-// (struct _aarch64_ctx: magic, size); -1 if it left none.
-static int64_t linux_fault_esr(ucontext_t *uc) {
-    const uint8_t *p = (const uint8_t *) &uc->uc_mcontext.__reserved;
-    const uint8_t *end = p + sizeof(uc->uc_mcontext.__reserved);
-    while (p + 8 <= end) {
-        uint32_t magic, size;
-        memcpy(&magic, p, 4);
-        memcpy(&size, p + 4, 4);
-        if (magic == 0 || size < 8 || p + size > end)
-            break;
-        if (magic == 0x45535201 && size >= 16) {   // ESR_MAGIC
-            uint64_t esr;
-            memcpy(&esr, p + 8, 8);
-            return (int64_t) esr;
-        }
-        p += size;
-    }
-    return -1;
-}
 #endif
 
 // [ish#42] Seconds the non-JIT crash report may take before the process exits
@@ -147,101 +127,8 @@ static void crash_report_timeout(int sig) {
 }
 
 static void crash_handler(int sig, siginfo_t *info, void *ctx) {
-    if (sig == SIGSEGV || sig == SIGBUS)
-        ish_diag_add(DIAG_HOST_FAULTS, 1);
-#if defined(__aarch64__) && defined(GUEST_ARM64) && defined(ISH_JIT) && ISH_SBA
-    if ((sig == SIGSEGV || sig == SIGBUS) && jit_fastmem_fault(ctx)) {
-        ish_diag_add(DIAG_HOST_FAULTS_FM, 1);
-        return;
-    }
-#endif
-// The recovery and register dump read Darwin's mcontext layout.
-#if defined(__aarch64__) && defined(GUEST_ARM64) && defined(__APPLE__)
-    // If we're inside JIT code and got SIGSEGV/SIGBUS, recover by redirecting
-    // execution to jit_crash_trampoline via ucontext PC manipulation.
-    // This avoids the overhead of _setjmp on every block entry.
-    if ((sig == SIGSEGV || sig == SIGBUS) && in_jit) {
-        ucontext_t *uc = (ucontext_t *)ctx;
-#ifdef ISH_JIT
-        // Pinned guest registers live only in host registers inside native code.
-        jit_crash_sync(uc);
-#endif
-
-        // _cpu is in x1 — pointer to cpu_state within fiber_frame
-        uint64_t cpu_ptr = uc->uc_mcontext->__ss.__x[1];
-
-        // Reconstruct guest segfault_addr from registers.
-        // x7 = _addr (host pointer = data_minus_addr + guest_addr)
-        // x10 may hold data_minus_addr from TLB lookup (but only on TLB HIT path)
-        uint64_t x7 = uc->uc_mcontext->__ss.__x[7];
-        uint64_t x10 = uc->uc_mcontext->__ss.__x[10];
-        uint64_t guest_addr = (x7 - x10) & 0xffffffffffffULL;
-
-        // Store diagnostic info for handle_interrupt to read
-        jit_last_host_fault = (uint64_t)info->si_addr;
-        jit_last_x7 = x7;
-        jit_last_x10 = x10;
-        jit_crash_count++;
-
-        // Determine read/write from host ESR. Bit 6 (WnR): 0=read, 1=write.
-        uint64_t esr = uc->uc_mcontext->__es.__esr;
-        int was_write = (esr & 0x40) != 0;
-
-        // Write crash info directly to cpu_state via _cpu pointer.
-        // Each store must match the field's real width: segfault_was_write is a
-        // `bool`, and the previous `*(int *)` store wrote 4 bytes over it and the
-        // padding before `trapno`. The generated gadgets use `strb` for the same
-        // field, so 1 byte is the correct width on both sides.
-        *(addr_t *)(cpu_ptr + CRASH_CPU_segfault_addr) = guest_addr;
-        *(bool *)(cpu_ptr + CRASH_CPU_segfault_was_write) = (bool)was_write;
-        // Restore guest PC to block start for re-execution
-        *(uint64_t *)(cpu_ptr + CRASH_CPU_pc) = (uint64_t)jit_saved_pc;
-
-        // Restore SP to the value saved by fiber_enter, so fiber_exit
-        // can correctly pop the callee-saved register frame.
-        uint64_t exit_sp = *(uint64_t *)(cpu_ptr + CRASH_LOCAL_jit_exit_sp);
-        uc->uc_mcontext->__ss.__sp = exit_sp;
-
-        // Redirect execution to crash trampoline (returns INT_JIT_CRASH)
-        uc->uc_mcontext->__ss.__pc = (uint64_t)jit_crash_trampoline;
-
-        // Unblock signal so it can fire again on next crash
-        sigset_t unblock;
-        sigemptyset(&unblock);
-        sigaddset(&unblock, sig);
-        sigprocmask(SIG_UNBLOCK, &unblock, NULL);
-
-        // Signal handler returns; execution resumes at jit_crash_trampoline
-        return;
-    }
-#elif defined(__aarch64__) && defined(GUEST_ARM64) && defined(__linux__)
-    // The same recovery from Linux's mcontext: the block runs again from its
-    // start, or the guest gets SIGSEGV.
-    if ((sig == SIGSEGV || sig == SIGBUS) && in_jit) {
-        ucontext_t *uc = (ucontext_t *) ctx;
-#ifdef ISH_JIT
-        jit_crash_sync(uc);
-#endif
-        uint64_t cpu_ptr = uc->uc_mcontext.regs[1];   // _cpu
-        uint64_t x7 = uc->uc_mcontext.regs[7];
-        uint64_t x10 = uc->uc_mcontext.regs[10];
-        jit_last_host_fault = (uint64_t) info->si_addr;
-        jit_last_x7 = x7;
-        jit_last_x10 = x10;
-        jit_crash_count++;
-        int64_t esr = linux_fault_esr(uc);
-        *(addr_t *) (cpu_ptr + CRASH_CPU_segfault_addr) = (x7 - x10) & 0xffffffffffffULL;
-        *(bool *) (cpu_ptr + CRASH_CPU_segfault_was_write) = esr >= 0 && (esr & 0x40) != 0;   // WnR
-        *(uint64_t *) (cpu_ptr + CRASH_CPU_pc) = (uint64_t) jit_saved_pc;
-        uc->uc_mcontext.sp = *(uint64_t *) (cpu_ptr + CRASH_LOCAL_jit_exit_sp);
-        uc->uc_mcontext.pc = (uint64_t) jit_crash_trampoline;
-        sigset_t unblock;
-        sigemptyset(&unblock);
-        sigaddset(&unblock, sig);
-        sigprocmask(SIG_UNBLOCK, &unblock, NULL);
-        return;
-    }
-#endif
+    // (Those of guest code never come here: cpu_recover_fault() in
+    // asbestos/recover.c has seen them before.)
 
     // Non-JIT crash: dump state and exit.
     //

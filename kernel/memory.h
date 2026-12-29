@@ -383,6 +383,9 @@ int mem_segv_reason(struct mem *mem, addr_t addr);
 // Whether addr is in a mapping of a file, and behind the file's last page: the
 // file was cut, or never was that long. Touching it is SIGBUS on Linux.
 bool mem_page_is_lost(struct mem *mem, addr_t addr);
+bool mem_page_is_lost_locked(struct mem *mem, addr_t addr);   // the caller has the lock
+// Where the guest has what the host has at `host`, with the lock. Looks at every page.
+bool mem_find_host_addr(struct mem *mem, uintptr_t host, addr_t *addr);
 
 // W^X code-page protection (see P_CODE). Both must be called with the mem
 // read-locked (JIT context). mmu_mark_code_page marks the page as containing

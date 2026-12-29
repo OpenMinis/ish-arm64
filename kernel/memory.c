@@ -3229,10 +3229,9 @@ int mem_segv_reason(struct mem *mem, addr_t addr) {
     return SEGV_ACCERR_;
 }
 
-bool mem_page_is_lost(struct mem *mem, addr_t addr) {
+bool mem_page_is_lost_locked(struct mem *mem, addr_t addr) {
     bool lost = false;
-#ifndef _WIN32   // a file that is mapped cannot be cut there
-    read_wrlock(&mem->lock);
+#if !defined(_WIN32) && !defined(PLATFORM_NT)   // a file that is mapped cannot be cut there
     struct pt_entry *pt = mem_pt(mem, PAGE(addr));
     if (pt != NULL && pt->data->fd != NULL && pt->data->fd->ops->mmap == realfs_mmap) {
         struct data *data = pt->data;
@@ -3241,9 +3240,31 @@ bool mem_page_is_lost(struct mem *mem, addr_t addr) {
         struct stat stat;
         lost = fstat(data->fd->real_fd, &stat) == 0 && in_file - in_file % real_page_size >= (uint64_t) stat.st_size;
     }
-    read_wrunlock(&mem->lock);
+#else
+    (void) mem, (void) addr;
 #endif
     return lost;
+}
+
+bool mem_page_is_lost(struct mem *mem, addr_t addr) {
+    read_wrlock(&mem->lock);
+    bool lost = mem_page_is_lost_locked(mem, addr);
+    read_wrunlock(&mem->lock);
+    return lost;
+}
+
+bool mem_find_host_addr(struct mem *mem, uintptr_t host, addr_t *addr) {
+    for (page_t page = 0; page < MEM_PAGES; mem_next_page(mem, &page)) {
+        struct pt_entry *pt = mem_pt(mem, page);
+        if (pt == NULL || pt->data == NULL || pt->data->data == NULL)
+            continue;
+        uintptr_t start = (uintptr_t) pt->data->data + pt->offset;
+        if (host - start < PAGE_SIZE) {
+            *addr = ((addr_t) page << PAGE_BITS) + (host - start);
+            return true;
+        }
+    }
+    return false;
 }
 
 size_t real_page_size;

@@ -25,6 +25,14 @@ static inline uint64_t host_ctx_aarch64_reg(const ucontext_t *uc, unsigned reg) 
 #endif
 }
 
+static inline void host_ctx_aarch64_set_reg(ucontext_t *uc, unsigned reg, uint64_t value) {
+#if defined(__APPLE__)
+    uc->uc_mcontext->__ss.__x[reg] = value;
+#else
+    uc->uc_mcontext.regs[reg] = value;
+#endif
+}
+
 static inline uint64_t host_ctx_aarch64_pc(const ucontext_t *uc) {
 #if defined(__APPLE__)
     return uc->uc_mcontext->__ss.__pc;

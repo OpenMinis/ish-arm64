@@ -1796,6 +1796,9 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 atomic_fetch_add_explicit(&s_dispatch_iterations, 1, memory_order_relaxed);
         }
 
+#ifdef GUEST_ARM64
+        frame->fault_stream = 0;    // no C is called yet (save_c)
+#endif
         jit_frame = frame;
         in_jit = 1;
 #ifdef ISH_JIT
@@ -1854,9 +1857,25 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         if (interrupt == INT_JIT_CRASH) {
 #ifdef GUEST_ARM64
             // The handler had to guess the guest's address from registers. It
-            // is sure of the host's, and the TLB knows whose that is.
-            if (crash_retry_count + 1 >= 16)
-                tlb_find_host_addr(tlb, jit_last_host_fault, &frame->cpu.segfault_addr);
+            // is sure of the host's, and the TLB knows whose that is, or else
+            // the page table (which this thread has locked).
+            struct mem *mem = container_of(tlb->mmu, struct mem, mmu);
+            addr_t fault_addr;
+            bool known = tlb_find_host_addr(tlb, jit_last_host_fault, &fault_addr) ||
+                    mem_find_host_addr(mem, jit_last_host_fault, &fault_addr);
+            if (known)
+                frame->cpu.segfault_addr = fault_addr;
+            // All that is in front of the instruction is done, and nothing of
+            // it: it is to be tried again, not the block, which would add to a
+            // register or move the stack once more each time.
+            fiber_fix_fault_pc(asbestos, frame, tlb);
+            if (frame->cpu.segfault_precise_pc != 0) {
+                frame->cpu.pc = frame->cpu.segfault_precise_pc;
+                frame->cpu.segfault_precise_pc = 0;
+            }
+            // Of a file that was cut there is nothing to try again.
+            if (known && mem_page_is_lost_locked(mem, fault_addr))
+                crash_retry_count = 16;
 #endif
             // Flush all caches to get fresh host pointers.
             tlb_flush(tlb);

@@ -3,6 +3,7 @@
 #include <poll.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include "kernel/touch.h"
 #include "kernel/calls.h"
 #include "kernel/ns.h"
 #include "util/hostfd.h"
@@ -192,10 +193,9 @@ static int futex_load(struct futex *futex, dword_t *out) {
     // (read before the lock goes: another thread may unmap it)
     read_wrlock(&current->mem->lock);
     dword_t *ptr = mem_ptr(current->mem, futex->addr, MEM_READ);
-    if (ptr != NULL)
-        *out = *ptr;
+    bool is_there = ptr != NULL && touch_guest(ptr, 4, *out = *ptr);
     read_wrunlock(&current->mem->lock);
-    return ptr == NULL;
+    return !is_there;
 }
 
 // Debug: per-thread record of the futex address currently being waited on
@@ -257,7 +257,7 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
         return _ENOMEM;
     if (uaddr == futex_watch_addr()) {
         dword_t rv = 0xdeadbeef; void *hp = NULL;
-        { dword_t *vp = mem_ptr(current->mem, uaddr, MEM_READ); if (vp) { rv = *vp; hp = vp; } }
+        { dword_t *vp = mem_ptr(current->mem, uaddr, MEM_READ); if (vp && touch_guest(vp, 4, rv = *vp)) hp = vp; }
         fprintf(stderr, "[fw] pid=%d WAIT uaddr=0x%llx expect_val=0x%x actual_mem=0x%x hostptr=%p %s\n",
                 current->pid, (unsigned long long)uaddr, val, rv, hp,
                 rv != val ? "(MISMATCH→EAGAIN)" : "(match→sleep)");
@@ -379,9 +379,10 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
             // Check value periodically (every ~100ms instead of every 10ms)
             read_wrlock(&current->mem->lock);
             dword_t *ptr = mem_ptr(current->mem, uaddr, MEM_READ);
-            bool changed = ptr != NULL && *ptr != val;
+            bool changed = false;
+            bool is_there = ptr != NULL && touch_guest(ptr, 4, changed = *ptr != val);
             read_wrunlock(&current->mem->lock);
-            if (ptr == NULL) { err = _EFAULT; break; }
+            if (!is_there) { err = _EFAULT; break; }
             if (changed) { err = 0; break; }
             // Debug: dump all threads' state once when stalled past a short
             // gated threshold (ISH_FUTEX_DBG=<seconds>). Helps diagnose which
@@ -396,7 +397,7 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
                 if (dbg_secs > 0 && stall_count == dbg_secs * 10 &&
                         __atomic_exchange_n(&dumped, 1, __ATOMIC_SEQ_CST) == 0) {
                     dword_t curval = 0xffffffff;
-                    { dword_t *vp = mem_ptr(current->mem, uaddr, MEM_READ); if (vp) curval = *vp; }
+                    { dword_t *vp = mem_ptr(current->mem, uaddr, MEM_READ); if (vp) touch_guest(vp, 4, curval = *vp); }
                     printk("FUTEX-DBG: pid=%d stalled %ds on uaddr=0x%x (curval=0x%x, waited-for val=%d)\n",
                            current->pid, stall_count/10, uaddr, curval, val);
                     lock(&pids_lock);
@@ -404,7 +405,7 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
                     list_for_each_entry(&current->group->threads, t, group_links) {
                         addr_t waddr = futex_dbg_get(t->pid);
                         dword_t wv = 0xffffffff;
-                        if (waddr) { dword_t *vp = mem_ptr(t->mem, waddr, MEM_READ); if (vp) wv = *vp; }
+                        if (waddr) { dword_t *vp = mem_ptr(t->mem, waddr, MEM_READ); if (vp) touch_guest(vp, 4, wv = *vp); }
                         printk("  thread pid=%d blocking=%d x8=%lld futex_uaddr=0x%llx curval=0x%x pc=0x%llx lr=0x%llx x0=0x%llx x1=0x%llx\n",
                                t->pid, t->blocking, (long long)t->cpu.regs[8],
                                (unsigned long long)waddr, wv,
@@ -598,7 +599,7 @@ static int futex_wakelike(int op, addr_t uaddr, dword_t wake_max, dword_t requeu
     unsigned woken = futex_wake_queue(futex, wake_max);
     if (uaddr == futex_watch_addr()) {
         dword_t mv = 0xdead; void *hp = NULL;
-        { dword_t *vp = mem_ptr(current->mem, uaddr, MEM_READ); if (vp) { mv = *vp; hp = vp; } }
+        { dword_t *vp = mem_ptr(current->mem, uaddr, MEM_READ); if (vp && touch_guest(vp, 4, mv = *vp)) hp = vp; }
         fprintf(stderr, "[fw] pid=%d WAKE 0x%llx woken=%u mem_after_wake=0x%x hostptr=%p\n",
                 current->pid, (unsigned long long)uaddr, woken, mv, hp);
     }
@@ -676,28 +677,20 @@ static int futex_wake_op(addr_t uaddr, dword_t wake_max1, addr_t uaddr2,
         read_wrunlock(&current->mem->lock);
         return _EFAULT;
     }
-    uint32_t oldval;
-    switch (op_code) {
-        case FUTEX_OP_SET:
-            oldval = __atomic_exchange_n(ptr, (uint32_t)oparg, __ATOMIC_SEQ_CST);
-            break;
-        case FUTEX_OP_ADD:
-            oldval = __atomic_fetch_add(ptr, (uint32_t)oparg, __ATOMIC_SEQ_CST);
-            break;
-        case FUTEX_OP_OR:
-            oldval = __atomic_fetch_or(ptr, (uint32_t)oparg, __ATOMIC_SEQ_CST);
-            break;
-        case FUTEX_OP_ANDN:
-            oldval = __atomic_fetch_and(ptr, (uint32_t)~oparg, __ATOMIC_SEQ_CST);
-            break;
-        case FUTEX_OP_XOR:
-            oldval = __atomic_fetch_xor(ptr, (uint32_t)oparg, __ATOMIC_SEQ_CST);
-            break;
-        default:
-            read_wrunlock(&current->mem->lock);
-            return _ENOSYS;
+    if (op_code < FUTEX_OP_SET || op_code > FUTEX_OP_XOR) {
+        read_wrunlock(&current->mem->lock);
+        return _ENOSYS;
     }
+    uint32_t oldval = 0;
+    bool is_there = touch_guest(ptr, 4,
+        oldval = op_code == FUTEX_OP_SET ? __atomic_exchange_n(ptr, (uint32_t) oparg, __ATOMIC_SEQ_CST) :
+                 op_code == FUTEX_OP_ADD ? __atomic_fetch_add(ptr, (uint32_t) oparg, __ATOMIC_SEQ_CST) :
+                 op_code == FUTEX_OP_OR ? __atomic_fetch_or(ptr, (uint32_t) oparg, __ATOMIC_SEQ_CST) :
+                 op_code == FUTEX_OP_ANDN ? __atomic_fetch_and(ptr, (uint32_t) ~oparg, __ATOMIC_SEQ_CST) :
+                                            __atomic_fetch_xor(ptr, (uint32_t) oparg, __ATOMIC_SEQ_CST));
     read_wrunlock(&current->mem->lock);
+    if (!is_there)
+        return _EFAULT;
 
     int32_t sold = (int32_t)oldval;
     bool cmp_true;
@@ -749,6 +742,17 @@ static bool futex_pi_has_waiters(addr_t uaddr) {
     return waiters;
 }
 
+// The word of a lock, each false if its page is gone.
+static bool word_load(uint32_t *ptr, uint32_t *value) {
+    return touch_guest(ptr, 4, *value = __atomic_load_n(ptr, __ATOMIC_SEQ_CST));
+}
+static bool word_store(uint32_t *ptr, uint32_t value) {
+    return touch_guest(ptr, 4, __atomic_store_n(ptr, value, __ATOMIC_SEQ_CST));
+}
+static bool word_change(uint32_t *ptr, uint32_t old, uint32_t new, bool *done) {
+    return touch_guest(ptr, 4, *done = __atomic_compare_exchange_n(ptr, &old, new, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+}
+
 // One attempt to take the lock. 0 if taken, _EAGAIN with *seen set to the
 // word (FUTEX_WAITERS now set in it) if someone else owns it.
 static int futex_pi_try(addr_t uaddr, bool set_waiters, dword_t *seen) {
@@ -763,9 +767,12 @@ static int futex_pi_try(addr_t uaddr, bool set_waiters, dword_t *seen) {
         goto out;
     }
     for (;;) {
-        uint32_t old = __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
+        uint32_t old, new;
+        bool done;
+        err = _EFAULT;
+        if (!word_load(ptr, &old))
+            break;
         uint32_t owner = old & FUTEX_TID_MASK_;
-        uint32_t new;
         if (owner == tid) {
             err = _EDEADLK;
             break;
@@ -773,7 +780,9 @@ static int futex_pi_try(addr_t uaddr, bool set_waiters, dword_t *seen) {
         if (owner == 0) {
             new = tid | (old & FUTEX_OWNER_DIED_) |
                 (futex_pi_has_waiters(uaddr) ? FUTEX_WAITERS_ : 0);
-            if (__atomic_compare_exchange_n(ptr, &old, new, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            if (!word_change(ptr, old, new, &done))
+                break;
+            if (done) {
                 err = 0;
                 break;
             }
@@ -784,7 +793,9 @@ static int futex_pi_try(addr_t uaddr, bool set_waiters, dword_t *seen) {
             break;
         }
         new = old | FUTEX_WAITERS_;
-        if (new == old || __atomic_compare_exchange_n(ptr, &old, new, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        if (new != old && !word_change(ptr, old, new, &done))
+            break;
+        if (new == old || done) {
             *seen = new;
             err = _EAGAIN;
             break;
@@ -831,12 +842,12 @@ static int futex_unlock_pi(addr_t uaddr) {
     futex_slock(stripe);
     read_wrlock(&current->mem->lock);
     uint32_t *ptr = mem_ptr(current->mem, uaddr, MEM_WRITE);
-    if (ptr == NULL) {
+    uint32_t old;
+    if (ptr == NULL || !word_load(ptr, &old)) {
         read_wrunlock(&current->mem->lock);
         futex_sunlock(stripe);
         return _EFAULT;
     }
-    uint32_t old = __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
     if ((old & FUTEX_TID_MASK_) != tid) {
         read_wrunlock(&current->mem->lock);
         futex_sunlock(stripe);
@@ -852,11 +863,11 @@ static int futex_unlock_pi(addr_t uaddr) {
     // the next owner's unlock comes here too. Only the owner may change the
     // word while it is owned, so a plain store is enough.
     futex_wake_queue(f, 1);
-    __atomic_store_n(ptr, list_empty(&f->queue) ? 0 : FUTEX_WAITERS_, __ATOMIC_SEQ_CST);
+    bool is_there = word_store(ptr, list_empty(&f->queue) ? 0 : FUTEX_WAITERS_);
     futex_put_unlocked(f);
     read_wrunlock(&current->mem->lock);
     futex_sunlock(stripe);
-    return 0;
+    return is_there ? 0 : _EFAULT;
 }
 
 static dword_t sys_futex_(addr_t uaddr, dword_t op, dword_t val, addr_t timeout_or_val2, addr_t uaddr2, dword_t val3);
