@@ -85,12 +85,45 @@ static void descriptors(void) {
     close(f);
 }
 
+static char big[1 << 20];
+static int untouched(size_t from, size_t to) {
+    for (size_t i = from; i < to; i++)
+        if (big[i] != 0x55)
+            return 0;
+    return 1;
+}
+
+static void sizes(void) {
+    char name[] = "/tmp/files-XXXXXX";
+    int f = mkstemp(name);
+    check("a file of three bytes", write(f, "abc", 3) == 3);
+    memset(big, 0x55, sizeof(big));
+    struct iovec v[2] = {{big, 1}, {big + 100, sizeof(big) - 100}};
+    lseek(f, 0, SEEK_SET);
+    check("readv fills what was read", readv(f, v, 2) == 3 && big[0] == 'a' && big[100] == 'b' && big[101] == 'c');
+    check("and nothing behind it", untouched(1, 100) && untouched(102, sizeof(big)));
+    check("readv of too many pieces", FAILS(EINVAL, SYS_readv, f, v, 1 << 30) && FAILS(EINVAL, SYS_writev, f, v, 1025));
+    memset(big, 0x55, sizeof(big));
+    CALL(SYS_pread64, f, big, 0xffffffffu, 0);
+    check("pread of 4 GB less one", r == 3 && untouched(3, sizeof(big)));
+    CALL(SYS_pwrite64, f, big + sizeof(big) - 8, 0xffffffffu, 0);
+    check("pwrite of as much, from too little", r == -1 ? errno == EFAULT : r < (long) sizeof(big));
+    symlink(name, "/tmp/files-link");
+    check("readlink into less than nothing", FAILS(EINVAL, SYS_readlinkat, AT_FDCWD, "/tmp/files-link", big, -1) &&
+            FAILS(EINVAL, SYS_readlinkat, AT_FDCWD, "/tmp/files-link", big, 0));
+    check("readlink into a lot", CALL(SYS_readlinkat, AT_FDCWD, "/tmp/files-link", big, INT_MAX) == (long) strlen(name));
+    unlink("/tmp/files-link");
+    unlink(name);
+    close(f);
+}
+
 int main(void) {
     alarm(60);
     names();
     pipes();
     devices();
     descriptors();
+    sizes();
     printf("%d passed, %d failed\n", passed, failed);
     return failed != 0;
 }
