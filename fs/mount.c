@@ -191,6 +191,8 @@ bool mount_param_flag(const char *info, const char *flag) {
 
 #define MS_SUPPORTED (MS_READONLY_|MS_NOSUID_|MS_NODEV_|MS_NOEXEC_|MS_SILENT_)
 #define MS_FLAGS (MS_READONLY_|MS_NOSUID_|MS_NODEV_|MS_NOEXEC_)
+// How the times of reading are kept: the host does as it does.
+#define MS_TIMES (1 << 10 | 1 << 11 | 1 << 21 | 1 << 24 | 1 << 25)
 
 dword_t sys_mount(addr_t source_addr, addr_t point_addr, addr_t type_addr, dword_t flags, addr_t data_addr) {
     char source[MAX_PATH];
@@ -209,6 +211,7 @@ dword_t sys_mount(addr_t source_addr, addr_t point_addr, addr_t type_addr, dword
         return _EFAULT;
     STRACE("mount(\"%s\", \"%s\", \"%s\", %#x, \"%s\")", source, point_raw, type, flags, data_addr != 0 ? data : NULL);
 
+    flags &= ~MS_TIMES;
     if (flags & ~MS_SUPPORTED) {
         FIXME("missing mount flags %#x", flags & ~MS_SUPPORTED);
         return _EINVAL;

@@ -1269,6 +1269,18 @@ else
     echo "FAIL: ash shift loop, exit ${out##*rc=} (124: timed out)"
     status=1
 fi
+# Mounts.
+echo
+echo "########## mounts ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_mounts" tests/regress/regress_mounts.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_mounts 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_mounts"
+else
+    echo "failed to build regress_mounts" >&2
+    status=1
+fi
 
 echo
 echo "########## cp regressions ##########"
