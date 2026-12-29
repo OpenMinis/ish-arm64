@@ -75,7 +75,7 @@ bool platform_punch_hole(int fd, off_t at, off_t size);
 
 // Whether a file can be cut while it is mapped: the pages behind its end are gone then,
 // which is SIGBUS for the program that touches them. Windows refuses.
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PLATFORM_NT)
 #define PLATFORM_CUTS_MAPPED 0
 #else
 #define PLATFORM_CUTS_MAPPED 1

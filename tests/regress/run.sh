@@ -827,6 +827,19 @@ else
     status=1
 fi
 
+# A file that is cut while it is mapped.
+echo
+echo "########## a file that is cut while it is mapped ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_cut_while_mapped" tests/regress/regress_cut_while_mapped.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_cut_while_mapped 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_cut_while_mapped"
+else
+    echo "failed to build regress_cut_while_mapped" >&2
+    status=1
+fi
+
 # What a program sees of itself at a fault.
 echo
 echo "########## what a program sees of itself at a fault ##########"
