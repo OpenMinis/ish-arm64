@@ -324,6 +324,19 @@ else
 
 fi
 
+# Whom a program runs as.
+echo
+echo "########## whom a program runs as ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_exec_ids" tests/regress/regress_exec_ids.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_exec_ids 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_exec_ids"
+else
+    echo "failed to build regress_exec_ids" >&2
+    status=1
+fi
+
 # Signals against blocking calls: the output must equal the expected file,
 # which is what a real arm64 Alpine prints. Staged through the guest so it
 # works on a fakefs as well; the ^C-on-a-pty cases (5*) need a /dev/ptmx,

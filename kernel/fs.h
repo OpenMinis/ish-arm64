@@ -152,6 +152,9 @@ bool mount_param_flag(const char *info, const char *flag);
 #define O_NOATIME_ (1 << 18)
 #define O_CLOEXEC_ (1 << 19)
 #define O_PATH_ (1 << 21)
+// Of the kernel alone: to run the file, which takes the right to do that and
+// not the one to read it.
+#define O_EXEC_ (1 << 30)
 
 // generic ioctls
 #define FIONREAD_ 0x541b

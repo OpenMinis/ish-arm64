@@ -107,7 +107,8 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     // O_PATH: a name for the file, not an open file. Linux looks at no other
     // flag with it, asks for no permission on the file, and opens anything:
     // a symlink itself with O_NOFOLLOW, a socket, a device nobody drives.
-    bool path_only = flags & O_PATH_;
+    bool path_only = flags & O_PATH_, to_run = flags & O_EXEC_;
+    flags &= ~O_EXEC_;
     if (path_only)
         flags &= O_PATH_ | O_NOFOLLOW_ | O_DIRECTORY_ | O_CLOEXEC_;
     if (flags & O_RDWR_ && flags & O_WRONLY_)
@@ -221,7 +222,8 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     fd->flags = flags;
 
     int accmode;
-    if (flags & O_RDWR_) accmode = AC_R | AC_W;
+    if (to_run) accmode = AC_X;
+    else if (flags & O_RDWR_) accmode = AC_R | AC_W;
     else if (flags & O_WRONLY_) accmode = AC_W;
     else accmode = AC_R;
     // who made it has it open, whatever its mode says from then on

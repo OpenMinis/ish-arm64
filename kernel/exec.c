@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "misc.h"
 #include "kernel/calls.h"
@@ -236,6 +237,19 @@ static addr_t find_hole_for_elf(exec_elf_header *header, exec_prg_header *ph) {
     pages_t size = first < last ? PAGE_ROUND_UP(last) - PAGE(first) : 0;
     page_t hole = pt_find_hole(current->mem, size);
     return hole == BAD_PAGE ? NO_HOLE : (addr_t) hole << PAGE_BITS;
+}
+
+// Who the program runs as that is being started; it is told so on its stack.
+static __thread struct { uid_t_ euid, egid; } becomes;
+static bool becomes_secure(void) {
+    return becomes.euid != current->uid || becomes.egid != current->gid;
+}
+
+static bool is_watched(void) {
+    lock(&pids_lock);
+    bool watched = current->ptrace.traced && (current->parent == NULL || current->parent->euid != 0);
+    unlock(&pids_lock);
+    return watched;
 }
 
 static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, struct exec_args envp) {
@@ -546,11 +560,11 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
         {AX_BASE, interp_base},
         {AX_FLAGS, 0},
         {AX_ENTRY, bias + header.entry_point},
-        {AX_UID, 0},
-        {AX_EUID, 0},
-        {AX_GID, 0},
-        {AX_EGID, 0},
-        {AX_SECURE, 0},
+        {AX_UID, current->uid},
+        {AX_EUID, becomes.euid},
+        {AX_GID, current->gid},
+        {AX_EGID, becomes.egid},
+        {AX_SECURE, becomes_secure()},
         {AX_RANDOM, random_addr},
         {AX_HWCAP2, 0}, // suck that too
         {AX_EXECFN, file_addr},
@@ -818,7 +832,7 @@ static int shebang_exec(struct fd *fd, const char *file, struct exec_args argv, 
     memcpy(new_argv_buf + n, argv_rest.args, args_rest_size);
     new_argv.count += argv_rest.count;
 
-    struct fd *interpreter_fd = generic_open(interpreter, O_RDONLY_, 0);
+    struct fd *interpreter_fd = generic_open(interpreter, O_RDONLY_ | O_EXEC_, 0);
     if (IS_ERR(interpreter_fd))
         return PTR_ERR(interpreter_fd);
     int err = format_exec(interpreter_fd, interpreter, new_argv, envp);
@@ -830,7 +844,7 @@ int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) 
     ISH_SIGNPOST_SCOPE_BEGIN(exec, "execve", _exec_spid);
     ISH_SIGNPOST_EVENT(exec, "execve_path", "path=%{public}s", file);
 
-    struct fd *fd = generic_open(file, O_RDONLY, 0);
+    struct fd *fd = generic_open(file, O_RDONLY_ | O_EXEC_, 0);
     if (IS_ERR(fd))
         return PTR_ERR(fd);
 
@@ -844,28 +858,40 @@ int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) 
     int err;
 
     // if nobody has permission to execute, it should be safe to not execute
-    if (!(stat.mode & 0111)) {
+    if (!(stat.mode & 0111) || !S_ISREG(stat.mode)) {
         fd_close(fd);
         return _EACCES;
     }
 
+    // setuid/setgid, which no_new_privs turns off, and somebody who looks on
+    // and could not become that user
+    becomes.euid = current->euid;
+    becomes.egid = current->egid;
+    if (!current->no_new_privs && !is_watched()) {
+        if (stat.mode & S_ISUID)
+            becomes.euid = stat.uid;
+        if ((stat.mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP))
+            becomes.egid = stat.gid;
+    }
     err = format_exec(fd, file, argv, envp);
-    if (err == _ENOEXEC)
+    if (err == _ENOEXEC) {
+        // not for scripts: another file may be there when it is opened again
+        becomes.euid = current->euid;
+        becomes.egid = current->egid;
         err = shebang_exec(fd, file, argv, envp);
+    }
+    // who may not read the program does not read its memory either
+    const bool readable = access_check(&stat, AC_R) >= 0;
     fd_close(fd);
     if (err < 0)
         return err;
 
     current->keepcaps = current->kept_setid = false;
-    // setuid/setgid, which no_new_privs turns off
-    if ((stat.mode & S_ISUID) && !current->no_new_privs) {
-        current->suid = current->euid;
-        current->euid = stat.uid;
-    }
-    if ((stat.mode & S_ISGID) && !current->no_new_privs) {
-        current->sgid = current->egid;
-        current->egid = stat.gid;
-    }
+    if (becomes.euid != current->euid || becomes.egid != current->egid)
+        current->pdeath_signal = 0;
+    // What was saved goes: who gave root away does not get it back.
+    current->euid = current->suid = becomes.euid;
+    current->egid = current->sgid = becomes.egid;
 
     // save current->comm
     lock(&current->general_lock);
@@ -896,7 +922,7 @@ int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) 
     unlock(&current->sighand->lock);
 
     current->did_exec = true;
-    current->undumpable = false;
+    current->undumpable = becomes_secure() || !readable;
     vfork_notify(current);
 
     if (current->ptrace.traced) {
