@@ -1743,6 +1743,7 @@ static bool emit_simd(struct em *e, uint32_t x) {
     } else if (!scalar && (x & 0x9F200C00u) == 0x0E200000u) {                 // three different (widening, narrowing)
         unsigned op = (x >> 12) & 15;
         if (op == 0xE) {                                                       // pmull / pmull2
+            if (size == 3 && !(guest_arm64_hwcap() >> 4 & 1)) return false;    // that of 64 bits is optional
             if (U || (size != 0 && size != 3)) return false;
         } else if (size == 3 || op == 0xF) {
             return false;

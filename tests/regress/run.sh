@@ -1237,6 +1237,11 @@ else
     echo "failed to build regress_crypto" >&2
     status=1
 fi
+    for host in "" 0; do   # and as on a host without the instructions
+        out=$(ISH_HOST_CRYPTO=$host timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_crypto 2>/dev/null; echo "rc=$?")
+        echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+        echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    done
 # The issue's own trigger: busybox ash's `shift`, hot.
 out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/sh -c \
     'f() { shift; }; i=0; while [ $i -lt 200 ]; do f a b c d e; i=$((i+1)); done; echo shift-ok' < /dev/null 2>/dev/null; echo "rc=$?")

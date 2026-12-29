@@ -427,6 +427,8 @@ extern void gadget_sqrdmulh_elem_vec(void);// SQRDMULH Vd, Vn, Vm[idx] (sat roun
 extern void gadget_sqdmull_elem_vec(void); // SQDMULL Vd, Vn, Vm[idx] (sat doubling mul long by element)
 extern void gadget_sqdmlal_elem_vec(void); // SQDMLAL Vd, Vn, Vm[idx] (sat doubling mul-accum long by element)
 extern void gadget_sqdmlsl_elem_vec(void); // SQDMLSL Vd, Vn, Vm[idx] (sat doubling mul-subtract long by element)
+extern unsigned char ish_host_crypto;      // crypto_helpers.c
+extern void gadget_crypto_soft(void);      // AES, PMULL of 64 bits, SHA1 and SHA2 on a host without them
 extern void gadget_aese(void);             // AESE Vd.16B, Vn.16B (AES encrypt)
 extern void gadget_aesd(void);             // AESD Vd.16B, Vn.16B (AES decrypt)
 extern void gadget_aesmc(void);            // AESMC Vd.16B, Vn.16B (AES mix columns)
@@ -6688,6 +6690,15 @@ skip_three_different:
         gen(state, (uintptr_t) gadget_ext_vec);
         // Pack: rd | rn<<8 | rm<<16 | imm4<<24 | Q<<28
         gen(state, rd | (rn << 8) | (rm << 16) | (imm4 << 24) | (Q << 28));
+        return 1;
+    }
+
+    if (!ish_host_crypto && ((insn & 0xffffcc00) == 0x4e284800 ||       // AESE, AESD, AESMC, AESIMC
+            (insn & 0xbfe0fc00) == 0x0ee0e000 ||                        // PMULL and PMULL2 of 64 bits
+            ((insn & 0xffffcc00) == 0x5e280800 && (insn & 0x3000) != 0x3000) ||     // SHA1H, SHA1SU1, SHA256SU0
+            ((insn & 0xffe08c00) == 0x5e000000 && (insn & 0x7000) != 0x7000))) {    // the others of SHA1 and SHA2
+        gen(state, (uintptr_t) gadget_crypto_soft);
+        gen(state, insn);
         return 1;
     }
 
