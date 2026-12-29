@@ -71,6 +71,9 @@ struct proc_dir_entry {
     // Only who has opened it writes to it: a program with more rights may be
     // given it, for something else.
     bool by_opener;
+    // A switch or a path of the host's: nothing for a container, that is, for who
+    // has a mount namespace of its own.
+    bool host;
 
     struct proc_dir_entry *parent;
     atomic_int inode;   // given out by proc_entry_inode

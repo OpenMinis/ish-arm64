@@ -3,6 +3,7 @@
 #include <string.h>
 #include "fs/stat.h"
 #include "fs/proc.h"
+#include "kernel/ns.h"
 #include "kernel/task.h"
 
 mode_t_ proc_entry_mode(struct proc_entry *entry) {
@@ -72,9 +73,12 @@ bool proc_dir_read(struct proc_entry *entry, unsigned long *index, struct proc_e
         return entry->meta->readdir(entry, index, next_entry);
 
     if (entry->meta->children) {
-        if (*index >= entry->meta->children->count)
+        struct proc_children *children = entry->meta->children;
+        while (*index < children->count && children->entries[*index].host && ns_current(NS_MNT) != mnt_ns_type.first)
+            (*index)++;
+        if (*index >= children->count)
             return false;
-        next_entry->meta = &entry->meta->children->entries[*index];
+        next_entry->meta = &children->entries[*index];
         next_entry->pid = entry->pid;
         next_entry->fd = entry->fd;
         (*index)++;
