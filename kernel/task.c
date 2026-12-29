@@ -104,6 +104,9 @@ struct task *task_create_(struct task *parent) {
     // permanent one-interrupt-per-block storm in the child.
     task->cpu.poked_ptr = &task->cpu._poked;
     task->cpu._poked = false;
+#if defined(GUEST_ARM64)
+    task->cpu._in_code = false;
+#endif
     cpu_poll_init(&task->cpu);   // its own, not the parent's
 #if ISH_MAC_OPT
     task->hvf_vcpu = 0;

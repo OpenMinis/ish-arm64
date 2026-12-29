@@ -1756,7 +1756,20 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         jit_poll_ready(&frame->cpu);
 #endif
 #endif
+#if defined(ISH_JIT) && defined(GUEST_ARM64)
+        // cpu_poke() sets the flag and then looks whether this thread is in
+        // guest code; here it is the other way round, so one of the two sees
+        // the other. A poke between two runs then costs no fault.
+        bool *in_code = frame->cpu.poked_ptr + 1;
+        __atomic_store_n(in_code, true, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(frame->cpu.poked_ptr, __ATOMIC_SEQ_CST))
+            interrupt = INT_NONE;   // seen to below
+        else
+            interrupt = fiber_enter(block, frame, tlb);
+        __atomic_store_n(in_code, false, __ATOMIC_RELEASE);
+#else
         interrupt = fiber_enter(block, frame, tlb);
+#endif
         in_jit = 0;
         jit_frame = NULL;
 #if defined(ISH_JIT) && defined(GUEST_ARM64)
@@ -2208,7 +2221,8 @@ void cpu_poke(struct cpu_state *cpu) {
     vm_poke(cpu);
 #endif
 #if defined(ISH_JIT) && defined(GUEST_ARM64)
-    jit_poll_disarm(cpu);   // native code polls instead of counting: make its next poll fault
+    if (__atomic_load_n(cpu->poked_ptr + 1, __ATOMIC_SEQ_CST))
+        jit_poll_disarm(cpu);   // native code polls instead of counting: make its next poll fault
 #endif
 }
 

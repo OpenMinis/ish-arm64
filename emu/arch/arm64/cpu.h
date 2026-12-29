@@ -90,6 +90,9 @@ struct cpu_state {
     // Access atomically
     bool *poked_ptr;
     bool _poked;
+    // Right behind it, found over poked_ptr as well: whether the thread is in
+    // guest code, or about to be (run loop, cpu_poke()).
+    bool _in_code;
 
     // The arm64 JIT's poll page (asbestos/guest-arm64/jit.c, ISH_JIT_POLL):
     // native code reads a byte of it at every back edge, and a poke makes it
