@@ -133,7 +133,7 @@ static void get_child_names(struct proc_entry *entry, unsigned long index) {
     }
 }
 
-static bool proc_ish_underlying_defaults_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+static bool proc_ish_underlying_defaults_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry) {
     get_child_names(entry, *index);
     if (entry->child_names == NULL || entry->child_names[*index] == NULL)
         return false;
@@ -143,7 +143,7 @@ static bool proc_ish_underlying_defaults_readdir(struct proc_entry *entry, unsig
     return true;
 }
 
-static bool proc_ish_defaults_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+static bool proc_ish_defaults_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry) {
     get_child_names(entry, *index);
     char *friendly_name;
     do {

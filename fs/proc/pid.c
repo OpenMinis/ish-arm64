@@ -488,18 +488,18 @@ static void proc_maps_print(struct task *task, struct proc_data *buf, enum maps_
                 path_from_root(path);
         }
 #ifdef GUEST_64BIT
-        proc_printf(buf, "%012llx-%012llx %c%c%c%c %08lx 00:00 %-10d %s\n",
+        proc_printf(buf, "%012llx-%012llx %c%c%c%c %08llx 00:00 %-10d %s\n",
                 (unsigned long long)(start << PAGE_BITS),
                 (unsigned long long)(end << PAGE_BITS),
 #else
-        proc_printf(buf, "%08x-%08x %c%c%c%c %08lx 00:00 %-10d %s\n",
+        proc_printf(buf, "%08x-%08x %c%c%c%c %08llx 00:00 %-10d %s\n",
                 start << PAGE_BITS, end << PAGE_BITS,
 #endif
                 start_pt->flags & P_READ ? 'r' : '-',
                 start_pt->flags & P_WRITE ? 'w' : '-',
                 start_pt->flags & P_EXEC ? 'x' : '-',
                 start_pt->flags & P_SHARED ? '-' : 'p',
-                (unsigned long) data->file_offset, // offset
+                (unsigned long long) data->file_offset, // offset
                 0, // inode
                 path);
         if (kind == SMAPS) {
@@ -569,7 +569,7 @@ static struct proc_dir_entry proc_pid_fdinfo_file;
 // The open descriptors of a task, as entries of the given kind: the links in
 // fd/ or the files in fdinfo/.
 static bool proc_pid_fds_readdir(struct proc_dir_entry *meta, struct proc_entry *entry,
-        unsigned long *index, struct proc_entry *next_entry) {
+        uint64_t *index, struct proc_entry *next_entry) {
     struct task *task = proc_get_task(entry);
     // Task exited while its /proc/<pid>/fd dir was being iterated (e.g.
     // `find /proc` racing short-lived children). This function returns bool —
@@ -598,11 +598,11 @@ static bool proc_pid_fds_readdir(struct proc_dir_entry *meta, struct proc_entry 
     return any_left;
 }
 
-static bool proc_pid_fd_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+static bool proc_pid_fd_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry) {
     return proc_pid_fds_readdir(&proc_pid_fd, entry, index, next_entry);
 }
 
-static bool proc_pid_fdinfo_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+static bool proc_pid_fdinfo_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry) {
     return proc_pid_fds_readdir(&proc_pid_fdinfo_file, entry, index, next_entry);
 }
 
@@ -793,7 +793,7 @@ static int proc_pid_task_readlink(struct proc_entry *entry, char *buf) {
 static struct proc_dir_entry proc_pid_task;
 
 // The threads by number, the smallest that is not below *index next.
-static bool proc_pid_task_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+static bool proc_pid_task_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry) {
     struct task *task = proc_get_task(entry);
     if (task == NULL)
         return false;

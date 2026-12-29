@@ -120,7 +120,7 @@ static void sys_net_if_getname(struct proc_entry *entry, char *buf) {
     strcpy(buf, sys_net_find(entry, &l) ? l.name : "?");
 }
 static struct proc_dir_entry sys_net_if = {NULL, S_IFDIR, .getname = sys_net_if_getname, .children = &sys_net_if_children};
-static bool sys_net_readdir(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
+static bool sys_net_readdir(struct proc_entry *UNUSED(entry), uint64_t *index, struct proc_entry *next_entry) {
     struct netlink_host_link *links;
     struct netlink_host_addr *addrs;
     size_t n_links, n_addrs;
@@ -133,7 +133,7 @@ static bool sys_net_readdir(struct proc_entry *UNUSED(entry), unsigned long *ind
     netlink_host_free(links, addrs);
     return more;
 }
-bool proc_readdir_none(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry);
+bool proc_readdir_none(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry);
 struct proc_children sys_class_children = PROC_CHILDREN({
     // Empty classes: no block devices, batteries, fans or thermal zones to
     // show, but the directories exist, as psutil's sensors_* and glances expect.
@@ -541,7 +541,7 @@ struct proc_dir_entry proc_net_entries[] = {
 };
 #define PROC_NET_LEN (sizeof(proc_net_entries)/sizeof(proc_net_entries[0]))
 
-static bool proc_net_readdir(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
+static bool proc_net_readdir(struct proc_entry *UNUSED(entry), uint64_t *index, struct proc_entry *next_entry) {
     if (*index < PROC_NET_LEN) {
         *next_entry = (struct proc_entry) {&proc_net_entries[*index], *index, NULL, NULL, 0, 0};
         (*index)++;

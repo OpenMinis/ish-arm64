@@ -62,7 +62,7 @@ static int proc_lookup(struct mount *mount, const char *path, struct proc_entry 
         if (err < 0)
             break;
 
-        unsigned long index = 0;
+        uint64_t index = 0;
         struct proc_entry next_entry = {0};
         char entry_name[MAX_NAME];
         bool named = entry->meta->lookup != NULL && entry->meta->lookup(component, &next_entry);
@@ -294,7 +294,7 @@ static int proc_readdir(struct fd *fd, struct dir_entry *entry) {
         fd->offset++;
         return 1;
     }
-    unsigned long index = fd->offset - 2;
+    uint64_t index = fd->offset - 2;
     struct proc_entry proc_entry = {0};
     bool any_left = proc_dir_read(&fd->proc.entry, &index, &proc_entry);
     fd->offset = index + 2;

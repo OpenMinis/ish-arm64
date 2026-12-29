@@ -101,7 +101,7 @@ static struct {
     bool fallback;
     bool icmp;
 } routes;
-static long entry_retry_at_ms; // breaker: entry unreachable until then
+static int64_t entry_retry_at_ms; // breaker: entry unreachable until then
 static bool entry_was_down;
 
 static atomic_uint next_conn_id;
@@ -145,13 +145,13 @@ struct xnet_conn {
     bool have_self;
     uint8_t self[16];  // this node's tailnet address of the same family
     char text[64];     // the destination, for the log
-    long start_ms;
+    int64_t start_ms;
 };
 
-static long now_ms(void) {
+static int64_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long) ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+    return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static void wipe(void *p, size_t n) {
@@ -168,12 +168,12 @@ static void wipe(void *p, size_t n) {
 // flood the log: at most XNET_PASS_LOG_BURST of them per 10 s.
 #define XNET_PASS_LOG_BURST 40
 static lock_t log_lock = LOCK_INITIALIZER;
-static long pass_log_window;
+static int64_t pass_log_window;
 static unsigned pass_log_count, pass_log_dropped;
 
 static bool pass_log_allowed(void) {
     lock(&log_lock);
-    long now = now_ms();
+    int64_t now = now_ms();
     if (now - pass_log_window >= 10000) {
         if (pass_log_dropped)
             printk("[Net][Xparent] %u pass lines not logged in the last 10s\n", pass_log_dropped);
@@ -534,7 +534,7 @@ size_t ish_xnet_describe(char *buf, size_t size) {
 // Send or receive exactly len bytes on the non-blocking socket s by the
 // deadline. Returns 0, or -1 with errno set (ETIMEDOUT at the deadline,
 // ECONNRESET if the entry closed). *cancel, if given, is polled each second.
-static int xfer(int s, void *buf, size_t len, bool sending, long deadline,
+static int xfer(int s, void *buf, size_t len, bool sending, int64_t deadline,
         bool (*cancel)(void *), void *cancel_arg) {
     char *p = buf;
     while (len > 0) {
@@ -552,7 +552,7 @@ static int xfer(int s, void *buf, size_t len, bool sending, long deadline,
             continue;
         if (errno != EAGAIN && errno != EWOULDBLOCK)
             return -1;
-        long left = deadline - now_ms();
+        int64_t left = deadline - now_ms();
         if (left <= 0) {
             errno = ETIMEDOUT;
             return -1;
@@ -580,7 +580,7 @@ static int entry_open(int domain, uint16_t port, const char *user, const char *p
     setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
     fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
-    long deadline = now_ms() + atomic_load(&entry_ms);
+    int64_t deadline = now_ms() + atomic_load(&entry_ms);
 
     *stage = "entry-connect";
     int res;
@@ -750,7 +750,7 @@ static bool guest_gone(void *arg) {
 static void *wait_for_reply(void *arg) {
     struct xnet_conn *c = arg;
     struct fd *fd = c->fd;
-    long deadline = c->start_ms + XNET_REPLY_MS;
+    int64_t deadline = c->start_ms + XNET_REPLY_MS;
     uint8_t head[4];
     int err = 0;
     int res = xfer(c->side_fd, head, 4, false, deadline, guest_gone, fd);
@@ -770,7 +770,7 @@ static void *wait_for_reply(void *arg) {
         if (res == 0)
             res = xfer(c->side_fd, rest, len, false, deadline, guest_gone, fd);
     }
-    long ms = now_ms() - c->start_ms;
+    long ms = (long) (now_ms() - c->start_ms);
     int saved_errno = errno;
     stats.pending--;
     errno = saved_errno;
@@ -891,12 +891,12 @@ static int wait_settled(struct xnet_conn *c, int real_fd) {
     struct timeval tv = {};
     socklen_t tv_len = sizeof(tv);
     getsockopt(real_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &tv_len);
-    long limit = (long) tv.tv_sec * 1000 + tv.tv_usec / 1000;
-    long deadline = limit > 0 ? now_ms() + limit : 0;
+    int64_t limit = (int64_t) tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    int64_t deadline = limit > 0 ? now_ms() + limit : 0;
     while (c->state == XC_SETUP || c->state == XC_PENDING) {
         long slice = 1000;
         if (deadline != 0) {
-            long left = deadline - now_ms();
+            int64_t left = deadline - now_ms();
             if (left <= 0)
                 return _EINPROGRESS;
             if (left < slice)
@@ -1638,7 +1638,7 @@ struct xnet_udp {
 // Associations that could not be made for a reason other than the entry
 // being unreachable (an entry without UDP, say): UDP goes out directly (or
 // fails with fail_closed) until then, TCP is not affected.
-static long udp_retry_at_ms;
+static int64_t udp_retry_at_ms;
 
 static bool dst_from_sockaddr(const void *sa_, socklen_t len, struct xdst *d) {
     const struct sockaddr *sa = sa_;
@@ -1808,7 +1808,7 @@ static int udp_decide(int real_fd, int domain, const struct xdst *d, const char 
         route = UR_MAIN;
     }
     if (route != UR_DIRECT) {
-        long now = now_ms();
+        int64_t now = now_ms();
         if (now < entry_retry_at_ms || now < udp_retry_at_ms) {
             if (routes.fail_closed) {
                 stats.udp_refused_closed++;
@@ -1924,7 +1924,7 @@ static int assoc_open(struct xnet_udp *u, int real_fd, int kind, const char **st
     // UDP ASSOCIATE, declaring where the datagrams come from: the guest
     // socket's port on the loopback (the entry takes no others).
     *stage = "associate";
-    long deadline = now_ms() + atomic_load(&entry_ms);
+    int64_t deadline = now_ms() + atomic_load(&entry_ms);
     uint8_t req[10] = {5, 3, 0, 1, 127, 0, 0, 1, (uint8_t) (lport >> 8), (uint8_t) lport};
     uint8_t head[4], addr[16], pb[2];
     if (xfer(s, req, sizeof(req), true, deadline, NULL, NULL) < 0 ||

@@ -746,7 +746,7 @@ static int proc_show_interrupts(struct proc_entry *UNUSED(entry), struct proc_da
 }
 // An empty directory: /sys/block and the like, which lsblk, blkid and
 // psutil's disk counters look through; there are no block devices here.
-bool proc_readdir_none(struct proc_entry *UNUSED(entry), unsigned long *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
+bool proc_readdir_none(struct proc_entry *UNUSED(entry), uint64_t *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
     return false;
 }
 static int proc_show_softirqs(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
@@ -894,7 +894,7 @@ struct proc_dir_entry proc_root_entries[] = {
 };
 #define PROC_ROOT_LEN sizeof(proc_root_entries)/sizeof(proc_root_entries[0])
 
-static bool proc_root_readdir(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
+static bool proc_root_readdir(struct proc_entry *UNUSED(entry), uint64_t *index, struct proc_entry *next_entry) {
     if (*index < PROC_ROOT_LEN) {
         *next_entry = (struct proc_entry) {&proc_root_entries[*index], *index, NULL, NULL, 0, 0};
         (*index)++;
@@ -1112,7 +1112,7 @@ static void sys_cache_index_getname(struct proc_entry *entry, char *buf) {
 }
 static struct proc_dir_entry sys_cache_index = {NULL, S_IFDIR,
     .getname = sys_cache_index_getname, .children = &sys_cache_index_children};
-static bool sys_cache_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+static bool sys_cache_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry) {
     if (*index >= array_size(sys_caches))
         return false;
     *next_entry = (struct proc_entry) {&sys_cache_index, .pid = (pid_t_) *index, .fd = entry->fd};
@@ -1149,7 +1149,7 @@ static struct proc_dir_entry sys_cpu_files[] = {
     {"smt", S_IFDIR, .children = &sys_cpu_smt_children},
 };
 #define SYS_CPU_FILES (sizeof(sys_cpu_files) / sizeof(sys_cpu_files[0]))
-static bool sys_cpu_readdir(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
+static bool sys_cpu_readdir(struct proc_entry *UNUSED(entry), uint64_t *index, struct proc_entry *next_entry) {
     if (*index < SYS_CPU_FILES)
         *next_entry = (struct proc_entry) {&sys_cpu_files[*index]};
     else if (*index < SYS_CPU_FILES + proc_cpu_count())

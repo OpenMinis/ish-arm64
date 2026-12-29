@@ -1474,7 +1474,7 @@ static struct proc_dir_entry proc_netfs_mount = {
     .show = proc_netfs_show,
 };
 
-static bool proc_netfs_readdir(struct proc_entry *UNUSED(entry), unsigned long *index,
+static bool proc_netfs_readdir(struct proc_entry *UNUSED(entry), uint64_t *index,
                                struct proc_entry *next_entry) {
     char *name = NULL;
     unsigned long i = 0;

@@ -249,7 +249,7 @@ static ssize_t netlink_stub_dequeue(struct fd *sock, int guest_flags, char *buf,
     bool nonblock = (guest_flags & MSG_DONTWAIT_) || (sock->flags & O_NONBLOCK_) ||
                     sock_host_nonblock(sock);
     long timeout_ms = sock->socket.netlink_rcvtimeo_ms;
-    long start_ms = monotonic_ms();
+    int64_t start_ms = monotonic_ms();
     for (;;) {
         ssize_t n = recv(sock->real_fd, buf, cap, host_flags);
         if (n >= 0)
@@ -279,7 +279,7 @@ static ssize_t netlink_stub_dequeue(struct fd *sock, int guest_flags, char *buf,
             if (pending)
                 return _EINTR;
         }
-        long waited = monotonic_ms() - start_ms;
+        int64_t waited = monotonic_ms() - start_ms;
         if (timeout_ms > 0 && waited >= timeout_ms)
             return _EAGAIN;
         if (waited >= 3000)

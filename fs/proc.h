@@ -11,7 +11,7 @@ struct task;
 
 struct proc_entry {
     struct proc_dir_entry *meta;
-    unsigned long index;
+    uint64_t index;
     char **child_names;
     char *name;
     pid_t_ pid;
@@ -56,7 +56,7 @@ struct proc_dir_entry {
     struct proc_children *children;
 
     // directory with dynamic contents
-    bool (*readdir)(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry);
+    bool (*readdir)(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry);
 
     // The entry called name, in a directory whose readdir does not list all
     // there are. Tried before readdir.
@@ -110,7 +110,7 @@ void free_string_array(char **array);
 int proc_show_mountinfo(struct proc_entry *entry, struct proc_data *buf);
 int proc_show_mounts(struct proc_entry *entry, struct proc_data *buf);
 
-bool proc_dir_read(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry);
+bool proc_dir_read(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry);
 
 void proc_buf_append(struct proc_data *buf, const void *data, size_t size);
 void proc_printf(struct proc_data *buf, const char *format, ...);
