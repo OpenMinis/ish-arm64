@@ -1307,7 +1307,8 @@ void sighand_release(struct sighand *sighand) {
 }
 
 static int do_sigaction(int sig, const struct sigaction_ *action, struct sigaction_ *oldaction) {
-    if (sig >= NUM_SIGS)
+    // A negative one, too: action[] is written at this number.
+    if (sig < 1 || sig >= NUM_SIGS)
         return _EINVAL;
     if (!signal_is_blockable(sig))
         return _EINVAL;

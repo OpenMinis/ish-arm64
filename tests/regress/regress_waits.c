@@ -92,10 +92,27 @@ static void waiting(void) {
     check("a parent's timer in a child", st == 0 && timer_gettime(t, &its) == 0 && its.it_value.tv_sec > 50 && timer_delete(t) == 0);
 }
 
+static void signals(void) {
+    uint64_t action[4] = {0}, old[4];
+    memset(old, 0x55, sizeof(old));
+    int numbers[] = {0, -1, -2, -1000, -100000, INT_MIN, 65, INT_MAX}, bad = 0;
+    for (unsigned i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++)
+        bad += !FAILS(EINVAL, SYS_rt_sigaction, numbers[i], NULL, old, 8) || !FAILS(EINVAL, SYS_rt_sigaction, numbers[i], action, NULL, 8);
+    check("sigaction of no signal", bad == 0 && old[0] == 0x5555555555555555);
+    check("kill of a group that is not there", kill(-0x3ffffff, 0) == -1 && errno == ESRCH && kill(-0x3ffffff, SIGTERM) == -1 && errno == ESRCH);
+    pid_t child = fork();
+    if (child == 0)
+        _exit(7);
+    int st = -1;
+    waitpid(child, &st, 0);
+    check("and processes go on", WIFEXITED(st) && WEXITSTATUS(st) == 7);
+}
+
 int main(void) {
     alarm(60);
     selects();
     waiting();
+    signals();
     printf("%d passed, %d failed\n", passed, failed);
     return failed != 0;
 }
