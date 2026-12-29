@@ -20,16 +20,18 @@ foreach channel : log_on + log_off
     endif
 endforeach
 add_project_arguments('-DLOG_HANDLER_' + get_option('log_handler').to_upper() + '=1', language: 'c')
-add_project_arguments('-DENGINE_' + get_option('engine').to_upper() + '=1', language: 'c')
+# The headers mean something else without these: who links libish has to have them, too.
+ish_args = ['-DENGINE_' + get_option('engine').to_upper() + '=1']
 
 guest_arch = get_option('guest_arch')
-add_project_arguments('-DGUEST_' + guest_arch.to_upper() + '=1', language: 'c')
+ish_args += '-DGUEST_' + guest_arch.to_upper() + '=1'
 # x86 and x86_64 share the x86 decoder, gadgets and emu; arm64 and x86_64
 # share the 64-bit kernel (addresses, page tables, struct layouts).
 guest_x86_family = guest_arch in ['x86', 'x86_64']
 if guest_arch in ['arm64', 'x86_64']
-    add_project_arguments('-DGUEST_64BIT=1', language: 'c')
+    ish_args += '-DGUEST_64BIT=1'
 endif
+add_project_arguments(ish_args, language: 'c')
 
 if get_option('no_crlf')
     add_project_arguments('-DNO_CRLF', language: 'c')
@@ -133,7 +135,7 @@ includes += vdso_inc
 
 offsets = custom_target('offsets',
     output: 'cpu-offsets.h', input: 'asbestos/offsets.c', depfile: 'cpu-offsets.h.d',
-    command: [find_program('tools/staticdefine.sh'), '@OUTDIR@/compile_commands.json', '@INPUT@', '@OUTPUT@', '@DEPFILE@'])
+    command: [find_program('tools/staticdefine.sh'), meson.global_build_root() / 'compile_commands.json', '@INPUT@', '@OUTPUT@', '@DEPFILE@'])
 
 # Common emu sources
 emu_src = [
@@ -1894,7 +1896,9 @@ if get_option('kernel') == 'ish'
 
     libish = library('ish', src,
         include_directories: includes)
+    # For an app that embeds it: subproject('ish').get_variable('ish')
     ish = declare_dependency(
+        compile_args: ish_args,
         link_with: [libish, libish_emu, libfakefs],
         # cpu-offsets.h is generated, and main.c includes it: every target
         # using ish waits for it before compiling (else a fresh build dir can
