@@ -89,13 +89,21 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
     const char *console = "/dev/tty1";
     char **binds = NULL;
     int nbinds = 0;
-    while ((opt = getopt(argc, argv, "+r:f:d:c:n:b:")) != -1) {
+    while ((opt = getopt(argc, argv, "+r:f:t:d:c:n:b:")) != -1) {
         switch (opt) {
             case 'r':
             case 'f':
                 root = optarg;
                 if (opt == 'f')
                     fs = &fakefs;
+                break;
+            case 't':
+                // with -r: a file system of another kind, "dbfs" or "erofs"
+                fs = fs_find(optarg);
+                if (fs == NULL) {
+                    fprintf(stderr, "no file system \"%s\"\n", optarg);
+                    exit(1);
+                }
                 break;
             case 'd':
                 workdir = optarg;
@@ -158,7 +166,7 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
     }
     free(binds);
 
-    // Create essential device nodes (only works with fakefs)
+    // Create essential device nodes (realfs cannot)
     if (fs != &realfs) {
         generic_mknodat(AT_PWD, "/dev/null", S_IFCHR|0666, dev_make(MEM_MAJOR, DEV_NULL_MINOR));
         generic_mknodat(AT_PWD, "/dev/zero", S_IFCHR|0666, dev_make(MEM_MAJOR, DEV_ZERO_MINOR));

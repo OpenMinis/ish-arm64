@@ -1849,6 +1849,7 @@ if get_option('kernel') == 'ish'
         'fs/pipenode.c',
         'fs/erofs.c',
         'fs/dbfs.c',
+        'fs/overlay.c',
         'fs/netfs.c',
 
         'fs/proc.c',

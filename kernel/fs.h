@@ -139,6 +139,7 @@ struct mnt_ns *mounts_here(void);
 struct mount *mount_find(char *path);
 void mount_retain(struct mount *mount);
 void mount_release(struct mount *mount);
+void mount_release_locked(struct mount *mount);  // for who has mounts_lock
 struct vfsmount *vfsmount_retain(struct vfsmount *place);
 // Every place where a file system of that kind is, with mounts_lock.
 void mounts_of(const struct fs_ops *fs, void (*each)(struct vfsmount *place, void *arg), void *arg);
@@ -296,6 +297,9 @@ extern const struct fs_ops devptsfs;
 extern const struct fs_ops tmpfs;
 extern const struct fs_ops erofs;
 extern const struct fs_ops dbfs;
+extern const struct fs_ops overlay;
 void fs_register(const struct fs_ops *fs);
+// The one with that name, or NULL.
+const struct fs_ops *fs_find(const char *name);
 
 #endif

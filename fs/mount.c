@@ -25,6 +25,7 @@ static const struct fs_ops *filesystems[MAX_FILESYSTEMS] = {
     &cgroupfs,
     &erofs,
     &dbfs,
+    &overlay,
     // [T-netfs-host-call] Registered always, used only when the host mounts one.
     &netfs,
 };
@@ -218,9 +219,14 @@ void mount_retain(struct mount *mount) {
 
 void mount_release(struct mount *mount) {
     lock(&mounts_lock);
+    mount_release_locked(mount);
+    unlock(&mounts_lock);
+}
+
+// The same for who has mounts_lock: a file system on top of it goes.
+void mount_release_locked(struct mount *mount) {
     if (--mount->refcount == 0 && mount->gone)
         mount_destroy(mount);
-    unlock(&mounts_lock);
 }
 
 // With mounts_lock: it is in no namespace any more, and no file is open in it.
@@ -406,9 +412,10 @@ int do_umount(const char *point) {
 }
 
 void umount_all(void) {
-    struct vfsmount *place, *next;
-    list_for_each_entry_safe(&places, place, next, all) {
-        struct mount *mount = place->mount;
+    // The newest first: one that is over others gives them back.
+    for (struct list *item = places.prev, *next; item != &places; item = next) {
+        next = item->prev;
+        struct mount *mount = list_entry(item, struct vfsmount, all)->mount;
         if (!mount->gone && mount->fs->umount != NULL && mount->refcount == 0)
             mount->fs->umount(mount);
         mount->gone = true;
@@ -719,14 +726,16 @@ static int mount_remount(const char *point, dword_t flags) {
     return err;
 }
 
-static int mount_new(const char *source, const char *point, const char *type, const char *data, dword_t flags) {
-    const struct fs_ops *fs = NULL;
+const struct fs_ops *fs_find(const char *name) {
     for (size_t i = 0; i < sizeof(filesystems)/sizeof(filesystems[0]); i++) {
-        if (filesystems[i] && (strcmp(filesystems[i]->name, type) == 0)) {
-            fs = filesystems[i];
-            break;
-        }
+        if (filesystems[i] && (strcmp(filesystems[i]->name, name) == 0))
+            return filesystems[i];
     }
+    return NULL;
+}
+
+static int mount_new(const char *source, const char *point, const char *type, const char *data, dword_t flags) {
+    const struct fs_ops *fs = fs_find(type);
     if (fs == NULL)
         return _ENODEV;
     // Processes are seen by who is root over their namespace.

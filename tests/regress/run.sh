@@ -1428,6 +1428,19 @@ else
     status=1
 fi
 
+# Erofs, dbfs and overlay.
+echo
+echo "########## erofs, dbfs and overlay ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_overlay" tests/regress/regress_overlay.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_overlay 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_overlay"
+else
+    echo "failed to build regress_overlay" >&2
+    status=1
+fi
+
 # Processes by namespace.
 echo
 echo "########## processes by namespace ##########"

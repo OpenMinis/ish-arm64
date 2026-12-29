@@ -32,12 +32,21 @@
 
 const char *tmpfs_folder = NULL;
 
+// An extended attribute, for a file system on top of this one (fs/overlay.h).
+struct tmp_attribute {
+    struct tmp_attribute *next;
+    size_t size;
+    char *value;
+    char name[];
+};
+
 struct tmp_node {
     unsigned refs;              // by its names
     struct statbuf stat;        // of a file: size and times are the host's
     struct list inside;         // of a folder: struct tmp_name, the oldest first
     unsigned long next_index;
     char *target;               // of a symlink
+    struct tmp_attribute *attributes;
 };
 
 // A name in a folder. An open file has one, too: it stays when the name goes.
@@ -185,7 +194,16 @@ static struct tmp_node *node_new(struct tmp_fs *fs, struct tmp_node *folder, mod
     return node;
 }
 
+static void attribute_free(struct tmp_attribute *attribute) {
+    free(attribute->value);
+    free(attribute);
+}
+
 static void node_free(struct tmp_node *node) {
+    for (struct tmp_attribute *next; node->attributes != NULL; node->attributes = next) {
+        next = node->attributes->next;
+        attribute_free(node->attributes);
+    }
     free(node->target);
     free(node);
 }
@@ -848,6 +866,65 @@ static int tmpfs_futime(struct fd *fd, struct timespec atime, struct timespec mt
     return err;
 }
 
+static struct tmp_attribute **attribute_find(struct tmp_node *node, const char *text) {
+    struct tmp_attribute **at = &node->attributes;
+    while (*at != NULL && strcmp((*at)->name, text) != 0)
+        at = &(*at)->next;
+    return at;
+}
+
+static ssize_t tmpfs_getxattr(struct mount *mount, const char *path, const char *text, void *value, size_t size) {
+    struct tmp_fs *fs = tmp_fs(mount);
+    lock(&fs->lock);
+    struct tmp_name *name = lookup(fs, path, NULL, NULL);
+    ssize_t result = IS_ERR(name) ? PTR_ERR(name) : _ENODATA;
+    struct tmp_attribute *attribute = IS_ERR(name) ? NULL : *attribute_find(name->node, text);
+    if (attribute != NULL) {
+        result = attribute->size > size ? _ERANGE : (ssize_t) attribute->size;
+        if (result > 0)
+            memcpy(value, attribute->value, attribute->size);
+    }
+    unlock(&fs->lock);
+    return result;
+}
+
+static int tmpfs_setxattr(struct mount *mount, const char *path, const char *text, const void *value, size_t size) {
+    struct tmp_attribute *made = NULL;
+    if (value != NULL) {
+        made = malloc(sizeof(*made) + strlen(text) + 1);
+        char *copy = malloc(size > 0 ? size : 1);
+        if (made == NULL || copy == NULL) {
+            free(made);
+            free(copy);
+            return _ENOMEM;
+        }
+        memcpy(copy, value, size);
+        *made = (struct tmp_attribute) {.size = size, .value = copy};
+        strcpy(made->name, text);
+    }
+    struct tmp_fs *fs = tmp_fs(mount);
+    lock(&fs->lock);
+    struct tmp_name *name = lookup(fs, path, NULL, NULL);
+    int err = IS_ERR(name) ? PTR_ERR(name) : 0;
+    if (err == 0) {
+        struct tmp_attribute **at = attribute_find(name->node, text), *old = *at;
+        if (old != NULL) {
+            *at = old->next;
+            attribute_free(old);
+        }
+        if (made != NULL) {
+            made->next = name->node->attributes;
+            name->node->attributes = made;
+        } else if (old == NULL) {
+            err = _ENODATA;
+        }
+    } else if (made != NULL) {
+        attribute_free(made);
+    }
+    unlock(&fs->lock);
+    return err;
+}
+
 static int tmpfs_getpath(struct fd *fd, char *buf) {
     struct tmp_fs *fs = tmp_fs(fd->mount);
     char *p = buf + MAX_PATH - 1;
@@ -893,6 +970,8 @@ const struct fs_ops tmpfs = {
     .fsetattr = tmpfs_fsetattr,
     .utime = tmpfs_utime,
     .futime = tmpfs_futime,
+    .getxattr = tmpfs_getxattr,
+    .setxattr = tmpfs_setxattr,
     .getpath = tmpfs_getpath,
     .flock = realfs_flock,
 };
