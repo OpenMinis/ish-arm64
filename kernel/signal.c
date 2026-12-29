@@ -1556,6 +1556,8 @@ int_t sys_rt_sigtimedwait(addr_t set_addr, addr_t info_addr, addr_t timeout_addr
         struct timespec_ fake_timeout;
         if (user_get(timeout_addr, fake_timeout))
             return _EFAULT;
+        if (!timespec_take(&fake_timeout))
+            return _EINVAL;
         timeout.tv_sec = fake_timeout.sec;
         timeout.tv_nsec = fake_timeout.nsec;
     }

@@ -66,6 +66,19 @@ int wait_for_ignore_signals(cond_t *cond, lock_t *lock, struct timespec *timeout
         unlock(&current->waiting_cond_lock);
     }
     int rc = 0;
+    // The host refuses a time that is none, at once and without letting the
+    // lock go: who waits in a loop then keeps everybody else out for good.
+    struct timespec sane;
+    if (timeout != NULL) {
+        sane = *timeout;
+        if (sane.tv_nsec < 0 || sane.tv_nsec >= 1000000000)
+            sane.tv_nsec = sane.tv_nsec < 0 ? 0 : 999999999;
+        if (sane.tv_sec < 0)
+            sane.tv_sec = sane.tv_nsec = 0;
+        if (sane.tv_sec > 1000000000)
+            sane.tv_sec = 1000000000;
+        timeout = &sane;
+    }
 #if LOCK_DEBUG
     struct lock_debug lock_tmp = lock->debug;
     lock->debug = (struct lock_debug) { .initialized = lock->debug.initialized };

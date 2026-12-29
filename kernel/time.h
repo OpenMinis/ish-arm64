@@ -46,6 +46,16 @@ static inline clock_t_ clock_from_timeval(struct timeval_ timeval) {
     return timeval.sec * 100 + timeval.usec / 10000;
 }
 
+// Whether this is a time, as Linux sees it: if not the call says EINVAL. One
+// that is too far away to be reached is cut to where sums do not overflow.
+static inline bool timespec_take(struct timespec_ *t) {
+    if ((int64_t) t->sec < 0 || (int64_t) t->nsec < 0 || t->nsec >= 1000000000)
+        return false;
+    if ((int64_t) t->sec > INT64_C(1) << 40)
+        t->sec = (__typeof__(t->sec)) (INT64_C(1) << 40);
+    return true;
+}
+
 static inline struct timespec convert_timespec(struct timespec_ t) {
     struct timespec ts;
     ts.tv_sec = t.sec;

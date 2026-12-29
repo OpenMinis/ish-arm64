@@ -254,6 +254,11 @@ int_t sys_setitimer(int_t which, addr_t new_val_addr, addr_t old_val_addr) {
         (long long)val.interval.sec, (long long)val.interval.usec,
         old_val_addr);
 
+    struct timespec_ interval = {.sec = val.interval.sec, .nsec = val.interval.usec}, value = {.sec = val.value.sec, .nsec = val.value.usec};
+    if (interval.nsec >= 1000000 || value.nsec >= 1000000 || !timespec_take(&interval) || !timespec_take(&value))
+        return _EINVAL;
+    val.interval.sec = interval.sec;
+    val.value.sec = value.sec;
     struct timer_spec spec = {
         .interval.tv_sec = val.interval.sec,
         .interval.tv_nsec = val.interval.usec * 1000,
@@ -441,6 +446,8 @@ dword_t sys_nanosleep(addr_t req_addr, addr_t rem_addr) {
     struct timespec_ req_ts;
     if (user_get(req_addr, req_ts))
         return _EFAULT;
+    if (!timespec_take(&req_ts))
+        return _EINVAL;
     STRACE("nanosleep({%lld, %lld}, 0x%x", (long long)req_ts.sec, (long long)req_ts.nsec, rem_addr);
 
     // Short-circuit only truly tiny sleeps (<=50us: Go's usleep(3..20) inside
@@ -469,6 +476,8 @@ dword_t sys_clock_nanosleep(dword_t clock, dword_t flags, addr_t req_addr, addr_
     struct timespec_ req_ts;
     if (user_get(req_addr, req_ts))
         return _EFAULT;
+    if (!timespec_take(&req_ts))
+        return _EINVAL;
     STRACE("clock_nanosleep(%d, %d, {%lld, %lld}, 0x%x)", clock, flags,
            (long long)req_ts.sec, (long long)req_ts.nsec, rem_addr);
 
@@ -757,6 +766,8 @@ int_t sys_timer_settime(dword_t timer_id, int_t flags, addr_t new_value_addr, ad
     struct itimerspec_ value;
     if (user_get(new_value_addr, value))
         return _EFAULT;
+    if (!timespec_take(&value.value) || !timespec_take(&value.interval))
+        return _EINVAL;
     // [FIX-261031-04] Was `> TIMERS_MAX`: id TIMERS_MAX read one past the
     // table. And a slot with no timer was dereferenced as if it had one.
     if (timer_id >= TIMERS_MAX) {
@@ -906,6 +917,8 @@ int_t sys_timerfd_settime(fd_t f, int_t flags, addr_t new_value_addr, addr_t old
     struct itimerspec_ value;
     if (user_get(new_value_addr, value))
         return _EFAULT;
+    if (!timespec_take(&value.value) || !timespec_take(&value.interval))
+        return _EINVAL;
     struct timer_spec spec = timer_spec_to_real(value);
     struct timer_spec old_spec;
     if (flags & TIMER_ABSTIME_) {

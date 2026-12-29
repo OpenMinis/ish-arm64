@@ -58,9 +58,44 @@ static void selects(void) {
     close(pair[0]), close(pair[1]);
 }
 
+static char big[1 << 20];
+static void waiting(void) {
+    struct pollfd p = {.fd = -1};
+    check("poll of 1 G descriptors", FAILS(EINVAL, SYS_ppoll, &p, 1u << 30, NULL, NULL, 8));
+    struct timespec none = {0, 0}, bad = {0, 2000000000}, before = {-1, 0};
+    check("select of less than nothing", FAILS(EINVAL, SYS_pselect6, -1, NULL, NULL, NULL, &none, NULL));
+    check("select of 2 G", CALL(SYS_pselect6, INT_MAX, NULL, NULL, NULL, &none, NULL) == 0);
+    int e = epoll_create1(0), f = eventfd(1, 0);
+    struct epoll_event ev = {.events = EPOLLIN}, *evs = (void *) big;
+    epoll_ctl(e, EPOLL_CTL_ADD, f, &ev);
+    check("epoll with room for 1 M", CALL(SYS_epoll_pwait, e, evs, 1 << 20, 0, NULL, 8) == 1);
+    check("epoll with room for none", FAILS(EINVAL, SYS_epoll_pwait, e, evs, 0, 0, NULL, 8));
+    close(e), close(f);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    check("sigtimedwait with a time that is none", FAILS(EINVAL, SYS_rt_sigtimedwait, &set, NULL, &bad, 8) && FAILS(EINVAL, SYS_rt_sigtimedwait, &set, NULL, &before, 8));
+    check("nanosleep", FAILS(EINVAL, SYS_nanosleep, &bad, NULL) && FAILS(EINVAL, SYS_nanosleep, &before, NULL));
+    check("ppoll", FAILS(EINVAL, SYS_ppoll, &p, 1, &bad, NULL, 8));
+    timer_t t;
+    timer_create(CLOCK_MONOTONIC, NULL, &t);
+    struct itimerspec its = {.it_value = bad};
+    check("timer_settime", FAILS(EINVAL, SYS_timer_settime, (int) (intptr_t) t, 0, &its, NULL));
+    // a child has none of its parent's timers
+    its.it_value = (struct timespec) {100, 0};
+    timer_settime(t, 0, &its, NULL);
+    pid_t child = fork();
+    if (child == 0)
+        _exit(FAILS(EINVAL, SYS_timer_gettime, (int) (intptr_t) t, &its) && FAILS(EINVAL, SYS_timer_delete, (int) (intptr_t) t) ? 0 : 1);
+    int st = -1;
+    waitpid(child, &st, 0);
+    check("a parent's timer in a child", st == 0 && timer_gettime(t, &its) == 0 && its.it_value.tv_sec > 50 && timer_delete(t) == 0);
+}
+
 int main(void) {
     alarm(60);
     selects();
+    waiting();
     printf("%d passed, %d failed\n", passed, failed);
     return failed != 0;
 }

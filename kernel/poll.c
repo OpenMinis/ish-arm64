@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <string.h>
 #include "debug.h"
 #include "kernel/fs.h"
@@ -173,19 +174,34 @@ static dword_t poll_common(addr_t fds, dword_t nfds, struct timespec *timeout) {
            timeout ? (long) timeout->tv_nsec : 0L);
     if (nfds == 0 && timeout != NULL && timeout->tv_sec == 0 && timeout->tv_nsec == 0)
         return 0;
-    struct pollfd_ polls[nfds];
+    // As many as the guest says: not more than it can have open, and only a
+    // few of them on the stack.
+    if (nfds > rlimit(RLIMIT_NOFILE_))
+        return _EINVAL;
+    struct {
+        struct pollfd_ poll;
+        struct fd *file;
+    } few[64];
+    void *many = NULL;
+    if (nfds > sizeof(few) / sizeof(few[0]) && (many = malloc(nfds * sizeof(few[0]))) == NULL)
+        return _ENOMEM;
+    struct fd **files = many != NULL ? many : (void *) few;
+    struct pollfd_ *polls = (void *) (files + nfds);
     if (fds != 0 || nfds != 0)
-        if (user_read(fds, polls, sizeof(struct pollfd_) * nfds))
+        if (user_read(fds, polls, sizeof(struct pollfd_) * nfds)) {
+            free(many);
             return _EFAULT;
+        }
     struct poll *poll = poll_create();
-    if (IS_ERR(poll))
+    if (IS_ERR(poll)) {
+        free(many);
         return PTR_ERR(poll);
+    }
 
     for (unsigned i = 0; i < nfds; i++)
         STRACE(" {%d, %#x}", polls[i].fd, polls[i].events);
     STRACE("...\n");
 
-    struct fd *files[nfds];
     for (unsigned i = 0; i < nfds; i++) {
         // [FIX-261109-13, FIX-261109-06] The reference is taken inside files->lock.
         // It was taken after f_get() returned (the old FIXME): a close() of
@@ -236,11 +252,10 @@ static dword_t poll_common(addr_t fds, dword_t nfds, struct timespec *timeout) {
     for (unsigned i = 0; i < nfds; i++)
         STRACE(" {%d, %#x}", polls[i].fd, polls[i].revents);
 
-    if (res < 0)
-        return res;
-    if (fds != 0 || nfds != 0)
+    if (res >= 0 && (fds != 0 || nfds != 0))
         if (user_write(fds, polls, sizeof(struct pollfd_) * nfds))
-            return _EFAULT;
+            res = _EFAULT;
+    free(many);
     return res;
 }
 
@@ -256,6 +271,8 @@ dword_t sys_pselect(fd_t nfds, addr_t readfds_addr, addr_t writefds_addr, addr_t
     if (timeout_addr != 0) {
         if (user_get(timeout_addr, timeout_timespec))
             return _EFAULT;
+        if (!timespec_take(&timeout_timespec))
+            return _EINVAL;
         timeout_ts = convert_timespec(timeout_timespec);
         timeout_ts_addr = &timeout_ts;
     }
@@ -298,6 +315,8 @@ dword_t sys_ppoll(addr_t fds, dword_t nfds, addr_t timeout_addr, addr_t sigmask_
         struct timespec_ timeout_timespec;
         if (user_get(timeout_addr, timeout_timespec))
             return _EFAULT;
+        if (!timespec_take(&timeout_timespec))
+            return _EINVAL;
         timeout_ts = convert_timespec(timeout_timespec);
     }
 

@@ -1,3 +1,4 @@
+#include <string.h>
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -188,11 +189,9 @@ static struct tgroup *tgroup_copy(struct tgroup *old_group) {
     }
     group->tty_front = 0;
     group->itimer = NULL;
-    // [INV-261109-03] The copied slots still name the parent's timers, which
-    // never fire into this copy: mark them so a fire that lands here (the
-    // parent's group freed, this block reused) is dropped, not delivered.
-    for (int i = 0; i < TIMERS_MAX; i++)
-        __atomic_store_n(&group->posix_timers[i].magic, 0, __ATOMIC_RELAXED);
+    // A child has none of its parent's timers. The copied slots named them
+    // still, and a timer_delete() in the child freed one under the parent.
+    memset(group->posix_timers, 0, sizeof(group->posix_timers));
     group->doing_group_exit = false;
     group->exec_task = NULL;
     group->rusage = group->children_rusage = (struct rusage_) {};

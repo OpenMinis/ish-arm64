@@ -154,7 +154,10 @@ static int epoll_wait_held(struct fd *epoll, addr_t events_addr, int_t max_event
     }
     if (max_events <= 0)
         return _EINVAL;
-    struct epoll_event_ events[max_events];
+    // Fewer than asked for is always allowed; the rest comes with the next call.
+    struct epoll_event_ events[1024];
+    if (max_events > (int_t) (sizeof(events) / sizeof(events[0])))
+        max_events = sizeof(events) / sizeof(events[0]);
 
     struct epoll_context context = {.events = events, .n = 0, .max_events = max_events};
     STRACE("...\n");
