@@ -81,6 +81,8 @@ struct timer {
     lock_t lock;
     cond_t changed;     // what the thread waits for: set again, or to go
     unsigned sets;      // how many times it was set
+    _Atomic int setters;    // how many wait for the lock to set or free it
+    uint64_t missed;    // for the callback: how many times more it would have gone off meanwhile
 
     bool dead; // set by timer_free, the thread will free the timer if this is set when it finishes
     // [INV-261109-03] TIMER_LIVE_MAGIC from timer_new until it is freed; the

@@ -663,10 +663,12 @@ static void posix_timer_callback(struct posix_timer *timer) {
     }
     if (timer->tgroup == NULL)
         return;
+    uint64_t missed = timer->timer->missed;
+    timer->overrun = missed < INT32_MAX ? (int_t) missed : INT32_MAX;
     struct siginfo_ info = {
         .code = SI_TIMER_,
         .timer.timer = timer->timer_id,
-        .timer.overrun = 0,
+        .timer.overrun = timer->overrun,
         .timer.value = timer->sig_value,
     };
     lock(&pids_lock);
@@ -743,6 +745,7 @@ int_t sys_timer_create(dword_t clock, addr_t sigevent_addr, addr_t timer_addr) {
     timer->timer = timer_new(real_clockid, (timer_callback_t) posix_timer_callback, timer);
     timer->signal = sigev.signo;
     timer->sig_value = sigev.value;
+    timer->overrun = 0;
     timer->seq = ish_diag_timer_seq_next();
     __atomic_store_n(&timer->magic, DIAG_TIMER_MAGIC, __ATOMIC_RELAXED);
     timer->tgroup = NULL;
@@ -863,8 +866,9 @@ int_t sys_timer_getoverrun(dword_t timer_id) {
         return _EINVAL;
     }
     timer_note_inherited(pt, DIAG_TIMER_CALL_GETOVERRUN);
+    int_t overrun = pt->overrun;
     unlock(&current->group->lock);
-    return 0;
+    return overrun;
 }
 
 int_t sys_timer_delete(dword_t timer_id) {
@@ -898,7 +902,7 @@ static struct fd_ops timerfd_ops;
 
 static void timerfd_callback(struct fd *fd) {
     lock(&fd->lock);
-    fd->timerfd.expirations++;
+    fd->timerfd.expirations += 1 + fd->timerfd.timer->missed;
     notify(&fd->cond);
     unlock(&fd->lock);
     poll_wakeup(fd, POLL_READ);

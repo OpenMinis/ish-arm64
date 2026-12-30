@@ -249,6 +249,7 @@ struct posix_timer {
     pid_t_ thread_pid;
     int_t signal;
     union sigval_ sig_value;
+    _Atomic int_t overrun;      // what the last time that it went off left out
     // [FIX-261031-04] Diagnostics only (kernel/diag.h): DIAG_TIMER_MAGIC from
     // timer_create until timer_delete or the group's death, and the order of
     // creation, so a fire on a timer that is gone can be told apart.

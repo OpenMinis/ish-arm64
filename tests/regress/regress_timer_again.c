@@ -124,16 +124,36 @@ static int counts_anew(void) {
     }
     return 1;
 }
+// One that goes off faster than anybody can follow: all are counted, and it can be set all the same.
+static int too_fast(void) {
+    int t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+    struct itimerspec fast = {.it_value = {0, 100}, .it_interval = {0, 100}};
+    unsigned long long n = 0;
+    double from = now();
+    for (int i = 0; i < 500; i++)
+        timerfd_settime(t, 0, &fast, NULL);
+    if (now() - from > 5)
+        return 0;
+    from = now();
+    timerfd_settime(t, 0, &fast, NULL);
+    usleep(100000);
+    double before = now() - from;
+    if (read(t, &n, sizeof(n)) != sizeof(n))
+        return 0;
+    double after = now() - from;
+    return n >= before * 1e7 / 2 && n <= after * 1e7 + 1;
+}
 
 int main(void) {
     static const struct { const char *name; int (*run)(void); } all[] = {
         {"set again right after the signal", right_after}, {"set again in the handler", in_the_handler},
         {"set to an earlier time", earlier}, {"stopped", stopped}, {"timer_settime right after the signal", with_posix_timers},
-        {"a timerfd counts anew", counts_anew}};
+        {"a timerfd counts anew", counts_anew},
+        {"one of 100 ns", too_fast}};
     int passed = 0, failed = 0;
     // Each three times at once.
-    pid_t pids[6][3];
-    for (int i = 0; i < 6; i++) {
+    pid_t pids[7][3];
+    for (int i = 0; i < 7; i++) {
         for (int k = 0; k < 3; k++) {
             if ((pids[i][k] = fork()) == 0) {
                 struct sigaction sa = {.sa_handler = on_alarm};
@@ -142,7 +162,7 @@ int main(void) {
             }
         }
     }
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         int bad = 0, st;
         for (int k = 0; k < 3; k++)
             bad += waitpid(pids[i][k], &st, 0) < 0 || st != 0;

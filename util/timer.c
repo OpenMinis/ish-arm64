@@ -33,9 +33,25 @@ struct timer *timer_new(clockid_t clockid, timer_callback_t callback, void *data
     lock_init(&timer->lock);
     cond_init(&timer->changed);
     timer->sets = 0;
+    timer->setters = 0;
+    timer->missed = 0;
     timer->dead = false;
     timer->magic = TIMER_LIVE_MAGIC;
     return timer;
+}
+
+// For who will notify timer->changed.
+static void timer_lock_to_set(struct timer *timer) {
+    timer->setters++;
+    lock(&timer->lock);
+    timer->setters--;
+}
+// The lock is not fair everywhere: the thread of a timer with a short interval
+// had it again before anybody who waited for it was awake.
+static void timer_let_setters_in(struct timer *timer) {
+    struct timespec most = {.tv_nsec = 10000000};
+    if (timer->setters > 0)
+        wait_for_ignore_signals(&timer->changed, &timer->lock, &most);
 }
 
 void timer_free(struct timer *timer) {
@@ -46,7 +62,7 @@ void timer_free(struct timer *timer) {
         ish_diag_timer_struct_bad(timer, DIAG_TIMER_CALL_DELETE, magic);
         return;
     }
-    lock(&timer->lock);
+    timer_lock_to_set(timer);
     timer->active = false;
     if (timer->thread_running) {
         timer->dead = true;
@@ -67,24 +83,47 @@ void timer_retarget(struct timer *timer, void *from, void *to) {
     unlock(&timer->lock);
 }
 
+// Goes on to the next time that is still to come, as Linux does, and counts what
+// it leaves out. One by one, a host that is slower than the interval never got
+// there, and as nothing waited meanwhile, nobody else got the lock.
+static uint64_t timer_catch_up(struct timer *timer) {
+    struct timespec late = timespec_subtract(timespec_now(timer->clockid), timer->end);
+    if (!timespec_positive(late))
+        return 0;
+    if (timer->interval.tv_sec > late.tv_sec) {
+        timer->end = timespec_add(timer->end, timer->interval);
+        return 1;
+    }
+    uint64_t late_ns = late.tv_sec * UINT64_C(1000000000) + late.tv_nsec;
+    uint64_t every_ns = timer->interval.tv_sec * UINT64_C(1000000000) + timer->interval.tv_nsec;
+    uint64_t count = late_ns / every_ns + 1;
+    struct timespec skip = {.tv_sec = count * every_ns / 1000000000, .tv_nsec = count * every_ns % 1000000000};
+    timer->end = timespec_add(timer->end, skip);
+    return count;
+}
+
 static void *timer_thread(void *param) {
     struct timer *timer = param;
     lock(&timer->lock);
     while (true) {
+        timer_let_setters_in(timer);
         struct timespec remaining = timespec_subtract(timer->end, timespec_now(timer->clockid));
         while (timer->active && timespec_positive(remaining)) {
             // Not a sleep that a signal interrupts: one that came just before it was lost, and the timer went by its old time.
             if (remaining.tv_sec > 24 * 60 * 60)
                 remaining.tv_sec = 24 * 60 * 60;
             wait_for_ignore_signals(&timer->changed, &timer->lock, &remaining);
+            timer_let_setters_in(timer);
             remaining = timespec_subtract(timer->end, timespec_now(timer->clockid));
         }
         if (timer->active) {
             unsigned sets = timer->sets;
+            timer->missed = 0;
             // Before the program hears of it: it may ask at once what is left.
             if (timespec_positive(timer->interval)) {
                 timer->start = timer->end;
                 timer->end = timespec_add(timer->start, timer->interval);
+                timer->missed = timer_catch_up(timer);
             } else {
                 timer->active = false;
             }
@@ -129,7 +168,7 @@ int timer_set(struct timer *timer, struct timer_spec spec, struct timer_spec *ol
         ish_diag_timer_struct_bad(timer, DIAG_TIMER_CALL_SETTIME, magic);
         return _EINVAL;
     }
-    lock(&timer->lock);
+    timer_lock_to_set(timer);
     struct timespec now = timespec_now(timer->clockid);
     if (oldspec != NULL)
         *oldspec = timer_left(timer, now);
