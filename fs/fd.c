@@ -134,6 +134,23 @@ struct fdtable *fdtable_copy(struct fdtable *table) {
     return new_table;
 }
 
+// Gives current a table of its own if it shares one (CLONE_FILES), so that what
+// it does to its descriptors next does not reach the tasks it shared it with.
+int fdtable_unshare(void) {
+    struct fdtable *shared = current->files;
+    if (shared->refcount == 1)
+        return 0;
+    struct fdtable *own = fdtable_copy(shared);
+    if (IS_ERR(own))
+        return PTR_ERR(own);
+    // /proc/<pid>/fd readers take general_lock to read task->files.
+    lock(&current->general_lock);
+    current->files = own;
+    unlock(&current->general_lock);
+    fdtable_release(shared);
+    return 0;
+}
+
 static int fdtable_expand(struct fdtable *table, fd_t max) {
     unsigned size = max + 1;
     if (size > rlimit(RLIMIT_NOFILE_))
@@ -407,28 +424,30 @@ dword_t sys_fcntl32(fd_t fd, dword_t cmd, addr_t arg) {
 // close_range(unsigned first, unsigned last, unsigned flags) — Linux 5.9+ syscall #436.
 // Closes all open fds in [first, last]. Used by Anthropic claude-cli, openssh,
 // systemd, etc.; without this, claude-cli loops on missing-syscall ENOSYS.
-// CLOSE_RANGE_UNSHARE (0x02) and CLOSE_RANGE_CLOEXEC (0x04) are defined in
-// kernel headers but we treat them as no-ops here — guests that need the
-// CLOEXEC variant will fall back to F_SETFD anyway.
+// The bounds are unsigned: "everything from 3 up" is last = ~0U.
+#define CLOSE_RANGE_UNSHARE_ 0x02
 #define CLOSE_RANGE_CLOEXEC_ 0x04
 dword_t sys_close_range(uint32_t first, uint32_t last, uint32_t flags) {
     STRACE("close_range(%u, %u, 0x%x)", first, last, flags);
+    if (flags & ~(CLOSE_RANGE_UNSHARE_ | CLOSE_RANGE_CLOEXEC_))
+        return _EINVAL;
     if (first > last)
         return _EINVAL;
-    lock(&current->files->lock);
-    fd_t lim = current->files->size;
-    if ((fd_t)last >= lim) last = lim - 1;
-    int err = 0;
-    for (fd_t f = (fd_t)first; f <= (fd_t)last; f++) {
-        if (current->files->files[f] == NULL) continue;
-        if (flags & CLOSE_RANGE_CLOEXEC_) {
-            // Mark CLOEXEC instead of actually closing.
-            bit_set(f, current->files->cloexec);
-            continue;
-        }
-        int e = fdtable_close(current->files, f);
-        if (e != 0 && err == 0) err = e;
+    if (flags & CLOSE_RANGE_UNSHARE_) {
+        int err = fdtable_unshare();
+        if (err < 0)
+            return err;
     }
-    unlock(&current->files->lock);
+    struct fdtable *table = current->files;
+    lock(&table->lock);
+    for (uint32_t f = first; f <= last && f < table->size; f++) {
+        if (table->files[f] == NULL)
+            continue;
+        if (flags & CLOSE_RANGE_CLOEXEC_)
+            bit_set(f, table->cloexec);
+        else
+            fdtable_close(table, f);
+    }
+    unlock(&table->lock);
     return 0;  // Linux always returns 0 on success even if some close failed
 }
