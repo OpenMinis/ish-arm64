@@ -614,6 +614,10 @@ static void apply_exec_semantics(const char *guest_file) {
     current->did_exec = true;
     current->undumpable = false;
     vfork_notify(current);
+    // The new program owns its descriptors: a table shared by CLONE_FILES is left
+    // to the tasks it was shared with, whose close-on-exec fds stay open. Out of
+    // memory for a copy, it goes on sharing.
+    fdtable_unshare();
     fdtable_do_cloexec(current->files);
 
     if (current->sighand) {
