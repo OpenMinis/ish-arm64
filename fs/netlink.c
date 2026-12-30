@@ -488,8 +488,8 @@ static void msg_begin(struct msg *m, uint16_t type, uint16_t flags, uint32_t seq
     h->nlmsg_type = type;
     h->nlmsg_flags = flags;
     h->nlmsg_seq = seq;
-    // The reply's port id is the socket's, and getsockname() reports 0 for
-    // a stub socket: busybox, iproute2 and Go all compare the two.
+    // The reply's port is the socket's, as getsockname() tells it: busybox,
+    // iproute2 and Go all compare the two. netlink_to_port() fills it in.
     h->nlmsg_pid = 0;
     m->len = sizeof(*h);
 }
