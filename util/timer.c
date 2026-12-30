@@ -26,6 +26,7 @@ struct timer *timer_new(clockid_t clockid, timer_callback_t callback, void *data
     struct timer *timer = malloc(sizeof(struct timer));
     timer->clockid = clockid;
     timer->callback = callback;
+    timer->was_set = NULL;
     timer->data = data;
     timer->active = false;
     timer->thread_running = false;
@@ -138,6 +139,8 @@ int timer_set(struct timer *timer, struct timer_spec spec, struct timer_spec *ol
     timer->interval = spec.interval;
     timer->active = !timespec_is_zero(spec.value);
     timer->sets++;
+    if (timer->was_set != NULL)
+        timer->was_set(timer->data);
     if (timer->thread_running) {
         notify(&timer->changed);
     } else if (timer->active) {

@@ -903,6 +903,13 @@ static void timerfd_callback(struct fd *fd) {
     unlock(&fd->lock);
     poll_wakeup(fd, POLL_READ);
 }
+// What it counted by its old time is not for who reads it from now on. With the
+// timer's lock, so that nothing is lost of what it counts by the new one.
+static void timerfd_was_set(struct fd *fd) {
+    lock(&fd->lock);
+    fd->timerfd.expirations = 0;
+    unlock(&fd->lock);
+}
 
 fd_t sys_timerfd_create(int_t clockid, int_t flags) {
     STRACE("timerfd_create(%d, %#x)", clockid, flags);
@@ -914,6 +921,7 @@ fd_t sys_timerfd_create(int_t clockid, int_t flags) {
         return _ENOMEM;
 
     fd->timerfd.timer = timer_new(real_clockid, (timer_callback_t) timerfd_callback, fd);
+    fd->timerfd.timer->was_set = (timer_callback_t) timerfd_was_set;
     return f_install(fd, flags);
 }
 

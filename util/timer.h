@@ -76,6 +76,7 @@ struct timer {
     bool thread_running;
     pthread_t thread;
     timer_callback_t callback;
+    timer_callback_t was_set;   // NULL, or called when it is set, with its lock
     void *data;
     lock_t lock;
     cond_t changed;     // what the thread waits for: set again, or to go
