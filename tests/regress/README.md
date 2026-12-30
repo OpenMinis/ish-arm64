@@ -115,6 +115,7 @@ reintroduces one of them fails here instead of in a user's shell.
 | `regress_cgroup.c` | control groups | Version 2: the tree and its files, membership, `clone3(CLONE_INTO_CGROUP)`, pids.max, memory.max and the choice of what has to go, cpu.max, freezing, cgroup.kill, events by poll and inotify, the namespace, a subtree given to a user |
 | `regress_devpts.c` | devpts | Each mount has terminals of its own, counted from 0, with its own options; /dev/ptmx makes them in the "pts" beside it; what is open when it is umounted goes on |
 | `regress_vsock.c`, `run_vsock.sh` | AF_VSOCK | Between programs of one guest: addresses, listen, accept, connect, errors, poll, a port space for each network namespace. The script is about the host: any program connects to the path of `ish -v`, and the guest to ports of the host |
+| `stat` of pipes, sockets and eventfds | Every descriptor without a path was device 0, inode 0, so `diff <(a) <(b)` took the two pipes for one file and said "no difference" without reading them. 75d52f0b gave each an inode, still on device 0, where `/proc/1/*` has the same numbers (`pid << 16`). They have devices of their own now, as pipefs, sockfs and anon_inodefs are on Linux; the test passes there too. | `regress_anon_inode.c` |
 
 ## Running
 

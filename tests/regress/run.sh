@@ -308,6 +308,21 @@ else
         status=1
     fi
 
+    # st_dev and st_ino of pipes, sockets, eventfds: diff <(a) <(b) reads
+    # nothing when two files have the same pair.
+    echo
+    echo "########## stat of descriptors without a path ##########"
+    if "$CC_GUEST" -static -O1 -Wall -o "$GUEST_ROOT/tmp/regress_anon_inode" \
+            tests/regress/regress_anon_inode.c; then
+        out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_anon_inode 2>/dev/null)
+        echo "$out" | tail -20
+        echo "$out" | grep -Eq '^[0-9]+ passed, 0 failed$' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_anon_inode"
+    else
+        echo "failed to build regress_anon_inode" >&2
+        status=1
+    fi
+
     # Waits of over a minute without a tty: nobody ends them. Takes that long.
     echo
     echo "########## idle for over a minute ##########"
