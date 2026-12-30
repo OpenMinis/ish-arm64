@@ -177,7 +177,13 @@ struct fd *open_fd_from_actual_fd(int fd_no) {
     if (fstat(fd_no, &real_stat) == 0) {
         fd->stat.mode = real_stat.st_mode;
         fd->stat.rdev = dev_fake_from_real(real_stat.st_rdev);
-        fd->stat.inode = real_stat.st_ino;
+        // The host's number, so that stdout and stderr on one file are one
+        // here too, on a device of its own: it means nothing next to the
+        // numbers adhoc_fd_create() gives. (A host without one: that stays.)
+        if (real_stat.st_ino != 0) {
+            fd->stat.dev = dev_make(0, 16);
+            fd->stat.inode = real_stat.st_ino;
+        }
         fd->stat.size = real_stat.st_size;
         // On macOS, piped/redirected fds may appear as sockets (S_IFSOCK).
         // Guest programs (especially Node.js/libuv) don't recognize sockets
