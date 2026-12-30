@@ -315,6 +315,7 @@ void fdtable_release(struct fdtable *table);
 void fdtable_orphan(struct fdtable *table);
 void fdtable_release_orphan(struct fdtable *table);
 struct fdtable *fdtable_copy(struct fdtable *table);
+int fdtable_unshare(void);
 void fdtable_free(struct fdtable *table);
 void fdtable_do_cloexec(struct fdtable *table);
 struct fd *fdtable_get(struct fdtable *table, fd_t f);

@@ -1507,6 +1507,19 @@ else
     status=1
 fi
 
+
+# close_range(~0, UNSHARE) and exec in a child that shares the descriptor table.
+echo
+echo "########## close_range and shared descriptor tables ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_close_range" tests/regress/regress_close_range.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_close_range 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^PASS$' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_close_range"
+else
+    echo "failed to build regress_close_range" >&2
+    status=1
+fi
 echo
 echo "########## cp regressions ##########"
 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/sh /tmp/regress_cp.sh ${FAKEFS_PATH:+"$FAKEFS_PATH"} || status=1

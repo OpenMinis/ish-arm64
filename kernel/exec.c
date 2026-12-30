@@ -908,6 +908,10 @@ int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) 
 
     // cloexec
     // consider putting this in fd.c?
+    // The new program owns its descriptors: a table shared by CLONE_FILES is left
+    // to the tasks it was shared with, whose close-on-exec fds stay open. Out of
+    // memory for a copy, it goes on sharing.
+    fdtable_unshare();
     fdtable_do_cloexec(current->files);
 
     // reset signal handlers
