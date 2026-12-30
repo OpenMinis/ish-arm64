@@ -153,7 +153,7 @@ static int make_folder(struct mount *mount, struct tmp_fs *fs) {
     if (err == 0) {
         fcntl(mount->root_fd, F_SETFD, FD_CLOEXEC);
         fs->host = strdup(path);
-        fs->dev = dev_make(0, 256 + number);
+        fs->dev = mount_new_dev();
         fs->next = tmp_all;
         tmp_all = fs;
     }

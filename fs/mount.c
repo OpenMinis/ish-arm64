@@ -30,8 +30,10 @@ static const struct fs_ops *filesystems[MAX_FILESYSTEMS] = {
     &netfs,
 };
 
+// Far from what Linux as the host counts from 0 for its own file systems of
+// this kind, which programs see through realfs.
 dev_t_ mount_new_dev(void) {
-    static _Atomic int number = 40;
+    static _Atomic int number = 0x10000;
     return dev_make(0, number++);
 }
 

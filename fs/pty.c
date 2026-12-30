@@ -327,8 +327,7 @@ static int devpts_mount(struct mount *mount) {
     devpts_retain(pts);
     pts->mount_uid = current != NULL ? current->euid : 0;
     pts->mount_gid = current != NULL ? current->egid : 0;
-    static _Atomic unsigned last;
-    pts->dev = dev_make(0, 0x40000 + ++last);
+    pts->dev = mount_new_dev();
     int err = pts->master.ttys == NULL || pts->slave.ttys == NULL ? _ENOMEM : devpts_options(mount->info, pts);
     mount->data = pts;
     if (err < 0) {

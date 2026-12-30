@@ -1204,13 +1204,12 @@ static int androidfs_mount_new(struct mount *mount) {
     struct android_fs *fs = calloc(1, sizeof(*fs));
     if (fs == NULL)
         return _ENOMEM;
-    static _Atomic unsigned last;
     lock_init(&fs->changing);
     lock_init(&fs->lock);
     lock_init(&fs->appending);
     fs->calls = given->calls;
     fs->host = given->host;
-    fs->dev = dev_make(0, 0x50000 + ++last);
+    fs->dev = mount_new_dev();
     fs->cache = 1000;
     fs->fmask = 0133;
     fs->dmask = 022;

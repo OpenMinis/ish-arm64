@@ -160,7 +160,8 @@ struct mount *mount_make_of(const struct fs_ops *fs, int folder, const char *sou
 int mount_add(struct mount *mount);
 // must hold mounts_lock while calling these, or traversing mounts
 int do_mount(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags);
-// What stat says is the device, for a file system that is on none.
+// What stat says is the device, for a file system that is on none. All of them
+// ask here: with ranges of their own one reached the next after many mounts.
 dev_t_ mount_new_dev(void);
 int do_umount(const char *point);
 // As umount2() and pivot_root(), for the caller
