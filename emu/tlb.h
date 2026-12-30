@@ -18,7 +18,11 @@ struct tlb_entry {
     uintptr_t gen;
 #endif
 };
+#ifdef ENGINE_DYNARMIC
+#define TLB_BITS 1  // unused: the engine has a table per address space
+#else
 #define TLB_BITS 13  // 8192 entries
+#endif
 #define TLB_SIZE (1 << TLB_BITS)
 struct fiber_block;
 struct fiber_frame;
@@ -50,7 +54,11 @@ struct tlb {
 
     // Persistent block cache across syscalls (avoids re-lookup after every interrupt)
     // Size defined by FIBER_CACHE_SIZE in asbestos.h
+#ifdef ENGINE_DYNARMIC
+    struct fiber_block *block_cache[1];
+#else
     struct fiber_block *block_cache[1 << 12];  // must match FIBER_CACHE_SIZE
+#endif
     unsigned block_cache_gen; // tracks asbestos->invalidate_gen for invalidation
 
     // Persistent fiber_frame (avoids malloc/free + ret_cache zeroing per syscall)
@@ -102,9 +110,13 @@ void tlb_refresh(struct tlb *tlb, struct mmu *mmu);
 // attached TLB is marked stale by mmu_tlbs_stale() when the mappings change.
 void tlb_attach(struct tlb *tlb, struct mmu *mmu);
 void tlb_detach(struct tlb *tlb);
+void tlb_leave(void);   // the thread is done with its address space: gives up the reference on it
 void mmu_tlbs_stale(struct mmu *mmu);
 #endif
 void tlb_free(struct tlb *tlb);
+// The access an atomic helper just refused with -1 was not aligned: SIGBUS, not
+// SIGSEGV (emu/tlb.c).
+extern __thread bool guest_misaligned;
 #ifdef GUEST_X86_64
 void tlb_stats_exit(void);
 extern void (*tlb_stats_hook)(void);
@@ -112,6 +124,8 @@ extern void (*tlb_stats_hook)(void);
 extern _Atomic(unsigned) tlb_xsites;
 #endif
 void tlb_flush(struct tlb *tlb);
+// The guest's address that is at this one of the host's, if the TLB has it.
+bool tlb_find_host_addr(struct tlb *tlb, uintptr_t host, addr_t *addr);
 #if ISH_OPT
 // Catch up with mmu->changes (read as `target`): drop the entries the
 // changes since the last catch-up made stale, or all of them.
@@ -135,6 +149,18 @@ forceinline __no_instrument void *__tlb_read_ptr(struct tlb *tlb, addr_t addr) {
     return tlb_handle_miss(tlb, addr, MEM_READ);
 }
 bool __tlb_read_cross_page(struct tlb *tlb, addr_t addr, char *out, unsigned size);
+#if defined(GUEST_ARM64) && defined(ENGINE_ASBESTOS) && defined(__aarch64__)
+// An instruction. Its page may be of a file that was cut meanwhile: false then, too.
+extern bool host_load32(const uint32_t *from, uint32_t *to);
+extern bool host_same32(const uint32_t *from, const uint32_t *as, size_t count);
+forceinline __no_instrument bool tlb_read_code(struct tlb *tlb, addr_t addr, uint32_t *insn) {
+    void *ptr = __tlb_read_ptr(tlb, addr & ~(addr_t) 3);
+    return ptr != NULL && host_load32(ptr, insn);
+}
+#elif defined(GUEST_ARM64)
+#define tlb_read_code(tlb, addr, insn) tlb_read(tlb, addr, insn, 4)
+#endif
+
 forceinline __no_instrument bool tlb_read(struct tlb *tlb, addr_t addr, void *out, unsigned size) {
     if (PGOFFSET(addr) > PAGE_SIZE - size)
         return __tlb_read_cross_page(tlb, addr, out, size);

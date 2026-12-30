@@ -7,36 +7,28 @@
 # On macOS, you need an aarch64 cross-compiler toolchain.
 # On Linux, you can use the native compiler if running on arm64, or a cross compiler.
 
-# Try to find an aarch64 compiler
-clang = find_program('/usr/local/opt/llvm/bin/clang', '/opt/homebrew/opt/llvm/bin/clang', '/opt/local/bin/clang', 'clang', required: false)
+# Try to find an aarch64 compiler. There is no doing without: a guest's C library
+# reads the vdso at start, and one that is empty makes every program crash there.
+# In a cross build it is the `clang` of the cross file.
+clang = find_program('/usr/local/opt/llvm/bin/clang', '/opt/homebrew/opt/llvm/bin/clang', '/opt/local/bin/clang', 'clang')
 
-if clang.found()
-    # Check if the compiler supports aarch64 target
-    check_cc = find_program('./check-cc-arm64.sh', required: false)
-    if check_cc.found()
-        result = run_command(check_cc, clang, check: false)
-        if result.returncode() != 0
-            message('ARM64 VDSO: Cross-compiler check failed')
-            message(result.stdout() + result.stderr())
-        endif
+# Check if the compiler supports aarch64 target
+check_cc = find_program('./check-cc-arm64.sh', required: false)
+if check_cc.found()
+    result = run_command(check_cc, clang, check: false)
+    if result.returncode() != 0
+        message('ARM64 VDSO: Cross-compiler check failed')
+        message(result.stdout() + result.stderr())
     endif
-
-    vdso_compiler = [clang, '-target', 'aarch64-linux-gnu', '-fuse-ld=lld']
-
-    vdso = custom_target('vdso-arm64',
-        input: ['vdso.S', 'vdso.c', 'vdso.lds'],
-        output: 'libvdso.so.elf',
-        command: vdso_compiler + [
-            '-o', '@OUTPUT@', '@INPUT0@', '@INPUT1@',
-            '-nostdlib', '-Wl,-T,@INPUT2@', '-Wl,--hash-style,sysv',
-            '-shared', '-fPIC', '-ffreestanding'
-        ] + get_option('vdso_c_args').split())
-else
-    # Create a dummy vdso target if no compiler is available
-    # This allows building for ARM64 guest even without a vdso
-    message('ARM64 VDSO: No suitable cross-compiler found, VDSO will not be built')
-    # Create an empty file as placeholder
-    vdso = custom_target('vdso-arm64-stub',
-        output: 'libvdso.so.elf',
-        command: ['touch', '@OUTPUT@'])
 endif
+
+vdso_compiler = [clang, '-target', 'aarch64-linux-gnu', '-fuse-ld=lld']
+
+vdso = custom_target('vdso-arm64',
+    input: ['vdso.S', 'vdso.c', 'vdso.lds'],
+    output: 'libvdso.so.elf',
+    command: vdso_compiler + [
+        '-o', '@OUTPUT@', '@INPUT0@', '@INPUT1@',
+        '-nostdlib', '-Wl,-T,@INPUT2@', '-Wl,--hash-style,sysv',
+        '-shared', '-fPIC', '-ffreestanding'
+    ] + get_option('vdso_c_args').split())

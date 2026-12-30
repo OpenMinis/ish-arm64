@@ -4,6 +4,7 @@
 #include "fs/fd.h"
 #include "fs/real.h"
 #include "debug.h"
+#include "util/hostfd.h"
 
 // [T-ish-host-fd-double-close] Owns pipe_fd from here on: on any failure it
 // is already closed (f_install() closes the fd it could not install, and with
@@ -33,7 +34,7 @@ int_t sys_pipe2(addr_t pipe_addr, int_t flags) {
     }
 
     int p[2];
-    int err = pipe(p);
+    int err = host_pipe(p);
     if (err < 0)
         return err;
 

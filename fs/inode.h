@@ -6,6 +6,7 @@
 #include "util/sync.h"
 struct mount;
 struct fd;
+struct pipe_node;
 
 struct inode_data {
     unsigned refcount;
@@ -17,6 +18,8 @@ struct inode_data {
     cond_t posix_unlock;
 
     uint32_t socket_id;
+    // What was written to a named pipe (fs/pipenode.h); NULL until the first open.
+    struct pipe_node *pipe;
 
     // [T-ish-inode-orphan-pending] Set by inode_check_orphaned when a path
     // was removed while this inode was still open, so inode_release knows a

@@ -21,8 +21,14 @@ int must_check user_write(addr_t addr, const void *buf, size_t count);
 int must_check user_read_task(struct task *task, addr_t addr, void *buf, size_t count);
 int must_check user_write_task(struct task *task, addr_t addr, const void *buf, size_t count);
 int must_check user_write_task_ptrace(struct task *task, addr_t addr, const void *buf, size_t count);
+// A file is mapped from now on, which may be cut while it is.
+void user_expect_lost_pages(void);
+// Its part of a handler of SIGBUS (asbestos/recover.c).
+bool user_copy_fault(int sig, void *addr, void *context);
 int must_check user_read_string(addr_t addr, char *buf, size_t max);
 int must_check user_write_string(addr_t addr, const char *buf);
+size_t user_span(addr_t addr, size_t count);
+#define USER_SPAN_SMALL (16 << 20)     // up to here it says count
 #define user_get(addr, var) user_read(addr, &(var), sizeof(var))
 #define user_put(addr, var) user_write(addr, &(var), sizeof(var))
 #define user_get_task(task, addr, var) user_read_task(task, addr, &(var), sizeof(var))
@@ -47,6 +53,12 @@ int exec_kill_other_threads(void); // execve: 0 once this thread is alone in its
 dword_t sys_exit_group(dword_t status);
 dword_t sys_wait4(pid_t_ pid, addr_t status_addr, dword_t options, addr_t rusage_addr);
 dword_t sys_waitid(int_t idtype, pid_t_ id, addr_t info_addr, int_t options);
+// The same for the kernel itself. The status in `info` is as wait4 has it.
+#define WNOHANG_ (1 << 0)
+#define WEXITED_ (1 << 2)
+#define __WALL_ (1 << 30)
+#define P_ALL_ 0
+int do_wait(int idtype, pid_t_ id, struct siginfo_ *info, struct rusage_ *rusage, int options);
 dword_t sys_waitpid(pid_t_ pid, addr_t status_addr, dword_t options);
 
 // memory management
@@ -71,7 +83,7 @@ addr_t sys_mmap64(addr_t addr, addr_t len, dword_t prot, dword_t flags, fd_t fd_
 int_t sys_munmap(addr_t addr, addr_t len);
 int_t sys_mprotect(addr_t addr, addr_t len, int_t prot);
 addr_t sys_mremap(addr_t addr, addr_t old_len, addr_t new_len, dword_t flags, addr_t new_addr);
-dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice);
+dword_t sys_madvise(addr_t addr, addr_t len, dword_t advice);
 dword_t sys_mbind(addr_t addr, dword_t len, int_t mode, addr_t nodemask, dword_t maxnode, uint_t flags);
 int_t sys_mlock(addr_t addr, dword_t len);
 int_t sys_msync(addr_t addr, addr_t len, int_t flags);
@@ -238,6 +250,7 @@ dword_t sys_statx(fd_t at_f, addr_t path_addr, int_t flags, uint_t mask, addr_t 
 #define MS_SILENT_ (1 << 15)
 dword_t sys_mount(addr_t source_addr, addr_t target_addr, addr_t type_addr, dword_t flags, addr_t data_addr);
 dword_t sys_umount2(addr_t target_addr, dword_t flags);
+dword_t sys_pivot_root(addr_t new_addr, addr_t old_addr);
 
 dword_t sys_setxattr(addr_t path_addr, addr_t name_addr, addr_t value_addr, dword_t size, dword_t flags);
 dword_t sys_lsetxattr(addr_t path_addr, addr_t name_addr, addr_t value_addr, dword_t size, dword_t flags);
@@ -297,7 +310,7 @@ int task_set_thread_area(struct task *task, addr_t u_info);
 int sys_set_thread_area(addr_t u_info);
 int sys_set_tid_address(addr_t blahblahblah);
 dword_t sys_setsid(void);
-dword_t sys_getsid(void);
+dword_t sys_getsid(pid_t_ pid);
 
 int_t sys_sched_yield(void);
 int_t sys_prctl(dword_t option, addr_t arg2, addr_t arg3, addr_t arg4, addr_t arg5);
@@ -317,6 +330,9 @@ struct uname {
 void do_uname(struct uname *uts);
 dword_t sys_uname(addr_t uts_addr);
 dword_t sys_sethostname(addr_t hostname_addr, dword_t hostname_len);
+dword_t sys_setdomainname(addr_t addr, dword_t len);
+dword_t sys_unshare(dword_t flags);
+dword_t sys_setns(fd_t f, dword_t flags);
 
 // sysinfo struct - architecture specific sizes
 #if defined(GUEST_64BIT)

@@ -1,8 +1,12 @@
 #include <sys/utsname.h>
+#include <stdlib.h>
 #include <string.h>
 #include "kernel/calls.h"
+#include "kernel/clone.h"
 #include "platform/platform.h"
 #include "kernel/mm.h"
+#include "kernel/ns.h"
+#include "kernel/task.h"
 
 #if __APPLE__
 #include <sys/sysctl.h>
@@ -15,6 +19,28 @@
 const char *uname_version = "SUPER AWESOME";
 const char *uname_hostname_override = NULL;
 
+static struct uts_ns first_uts = {
+    .ns = {.refcount = 1, .number = 4026531838u, .type = &uts_ns_type},
+    .lock = LOCK_INITIALIZER,
+    .domainname = "(none)",
+};
+static struct ns *uts_ns_copy(struct ns *old_ns) {
+    struct uts_ns *old = (struct uts_ns *) old_ns, *new = calloc(1, sizeof(*new));
+    if (new == NULL)
+        return NULL;
+    ns_init(&new->ns, &uts_ns_type);
+    lock_init(&new->lock);
+    lock(&old->lock);
+    memcpy(new->hostname, old->hostname, sizeof(new->hostname));
+    memcpy(new->domainname, old->domainname, sizeof(new->domainname));
+    unlock(&old->lock);
+    return &new->ns;
+}
+static void uts_ns_free(struct ns *ns) {
+    free(ns);
+}
+const struct ns_type uts_ns_type = {"uts", CLONE_NEWUTS_, &first_uts.ns, uts_ns_copy, uts_ns_free};
+
 void do_uname(struct uname *uts) {
     struct utsname real_uname;
     uname(&real_uname);
@@ -24,7 +50,13 @@ void do_uname(struct uname *uts) {
 
     memset(uts, 0, sizeof(struct uname));
     strcpy(uts->system, "Linux");
-    strcpy(uts->hostname, hostname);
+    snprintf(uts->hostname, sizeof(uts->hostname), "%s", hostname);
+    struct uts_ns *ns = (struct uts_ns *) ns_current(NS_UTS);
+    lock(&ns->lock);
+    if (ns->hostname[0] != '\0')
+        strcpy(uts->hostname, ns->hostname);
+    strcpy(uts->domain, ns->domainname);
+    unlock(&ns->lock);
     strcpy(uts->release, "4.20.69-ish");
     snprintf(uts->version, sizeof(uts->version), "%s %s %s", uname_version, __DATE__, __TIME__);
 #if defined(GUEST_ARM64)
@@ -34,7 +66,6 @@ void do_uname(struct uname *uts) {
 #else
     strcpy(uts->arch, "i686");
 #endif
-    strcpy(uts->domain, "(none)");
 }
 
 dword_t sys_uname(addr_t uts_addr) {
@@ -45,8 +76,27 @@ dword_t sys_uname(addr_t uts_addr) {
     return 0;
 }
 
-dword_t sys_sethostname(addr_t UNUSED(hostname_addr), dword_t UNUSED(hostname_len)) {
-    return _EPERM;
+static dword_t set_name(addr_t addr, dword_t len, bool domain) {
+    if (!root_in(ns_current(NS_UTS)->user))
+        return _EPERM;
+    char name[65] = "";
+    if (len >= sizeof(name))
+        return _EINVAL;
+    if (user_read(addr, name, len))
+        return _EFAULT;
+    struct uts_ns *ns = (struct uts_ns *) ns_current(NS_UTS);
+    lock(&ns->lock);
+    memcpy(domain ? ns->domainname : ns->hostname, name, sizeof(name));
+    unlock(&ns->lock);
+    return 0;
+}
+dword_t sys_sethostname(addr_t addr, dword_t len) {
+    STRACE("sethostname(%#x, %d)", addr, len);
+    return set_name(addr, len, false);
+}
+dword_t sys_setdomainname(addr_t addr, dword_t len) {
+    STRACE("setdomainname(%#x, %d)", addr, len);
+    return set_name(addr, len, true);
 }
 
 #if __APPLE__ || defined(_WIN32)

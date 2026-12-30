@@ -20,6 +20,11 @@
 // /dev/ttyX where X is minor
 #define TTY_CONSOLE_MAJOR 4
 
+// --- misc devices ---
+#define MISC_MAJOR 10
+// /dev/vsock
+#define DEV_VSOCK_MINOR 121
+
 // --- alternate tty devices ---
 #define TTY_ALTERNATE_MAJOR 5
 // /dev/tty

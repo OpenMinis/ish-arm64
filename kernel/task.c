@@ -14,6 +14,9 @@
 #include "kernel/memory.h"
 #include "emu/tlb.h"
 #include "kernel/hvf.h"
+#include "kernel/ns.h"
+#include "kernel/cgroup.h"
+#include "platform/platform.h"
 
 __thread struct task *current;
 
@@ -25,12 +28,17 @@ static bool pid_empty(struct pid *pid) {
 }
 
 struct pid *pid_get(dword_t id) {
-    if (id > sizeof(pids)/sizeof(pids[0]))
+    if (id >= sizeof(pids)/sizeof(pids[0]))
         return NULL;
     struct pid *pid = &pids[id];
     if (pid_empty(pid))
         return NULL;
     return pid;
+}
+
+void pid_check(dword_t id) {
+    if (id <= MAX_PID && pids[id].ns != NULL && pid_empty(&pids[id]))
+        pid_ns_leave(&pids[id]);
 }
 
 struct task *pid_get_task_zombie(dword_t id) {
@@ -76,6 +84,9 @@ struct task *task_create_(struct task *parent) {
     *task = (struct task) {};
     if (parent != NULL)
         *task = *parent;
+    task->pid_ns = NULL;    // (pid_ns_join)
+    task->cgroup = NULL;    // (cgroup_fork)
+    memset(&task->cgroup_members, 0, sizeof(task->cgroup_members));
     task->thread_running = false;
     task->io_rchar = task->io_wchar = task->io_syscr = task->io_syscw = 0;
 #ifdef _WIN32
@@ -104,6 +115,9 @@ struct task *task_create_(struct task *parent) {
     // permanent one-interrupt-per-block storm in the child.
     task->cpu.poked_ptr = &task->cpu._poked;
     task->cpu._poked = false;
+#if defined(GUEST_ARM64)
+    task->cpu._in_code = false;
+#endif
     cpu_poll_init(&task->cpu);   // its own, not the parent's
 #if ISH_MAC_OPT
     task->hvf_vcpu = 0;
@@ -169,8 +183,12 @@ static void flush_deferred_frees(void) {
 void task_destroy(struct task *task) {
     sockrestart_task_gone(task);
     cpu_poll_release(&task->cpu);
+    cgroup_forget(task);
     list_remove(&task->siblings);
     pid_get(task->pid)->task = NULL;
+    if (task->pid_ns != NULL && task->pid_ns->init == task)
+        task->pid_ns->init = NULL;
+    pid_check(task->pid);
 
     // Flush old deferred frees first — they've had time to quiesce.
     flush_deferred_frees();
@@ -179,7 +197,22 @@ void task_destroy(struct task *task) {
     // actual free. This way if a leaked pthread is still running, it will
     // hit zeroed fields (NULL group, NULL mem) and crash cleanly rather than
     // silently corrupting a newly-allocated task at the same address.
+    // One that the exit valve leaked is known to be running: it still has to
+    // give its memory back, whenever it wakes up, and frees the struct itself.
+    struct mm *leaked_mm = task->mm_release_deferred ? task->mm : NULL;
+    struct mem *leaked_mem = task->mem;     // it may be in the middle of using it
+    pid_t_ pid = task->pid;
     memset(task, 0, sizeof(struct task));
+    if (leaked_mm != NULL) {
+        lock_init(&task->general_lock);
+        task->pid = pid;
+        task->mm = leaked_mm;
+        task->mem = leaked_mem;
+        task->mm_release_deferred = true;
+        task->exiting = true;
+        task->thread_frees = true;
+        return;
+    }
 
     if (deferred_free_count < DEFERRED_FREE_MAX) {
         deferred_free_list[deferred_free_count++] = task;
@@ -238,7 +271,11 @@ static void task_run_tlb_cleanup(void *arg) {
     // is a __thread TLS pointer, still valid inside pthread cleanup.
     struct task *self = current;
     if (self != NULL && self->mm_release_deferred && self->mm != NULL) {
+        // task_destroy() decides by the flag who frees the struct.
+        lock(&pids_lock);
         self->mm_release_deferred = false;
+        bool frees = self->thread_frees;
+        unlock(&pids_lock);
         // [T-ish-exit-mm-general-lock] Same handoff as do_exit: unpublish the
         // mm under general_lock so a procfs reader cannot lock it after we
         // destroy it, then release outside the lock.
@@ -255,6 +292,10 @@ static void task_run_tlb_cleanup(void *arg) {
         ish_diag_add(DIAG_DEFERRED_RELEASED, 1);   // [FEAT-261027-15]
         ish_diag_event(DIAG_EV_DEFERRED_RELEASE, (int64_t) mm->refcount, 0);
         mm_release_from(mm, "cleanup_handler");
+        if (frees) {
+            current = NULL;
+            free(self);
+        }
     }
     if (self != NULL && self->files_orphaned)
         task_release_files(self);
@@ -293,6 +334,9 @@ void task_run_current() {
 #else
     pthread_cleanup_push(task_run_tlb_cleanup, tlb);
 #endif
+
+    if (current->cgroup != NULL && cgroup_is_paused())
+        cgroup_pause();
 
     while (true) {
         // Check for group exit before entering JIT — this catches threads
@@ -372,7 +416,7 @@ static void *task_thread(void *vtask) {
     // it here so every guest thread can be woken, whoever started it.
     sigset_t wake;
     sigemptyset(&wake);
-    sigaddset(&wake, SIGUSR1);
+    sigaddset(&wake, platform_interrupt_signal());
     pthread_sigmask(SIG_UNBLOCK, &wake, NULL);
     ish_diag_thread_own(current->pid);   // [FEAT-261027-15]
     update_thread_name();
@@ -506,7 +550,19 @@ int task_start(struct task *task) {
     static pthread_once_t reaper_once = PTHREAD_ONCE_INIT;
     pthread_once(&reaper_once, reaper_start);
 #endif
+#ifndef _WIN32
+    // Not before task_thread() unblocks it: the handler has thread variables,
+    // and on macOS a thread's first use of one calls malloc(), which the
+    // signal may have interrupted doing the same.
+    sigset_t wake, before;
+    sigemptyset(&wake);
+    sigaddset(&wake, platform_interrupt_signal());
+    pthread_sigmask(SIG_BLOCK, &wake, &before);
+#endif
     int err = pthread_create(&task->thread, &task_thread_attr, task_thread, task);
+#ifndef _WIN32
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+#endif
     if (err != 0)
         return err == EAGAIN ? _EAGAIN : _ENOMEM;
     return 0;
@@ -534,3 +590,14 @@ void update_thread_name() {
     ish_diag_thread_renamed(current->pid);
 }
 
+bool may_change_task(struct task *task) {
+    return task == current || current->euid == task->uid || current->euid == task->euid || root_over_task(task);
+}
+
+bool may_look_into(struct task *task) {
+    if (current == NULL || task->tgid == current->tgid || root_over_task(task))
+        return true;
+    return !task->undumpable &&
+        current->euid == task->uid && current->euid == task->euid && current->euid == task->suid &&
+        current->egid == task->gid && current->egid == task->egid && current->egid == task->sgid;
+}

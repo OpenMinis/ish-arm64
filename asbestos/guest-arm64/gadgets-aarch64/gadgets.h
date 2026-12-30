@@ -339,6 +339,9 @@ back_write_done_\id :
     stp x14, x15, [sp, 0x70]
     stp x16, x17, [sp, 0x80]
     stp x18, lr, [sp, 0x90]
+    // Where in the stream this is, if the C code meets a page that is gone
+    // (cpu_recover_fault): it has x28 for itself.
+    str _pc, [_cpu, #LOCAL_fault_stream]
 .endm
 
 .macro restore_c
@@ -352,6 +355,7 @@ back_write_done_\id :
     ldp x4, x5, [sp, 0x20]
     ldp x2, x3, [sp, 0x10]
     ldp x0, x1, [sp], 0xa0
+    str xzr, [_cpu, #LOCAL_fault_stream]
 .endm
 
 # vim: ft=gas

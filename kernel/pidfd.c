@@ -1,6 +1,7 @@
 #include "kernel/calls.h"
 #include "kernel/task.h"
 #include "kernel/fs.h"
+#include "kernel/ns.h"
 #include "fs/fd.h"
 #include "fs/poll.h"
 #include "util/sync.h"
@@ -27,7 +28,6 @@ int_t sys_pidfd_open(pid_t_ pid, uint_t flags) {
     struct fd *fd = adhoc_fd_create(&pidfd_ops);
     if (fd == NULL)
         return _ENOMEM;
-    fd->pidfd.pid = pid;
     fd->flags = flags;
     list_init(&fd->pidfd_links);
 
@@ -36,6 +36,8 @@ int_t sys_pidfd_open(pid_t_ pid, uint_t flags) {
     // over by then. Onto the list under pids_lock, which the exit holds from
     // marking the zombie to pidfd_notify_exit: it is seen here or told there.
     lock(&pids_lock);
+    pid = pid_from(pid);
+    fd->pidfd.pid = pid;
     struct task *task = pid_get_task_zombie(pid);
     // Linux restricts pidfd_open to thread-group leaders.
     int err = task == NULL ? _ESRCH : task->group == NULL || task->group->leader != task ? _EINVAL : 0;

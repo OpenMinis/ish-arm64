@@ -1,4 +1,8 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include "platform/platform.h"
@@ -103,4 +107,68 @@ struct uptime_info get_uptime() {
 #endif
     };
     return uptime;
+}
+
+uint64_t platform_phys_footprint(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
+        return 0;
+    return (uint64_t) info.phys_footprint;
+}
+
+uint64_t platform_host_ram(void) {
+    uint64_t bytes = 0;
+    size_t len = sizeof(bytes);
+    if (sysctlbyname("hw.memsize", &bytes, &len, NULL, 0) != 0)
+        return 0;
+    return bytes;
+}
+
+int platform_fd_get_path(int fd, char *buf, size_t size) {
+    (void) size;   // F_GETPATH writes at most MAXPATHLEN bytes
+    return fcntl(fd, F_GETPATH, buf);
+}
+
+// The dual mapping asbestos/guest-arm64/jit.c uses on iOS: vm_remap gives a
+// second view of the writable pages, which is then made executable.
+int platform_jit_alloc(size_t len, void **rw, void **rx) {
+    size_t page = platform_page_size();
+    len = (len + page - 1) & ~(page - 1);
+    void *w = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (w == MAP_FAILED)
+        return -1;
+    vm_address_t x = 0;
+    vm_prot_t cur, max;
+    kern_return_t kr = vm_remap(mach_task_self(), &x, len, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                                (vm_address_t) w, false, &cur, &max, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) {
+        munmap(w, len);
+        errno = ENOMEM;
+        return -1;
+    }
+    if (mprotect((void *) x, len, PROT_READ | PROT_EXEC) != 0) {
+        int saved_errno = errno;
+        munmap((void *) x, len);
+        munmap(w, len);
+        errno = saved_errno;
+        return -1;
+    }
+    *rw = w;
+    *rx = (void *) x;
+    return 0;
+}
+
+void platform_jit_flush(void *rx, size_t len) {
+    sys_icache_invalidate(rx, len);
+}
+
+void platform_name_servers(char *buf, size_t size) {
+    if (size > 0)
+        buf[0] = '\0';
+}
+
+bool platform_punch_hole(int fd, off_t at, off_t size) {
+    struct fpunchhole hole = {.fp_offset = at, .fp_length = size};
+    return fcntl(fd, F_PUNCHHOLE, &hole) == 0;
 }

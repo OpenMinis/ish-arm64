@@ -12,6 +12,7 @@
 #include "kernel/sba.h"
 #include "util/verbosetrace.h"
 #include "kernel/mm.h"
+#include "kernel/cgroup.h"
 
 #if ANON_MMAP_LIMIT_PAGES > 0
 _Atomic long anon_page_count;
@@ -278,6 +279,7 @@ struct mm *mm_new() {
         return NULL;
     mm->seq = atomic_fetch_add(&g_mm_seq, 1);
     mem_init(&mm->mem);
+    cgroup_mem_begin(&mm->mem, NULL);
     mm->start_brk = mm->brk = 0; // should get overwritten by exec
     mm->exefile = NULL;
     mm->refcount = 1;
@@ -299,6 +301,7 @@ struct mm *mm_copy(struct mm *mm) {
     // the "same seq twice" rule would fire on every fork+exit pair.
     new_mm->seq = atomic_fetch_add(&g_mm_seq, 1);
     mem_init(&new_mm->mem);
+    cgroup_mem_begin(&new_mm->mem, &mm->mem);
     fd_retain(new_mm->exefile);
     write_wrlock(&mm->mem.lock);
 #if ISH_HOST_VM
@@ -349,6 +352,7 @@ void mm_release_from(struct mm *mm, const char *caller) {
         printk("[iSH][MM-RELEASE] pid=%d mm=%p seq=%llu refcount→0, caller=%s\n",
                current ? current->pid : -1, (void *) mm,
                (unsigned long long) seq, caller);
+        cgroup_mem_end(&mm->mem);
         if (mm->exefile != NULL)
             fd_close(mm->exefile);
 #if ISH_MAC_OPT
@@ -380,8 +384,14 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
     }
     page_t page;
     if (addr != 0) {
-        if (PGOFFSET(addr) != 0)
-            return _EINVAL;
+        if (PGOFFSET(addr) != 0) {
+            // Only MAP_FIXED needs an aligned address. Otherwise it's a hint,
+            // and Linux rounds it up to a page (the Dart VM passes an
+            // unaligned one for its code pages).
+            if (flags & MMAP_FIXED)
+                return _EINVAL;
+            addr = (addr_t) PAGE_ROUND_UP(addr) << PAGE_BITS;
+        }
         page = PAGE(addr);
 #ifdef GUEST_64BIT
         // Reject hints that would overlap the stack region in low 4GB
@@ -543,7 +553,7 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
         }
     } else {
         // fd must be valid
-        struct fd *fd = f_get_io(fd_no);
+        FD_HELD fd = f_get_io_retained(fd_no);
         if (fd == NULL)
             return _EBADF;
         if (fd->ops->mmap == NULL)
@@ -551,10 +561,9 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
         if ((err = fd->ops->mmap(fd, current->mem, page, pages, offset, prot, flags)) < 0)
             return err;
         struct pt_entry *first = mem_pt(current->mem, page);
-        if (first != NULL) {   // a lazy file mapping (realfs_mmap) set its own
-            first->data->fd = fd_retain(fd);
-            first->data->file_offset = offset;
-        }
+        if (first != NULL)   // a lazy file mapping (realfs_mmap) set its own
+            mem_mapped_file(current->mem, page, fd, offset);
+        user_expect_lost_pages();
     }
     return page << PAGE_BITS;
 }
@@ -720,6 +729,13 @@ static int vma_trace_hits_file(addr_t addr, addr_t len) {
     return found;
 }
 
+// How many pages `len` bytes from `addr` on are; false if they go past the end of the
+// address space.
+static bool pages_of(addr_t addr, addr_t len, pages_t *pages) {
+    *pages = PAGE(len) + (PGOFFSET(len) != 0);
+    return PAGE(addr) < MEM_PAGES && *pages <= MEM_PAGES - PAGE(addr);
+}
+
 int_t sys_munmap(addr_t addr, addr_t len) {
     STRACE("munmap(0x%llx, 0x%llx)", (unsigned long long)addr, (unsigned long long)len);
     if (vma_trace_hits_file(addr, len))
@@ -732,10 +748,8 @@ int_t sys_munmap(addr_t addr, addr_t len) {
                     (unsigned long long)addr, (unsigned long long)len);
         }
     }
-    pages_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
-    if (PGOFFSET(addr) != 0)
-        return _EINVAL;
-    if (len == 0)
+    pages_t pages;
+    if (PGOFFSET(addr) != 0 || len == 0 || !pages_of(addr, len, &pages))
         return _EINVAL;
 #if MMAP_FAST
     if (mmap_fast_on() && pages <= 0x1000) {
@@ -931,7 +945,9 @@ int_t sys_mprotect(addr_t addr, addr_t len, int_t prot) {
         return _EINVAL;
     if (prot & ~P_RWX)
         return _EINVAL;
-    pages_t pages = PAGE_ROUND_UP(len);
+    pages_t pages;
+    if (!pages_of(addr, len, &pages))
+        return len == 0 ? 0 : _ENOMEM;
     write_wrlock(&current->mem->lock);
     int err = pt_set_flags(current->mem, PAGE(addr), pages, prot);
     write_wrunlock(&current->mem->lock);
@@ -939,12 +955,13 @@ int_t sys_mprotect(addr_t addr, addr_t len, int_t prot) {
 }
 
 
-dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice) {
-    STRACE("madvise(0x%llx, 0x%x, %d)", (unsigned long long)addr, len, advice);
+dword_t sys_madvise(addr_t addr, addr_t len, dword_t advice) {
+    STRACE("madvise(0x%llx, 0x%llx, %d)", (unsigned long long)addr, (unsigned long long)len, advice);
     if (advice == 4 && vma_trace_hits_file(addr, len))
-        fprintf(stderr, "[vma] madvise(0x%llx, 0x%x, DONTNEED) [file-backed] pid=%d\n",
-                (unsigned long long)addr, len, current->pid);
-    if (PGOFFSET(addr) != 0)
+        fprintf(stderr, "[vma] madvise(0x%llx, 0x%llx, DONTNEED) [file-backed] pid=%d\n",
+                (unsigned long long)addr, (unsigned long long)len, current->pid);
+    pages_t pages;
+    if (PGOFFSET(addr) != 0 || !pages_of(addr, len, &pages))
         return _EINVAL;
     // Linux returns ENOMEM if any page in the range is not part of a mapping.
     // This is load-bearing, not pedantry: musl's pthread_getattr_np probes the
@@ -956,12 +973,15 @@ dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice) {
     // Lazy reservations count as mapped — natively they'd be PROT_NONE VMAs.
     {
         read_wrlock(&current->mem->lock);
-        for (page_t page = PAGE(addr); page < PAGE(addr) + PAGE_ROUND_UP(len); page++) {
-            if (mem_pt(current->mem, page) == NULL &&
-                    mem_find_reservation(current->mem, page) == NULL) {
+        for (page_t page = PAGE(addr); page < PAGE(addr) + pages; page++) {
+            if (mem_pt(current->mem, page) != NULL)
+                continue;
+            struct mem_reservation *r = mem_find_reservation(current->mem, page);
+            if (r == NULL) {
                 read_wrunlock(&current->mem->lock);
                 return _ENOMEM;
             }
+            page = r->start + r->pages - 1;     // all of it counts as mapped
         }
         read_wrunlock(&current->mem->lock);
     }
@@ -1019,7 +1039,7 @@ dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice) {
         //        page to emulate the dirty-page revert: that reintroduced a
         //        ~60k-synchronous-read exit hang (claude printed its version
         //        then never returned, main thread parked in sys_madvise→pread).
-        addr_t end = addr + len;
+        addr_t end = addr + ((addr_t) pages << PAGE_BITS);
         bool any = false;
         for (addr_t p = addr; p < end; p += PAGE_SIZE) {
             read_wrlock(&current->mem->lock);
@@ -1054,8 +1074,15 @@ dword_t sys_madvise(addr_t addr, dword_t len, dword_t advice) {
                 read_wrlock(&current->mem->lock);   // it changed: the page the slow way
             }
             struct pt_entry *pt = mem_pt(current->mem, PAGE(p));
+            if (pt == NULL) {       // gigabytes may be reserved, and nothing be there
+                page_t next = PAGE(p);
+                mem_next_page(current->mem, &next);
+                p = ((addr_t) next << PAGE_BITS) - PAGE_SIZE;
+                read_wrunlock(&current->mem->lock);
+                continue;
+            }
             struct data *d = pt_data(pt);
-            bool skip = pt == NULL || (!(pt->flags & P_ANONYMOUS) && d != NULL && d->fd != NULL);
+            bool skip = !(pt->flags & P_ANONYMOUS) && d != NULL && d->fd != NULL;
             if (skip) {
                 read_wrunlock(&current->mem->lock);
                 continue;
@@ -1214,8 +1241,10 @@ out:;
 #define MM_DESTROY_QUEUE_MAX 64
 static struct mm *mm_destroy_queue[MM_DESTROY_QUEUE_MAX];
 static int mm_destroy_queue_n;
+static uint64_t mm_destroy_queued, mm_destroy_done;   // so far
 static pthread_mutex_t mm_destroy_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mm_destroy_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t mm_destroy_done_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t mm_destroy_thread;
 static bool mm_destroy_thread_on;
 
@@ -1237,6 +1266,10 @@ static void *mm_destroy_worker(void *arg) {
             batch[i]->seq = 0;
             free(batch[i]);
         }
+        pthread_mutex_lock(&mm_destroy_lock);
+        mm_destroy_done += n;
+        pthread_cond_broadcast(&mm_destroy_done_cond);
+        pthread_mutex_unlock(&mm_destroy_lock);
     }
     return NULL;
 }
@@ -1250,6 +1283,7 @@ static void mm_destroy_enqueue(struct mm *mm) {
     }
     if (mm_destroy_queue_n < MM_DESTROY_QUEUE_MAX) {
         mm_destroy_queue[mm_destroy_queue_n++] = mm;
+        mm_destroy_queued++;
         pthread_cond_signal(&mm_destroy_cond);
         pthread_mutex_unlock(&mm_destroy_lock);
     } else {
@@ -1259,4 +1293,14 @@ static void mm_destroy_enqueue(struct mm *mm) {
         free(mm);
     }
 }
+
+void mm_wait_destroyed(void) {
+    pthread_mutex_lock(&mm_destroy_lock);
+    uint64_t until = mm_destroy_queued;
+    while (mm_destroy_done < until)
+        pthread_cond_wait(&mm_destroy_done_cond, &mm_destroy_lock);
+    pthread_mutex_unlock(&mm_destroy_lock);
+}
+#else
+void mm_wait_destroyed(void) {}
 #endif // ISH_MAC_OPT

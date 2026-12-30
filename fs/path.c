@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 #include "kernel/calls.h"
+#include "kernel/ns.h"
 #include "util/sync.h"
 #include "util/timer.h"
 #include "fs/path.h"
@@ -35,6 +36,8 @@
 //
 // Only successful normalizations are cached — errors never are — so a
 // cached entry can only ever be wrong about what a *symlink* resolves to.
+// Success also says that the asking task may search every folder on the way,
+// so an entry is only for the user and the group access_check() looked at.
 
 #define PATH_CACHE_SIZE 512
 #define PATH_CACHE_TTL_NS 100000000  // 100ms TTL
@@ -45,6 +48,9 @@ struct path_cache_entry {
     uint64_t timestamp;            // nanosecond timestamp
     uint64_t gen;                  // path_cache_gen snapshot the result belongs to
     int flags;                     // N_SYMLINK_FOLLOW or N_SYMLINK_NOFOLLOW
+    uid_t_ euid, egid;             // who was let through
+    uint64_t groups;               // groups_key() of who asked
+    unsigned ns;                   // the mount namespace the paths are of
     bool valid;
 };
 
@@ -60,7 +66,7 @@ static _Atomic uint64_t path_cache_gen = 1;
 // reason so a log line can say WHY the cache is not helping: `slot` = the
 // path was never cached or its slot holds another path (capacity/collision),
 // `gen` = a namespace mutation invalidated it, `ttl` = older than 100 ms,
-// `flags` = cached under the other follow/nofollow mode.
+// `flags` = cached under the other follow/nofollow mode, or for another user.
 static _Atomic uint64_t pc_hits, pc_miss_slot, pc_miss_gen, pc_miss_ttl, pc_miss_flags, pc_invals;
 
 void path_cache_stats(uint64_t out[6]) {
@@ -94,6 +100,17 @@ static inline uint64_t get_time_ns(void) {
 
 // Try to get cached normalized path
 // Returns 0 on cache hit, -1 on cache miss
+// What else the caller's rights go by: its other groups, and the user namespace
+// it is in. 0: it is root.
+static uint64_t groups_key(void) {
+    if (superuser())
+        return 0;
+    uint64_t key = 0xcbf29ce484222325ull ^ (uint64_t) ns_current(NS_USER)->number << 1 ^ is_root_here();
+    for (unsigned i = 0; i < current->ngroups; i++)
+        key = (key ^ (current->groups[i] + 1ull)) * 0x100000001b3ull;
+    return key;
+}
+
 static int path_cache_get(const char *full_path, int flags, char *out, uint64_t gen) {
     uint32_t index = path_hash(full_path) % PATH_CACHE_SIZE;
     struct path_cache_entry *entry = &path_cache[index];
@@ -105,6 +122,8 @@ static int path_cache_get(const char *full_path, int flags, char *out, uint64_t 
     else if (entry->gen != gen)                                    why = &pc_miss_gen;
     else if (now - entry->timestamp > PATH_CACHE_TTL_NS)          why = &pc_miss_ttl;
     else if (entry->flags != flags)                                why = &pc_miss_flags;
+    else if (entry->euid != current->euid || entry->egid != current->egid || entry->groups != groups_key()) why = &pc_miss_flags;
+    else if (entry->ns != ns_current(NS_MNT)->number)              why = &pc_miss_flags;
     bool hit = (why == NULL);
     if (hit)
         strcpy(out, entry->normalized);
@@ -125,6 +144,10 @@ static void path_cache_set(const char *full_path, int flags, const char *normali
     strncpy(entry->normalized, normalized, MAX_PATH - 1);
     entry->normalized[MAX_PATH - 1] = '\0';
     entry->flags = flags;
+    entry->euid = current->euid;
+    entry->egid = current->egid;
+    entry->groups = groups_key();
+    entry->ns = ns_current(NS_MNT)->number;
     entry->timestamp = now;
     entry->gen = gen;   // the snapshot taken before the walk, not now
     entry->valid = true;
@@ -151,6 +174,7 @@ enum { DC_EMPTY, DC_SYMLINK, DC_DIR, DC_FILE, DC_NOTLINK };   // NOTLINK: exists
 struct dentry_cache_entry {
     uint64_t gen, stamp;
     uint32_t hash;
+    unsigned ns;
     uint16_t kind, target_len;
     dword_t mode, uid, gid;
     char key[DC_KEY];
@@ -172,8 +196,9 @@ static bool dentry_cache_get(const char *key, uint64_t gen, struct dentry_cache_
     uint32_t h = path_hash(key);
     struct dentry_cache_entry *e = &dentry_cache[h % DC_SIZE];
     uint64_t now = get_time_ns();
+    unsigned ns = ns_current(NS_MNT)->number;
     lock(&dentry_cache_lock);
-    bool hit = e->kind != DC_EMPTY && e->hash == h && e->gen == gen && now - e->stamp <= PATH_CACHE_TTL_NS &&
+    bool hit = e->kind != DC_EMPTY && e->hash == h && e->ns == ns && e->gen == gen && now - e->stamp <= PATH_CACHE_TTL_NS &&
                strcmp(e->key, key) == 0;
     if (hit) {
         out->kind = e->kind;
@@ -199,6 +224,7 @@ static void dentry_cache_set(const char *key, uint64_t gen, int kind, const stru
     lock(&dentry_cache_lock);
     e->kind = kind;
     e->hash = h;
+    e->ns = ns_current(NS_MNT)->number;
     e->gen = gen;
     e->stamp = now;
     memcpy(e->key, key, len + 1);
@@ -220,7 +246,16 @@ static void dentry_cache_set(const char *key, uint64_t gen, int kind, const stru
 // in a row died with "cannot find GOROOT directory".
 static __thread bool path_walk_per_task;
 
-static int __path_normalize(const char *at_path, const char *path, char *out, int flags, int levels) {
+// Whether path is root or something in it; every path is in NULL.
+static bool path_is_in(const char *path, const char *root) {
+    size_t length = root != NULL ? strlen(root) : 0;
+    return strncmp(path, root != NULL ? root : "", length) == 0 && (path[length] == '/' || path[length] == '\0');
+}
+
+// root is the caller's root as a path from the real one, or NULL if it is the
+// real one: ".." does not leave it, and a link to an absolute path begins there.
+static int __path_normalize(const char *root, const char *at_path, const char *path, char *out, int flags, int levels) {
+    const size_t root_len = root != NULL ? strlen(root) : 0;
     // you must choose one
     if (flags & N_SYMLINK_FOLLOW)
         assert(!(flags & N_SYMLINK_NOFOLLOW));
@@ -265,8 +300,10 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
                     p++;
                 continue;
             } else if (p[1] == '.' && (p[2] == '\0' || p[2] == '/')) {
-                // double dot path component, delete the last component
-                if (o != out) {
+                // double dot path component, delete the last component, but
+                // not the root's
+                *o = '\0';
+                if (o != out && !(root != NULL && (size_t) (o - out) == root_len && path_is_in(out, root))) {
                     do {
                         o--;
                         n++;
@@ -325,6 +362,7 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
             else
                 gen = 0;
             struct mount *mount = NULL;
+            bool is_magic = false;   // leads to where it says, whatever the root is
             int res = _EINVAL;
             if (cached) {
                 if (known.kind == DC_SYMLINK) {
@@ -338,10 +376,10 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
                 assert(path_is_normalized(possible_symlink));
                 if (mount->fs->readlink)
                     res = mount->fs->readlink(mount, possible_symlink, c, MAX_PATH - (c - out));
-                if (mount->fs != &fakefs)
+                if (!(mount->fs->flags & FS_KEEPS_NAMES_))
                     gen = 0;   // procfs (/proc/self) and the like: not for keeping
                 if (mount->fs == &procfs && res >= 0)
-                    path_walk_per_task = true;
+                    path_walk_per_task = is_magic = true;
             }
             if (res >= 0) {
                 if (mount != NULL) {
@@ -351,18 +389,42 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
                 }
                 if (levels >= 5)
                     return _ELOOP;
+                // The target is joined with what is behind the link, in a buffer
+                // of the same size: each fits, both need not. A target from the
+                // root also replaces what is before the link.
+                size_t before = res > 0 && *c == '/' ? 0 : (size_t) (c - out);
+                if (before + (size_t) res + 1 + strlen(p) + 1 > MAX_PATH)
+                    return _ENAMETOOLONG;
                 // readlink does not null terminate
                 c[res] = '\0';
                 // if we should restart from the root, copy down
-                if (*c == '/')
-                    memmove(out, c, strlen(c) + 1);
+                if (*c == '/') {
+                    size_t keep = is_magic ? 0 : root_len;
+                    if (keep + strlen(c) + 1 > MAX_PATH)
+                        return _ENAMETOOLONG;
+                    memmove(out + keep, c, strlen(c) + 1);
+                    if (keep > 0)
+                        memcpy(out, root, keep);
+                }
                 char *expanded_path = possible_symlink;
                 strcpy(expanded_path, out);
                 if (strcmp(p, "") != 0) {
                     strcat(expanded_path, "/");
                     strcat(expanded_path, p);
                 }
-                return __path_normalize(NULL, expanded_path, out, flags, levels + 1);
+                // The way to the root is not looked at again: who is in it may
+                // not be allowed to go there.
+                if (root != NULL && path_is_in(expanded_path, root)) {
+                    memmove(expanded_path, expanded_path + root_len, strlen(expanded_path + root_len) + 1);
+                    return __path_normalize(root, root, *expanded_path != '\0' ? expanded_path : "/", out, flags, levels + 1);
+                }
+                return __path_normalize(root, NULL, expanded_path, out, flags, levels + 1);
+            }
+
+            // a link of /proc that is not for the caller
+            if (res == _EACCES && mount != NULL && mount->fs == &procfs) {
+                mount_release(mount);
+                return _EACCES;
             }
 
             if (cached) {
@@ -390,6 +452,9 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
                     err = access_check(&stat, AC_X);
                     if (err < 0)
                         return err;
+                } else if (*p != '\0') {
+                    // "missing/.." is not where it began.
+                    return err;
                 }
             } else {
                 mount_release(mount);
@@ -405,25 +470,60 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
     return 0;
 }
 
+void path_from_root(char *path) {
+    // In another namespace, or taken away: from its own beginning on.
+    if (path[0] == '/' && path[1] == '\1') {
+        size_t number = strcspn(path + 1, "/") + 1;
+        memmove(path, path + number, strlen(path + number) + 1);
+        if (path[0] == '\0')
+            strcpy(path, "/");
+        return;
+    }
+    char root[MAX_PATH];
+    if (fs_root_path(current->fs, root) < 0 || strcmp(root, "/") == 0 || !path_is_in(path, root))
+        return;
+    size_t length = strlen(root);
+    memmove(path, path + length, strlen(path + length) + 1);
+    if (path[0] == '\0')
+        strcpy(path, "/");
+}
+
 int path_normalize(struct fd *at, const char *path, char *out, int flags) {
     assert(at != NULL);
     if (strcmp(path, "") == 0)
         return _ENOENT;
 
+    // held: another thread may change them meanwhile (there is no root yet when it is opened)
+    FD_HELD own = NULL;
     // start with root or cwd, depending on whether it starts with a slash
+    char root_buf[MAX_PATH];
+    const char *root = NULL;
+    int root_err = fs_root_path(current->fs, root_buf);
+    if (root_err < 0)
+        return root_err;
+    if (strcmp(root_buf, "/") != 0)
+        root = root_buf;
     lock(&current->fs->lock);
     if (path[0] == '/')
-        at = current->fs->root;
+        own = current->fs->root;
     else if (at == AT_PWD)
-        at = current->fs->pwd;
+        own = current->fs->pwd;
+    if (own != NULL)
+        fd_retain(own);
+    if (path[0] == '/' || at == AT_PWD)
+        at = own;
     unlock(&current->fs->lock);
 
     char at_path[MAX_PATH];
-    if (at != NULL) {
+    if (path[0] == '/' && root != NULL) {
+        strcpy(at_path, root);
+    } else if (at != NULL) {
         int err = generic_getpath(at, at_path);
         if (err < 0)
             return err;
-        assert(path_is_normalized(at_path));
+        // A socket, a pipe, an eventfd: what they are called is no path.
+        if (!path_is_normalized(at_path))
+            return _ENOTDIR;
     }
 
     // Build full input path for cache lookup
@@ -434,6 +534,16 @@ int path_normalize(struct fd *at, const char *path, char *out, int flags) {
         strncpy(full_input, path, MAX_PATH - 1);
         full_input[MAX_PATH - 1] = '\0';
     }
+    // In a chroot the same path can lead elsewhere (".." and absolute links).
+    if (root != NULL) {
+        size_t input_len = strlen(full_input), len = strlen(root);
+        if (input_len + 1 + len + 1 <= MAX_PATH) {
+            full_input[input_len] = '\1';
+            memcpy(full_input + input_len + 1, root, len + 1);
+        } else {
+            return __path_normalize(root, at != NULL ? at_path : NULL, path, out, flags, 0);
+        }
+    }
 
     // Snapshot the generation BEFORE looking up or walking: a mutation that
     // lands during the walk bumps past it, so the result we then store is
@@ -443,7 +553,7 @@ int path_normalize(struct fd *at, const char *path, char *out, int flags) {
         return 0;
 
     path_walk_per_task = false;
-    int result = __path_normalize(at != NULL ? at_path : NULL, path, out, flags, 0);
+    int result = __path_normalize(root, at != NULL ? at_path : NULL, path, out, flags, 0);
 
     // Only successful results are cached; an error must be re-derived.
     if (result == 0 && !path_walk_per_task)

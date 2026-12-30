@@ -98,6 +98,8 @@ struct cmsghdr_ {
 
 struct scm {
     struct list queue;
+    uint64_t serial;    // of those that were queued, no two alike
+    struct scm *next_to_free;
     // SCM_CREDENTIALS: given by the sender, or its own when either end set
     // SO_PASSCRED (then a message may carry credentials and no fds)
     bool has_cred;
@@ -225,6 +227,7 @@ static inline int sock_flags_from_real(int real) {
 #define SO_PASSCRED_ 16
 #define SO_PEERCRED_ 17
 #define SO_BINDTODEVICE_ 25
+#define SO_MARK_ 36
 #define SO_TIMESTAMP_ 29
 #define SO_PROTOCOL_ 38
 #define SO_DOMAIN_ 39

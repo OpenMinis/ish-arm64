@@ -46,7 +46,7 @@ int_t sys_signalfd4(int_t f, addr_t mask_addr, uint_t sigset_size, int_t flags) 
     mask &= ~(sig_mask(SIGKILL_) | sig_mask(SIGSTOP_));
 
     if (f != -1) {
-        struct fd *fd = f_get(f);
+        FD_HELD fd = f_get_retained(f);
         if (fd == NULL)
             return _EBADF;
         if (fd->ops != &signalfd_ops)

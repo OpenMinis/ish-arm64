@@ -84,6 +84,11 @@ struct mem {
     uint64_t resident, resident_peak;
     unsigned hint_redirects;   // mmap hints above the shadow window sent into it so far (kernel/mmap.c)
     uint64_t resident_shared;  // of resident, the P_SHARED pages (statm's shared column); kept by pt_used_adjust
+    // Anonymous pages, touched or not, and the control group they count for
+    // (kernel/cgroup.h; NULL: the root). Changed as `resident`.
+    long charged;
+    struct cgroup *cgroup;
+    uint64_t family;    // the same for all that came of one by fork()
 };
 
 // Address space layout for ARM64 guest.
@@ -149,6 +154,11 @@ struct mem {
     wrlock_t lock;
     lock_t cow_lock;
     uint64_t resident, resident_peak;   // not kept on this variant
+    // Anonymous pages, touched or not, and the control group they count for
+    // (kernel/cgroup.h; NULL: the root). Changed as `resident`.
+    long charged;
+    struct cgroup *cgroup;
+    uint64_t family;    // the same for all that came of one by fork()
 };
 #endif
 
@@ -198,6 +208,10 @@ void mem_destroy(struct mem *mem);
 void mem_changed_pub(struct mem *mem);
 // Return the pagetable entry for the given page
 struct pt_entry *mem_pt(struct mem *mem, page_t page);
+// How many of its anonymous pages the host has in memory: that were touched. Those
+// that it has in common with `first` (mem_family) since a fork() do not count.
+long mem_touched(struct mem *mem, struct mem *first);
+uint64_t data_origin(struct data *data);
 // Increment *page, skipping over unallocated page directories. Intended to be
 // used as the incremenent in a for loop to traverse mappings.
 void mem_next_page(struct mem *mem, page_t *page);
@@ -220,10 +234,17 @@ struct data {
     int64_t lazy_off;
 #endif
 
+    // fork() where each side has pages of its own, that the host keeps in common
+    // until one is written: the same number for both, 0 before (data_origin).
+    uint64_t origin;
+
     // for display in /proc/pid/maps
     struct fd *fd;
     size_t file_offset;
     const char *name;
+    // Memory that somebody else keeps (a device's mmap) is given back with this, not with munmap().
+    void (*release)(void *owner);
+    void *owner;
     // Guest module id + 1 for the ARM64 JIT (asbestos/guest-arm64/jit.c), 0
     // until looked up. Not under ISH_JIT: app code sees this struct too.
     int jit_mod;
@@ -278,6 +299,9 @@ static inline struct data *pt_data(struct pt_entry *pt) {
 #define P_CODE (1 << 8)
 // FASTMEM: a window page of a file mapping not read in yet (mem_ptr does it)
 #define P_LAZY (1 << 9)
+// A private anonymous page that never could be accessed: nothing is in it, so
+// giving it access is mapping it anew (pt_set_flags).
+#define P_UNTOUCHED (1 << 10)
 
 // MADV_DONTNEED of the private anonymous pages from start (at most pages):
 // they read as zero again and the host gets its pages back, where the
@@ -317,6 +341,8 @@ page_t pt_find_hole_for_reservation(struct mem *mem, pages_t size);
 // ownership of memory. It will be freed with:
 // munmap(memory, pages * PAGE_SIZE)
 int pt_map(struct mem *mem, page_t start, pages_t pages, void *memory, size_t offset, unsigned flags);
+// Says that what is mapped at `page` is the file of `fd`, from `offset` on. For each mapping of a file, after the fd's mmap.
+void mem_mapped_file(struct mem *mem, page_t page, struct fd *fd, size_t offset);
 // Map empty space into fake memory
 int pt_map_nothing(struct mem *mem, page_t page, pages_t pages, unsigned flags);
 // Unmap fake memory, return -1 if any part of the range isn't mapped and 0 otherwise
@@ -355,8 +381,16 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags);
 int pt_copy_on_write(struct mem *src, struct mem *dst, page_t start, page_t pages);
 
 // Must call with mem read-locked.
+// Whether the page is mapped without any permission.
+bool mem_no_access(struct mem *mem, addr_t addr);
 void *mem_ptr(struct mem *mem, addr_t addr, int type);
 int mem_segv_reason(struct mem *mem, addr_t addr);
+// Whether addr is in a mapping of a file, and behind the file's last page: the
+// file was cut, or never was that long. Touching it is SIGBUS on Linux.
+bool mem_page_is_lost(struct mem *mem, addr_t addr);
+bool mem_page_is_lost_locked(struct mem *mem, addr_t addr);   // the caller has the lock
+// Where the guest has what the host has at `host`, with the lock. Looks at every page.
+bool mem_find_host_addr(struct mem *mem, uintptr_t host, addr_t *addr);
 
 // W^X code-page protection (see P_CODE). Both must be called with the mem
 // read-locked (JIT context). mmu_mark_code_page marks the page as containing

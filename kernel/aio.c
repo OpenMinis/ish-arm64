@@ -235,7 +235,7 @@ static sqword_t aio_rwv(struct fd *fd, bool write, addr_t iov_addr, qword_t iovc
 }
 
 static sqword_t aio_perform(const struct iocb_ *iocb) {
-    struct fd *fd = f_get(iocb->fildes);
+    FD_HELD fd = f_get_retained(iocb->fildes);
     if (fd == NULL)
         return _EBADF;
     switch (iocb->lio_opcode) {
@@ -285,9 +285,9 @@ int_t sys_io_submit(addr_t id, sdword_t nr, addr_t iocbpp) {
             err = _EINVAL;
             break;
         }
-        struct fd *resfd = NULL;
+        FD_HELD resfd = NULL;
         if (iocb.flags & IOCB_FLAG_RESFD_) {
-            resfd = f_get(iocb.resfd);
+            resfd = f_get_retained(iocb.resfd);
             if (resfd == NULL || !fd_is_eventfd(resfd)) {
                 err = _EINVAL;
                 break;

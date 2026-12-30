@@ -14,6 +14,7 @@
 #include <limits.h>
 #include <string.h>
 #include "kernel/calls.h"
+#include "kernel/ns.h"
 
 static bool resource_valid(int resource) {
     return resource >= 0 && resource < RLIMIT_NLIMITS_;
@@ -88,6 +89,11 @@ dword_t sys_old_getrlimit32(dword_t resource, addr_t rlim_addr) {
 }
 
 static int check_setrlimit(int resource, struct rlimit_ new_limit) {
+    if (new_limit.cur > new_limit.max)
+        return _EINVAL;
+    // Not even root gets more files than this (Linux's fs.nr_open).
+    if (resource == RLIMIT_NOFILE_ && new_limit.max > 1 << 20)
+        return _EPERM;
     if (superuser())
         return 0;
     struct rlimit_ old_limit;
@@ -136,29 +142,34 @@ dword_t sys_setrlimit64(dword_t resource, addr_t rlim_addr) {
 
 dword_t sys_prlimit64(pid_t_ pid, dword_t resource, addr_t new_limit_addr, addr_t old_limit_addr) {
     STRACE("prlimit64(%d, %d)", pid, resource);
-    if (pid != 0)
-        return _EINVAL;
-
-    if (old_limit_addr != 0) {
-        struct rlimit_ rlimit;
-        int err = rlimit_get(current, resource, &rlimit);
-        if (err < 0)
-            return err;
-        STRACE(" old={cur=%#x, max=%#x}", rlimit.cur, rlimit.max);
-        if (user_put(old_limit_addr, rlimit))
-            return _EFAULT;
+    struct rlimit_ old, new;
+    if (new_limit_addr != 0 && user_get(new_limit_addr, new))
+        return _EFAULT;
+    lock(&pids_lock);
+    struct task *task = pid == 0 ? current : pid_get_task(pid_from(pid));
+    int err = task == NULL ? _ESRCH : 0;
+    if (err == 0 && task->tgid != current->tgid && !root_over_task(task) &&
+            !(current->uid == task->uid && current->uid == task->euid && current->uid == task->suid &&
+              current->gid == task->gid && current->gid == task->egid && current->gid == task->sgid))
+        err = _EPERM;
+    if (err == 0)
+        err = rlimit_get(task, resource, &old);
+    if (err == 0 && new_limit_addr != 0) {
+        STRACE(" new={cur=%#x, max=%#x}", new.cur, new.max);
+        if (task->group == current->group)
+            err = check_setrlimit(resource, new);
+        else if (new.cur > new.max)
+            err = _EINVAL;
+        else if (!superuser() && new.max > old.max)
+            err = _EPERM;
+        if (err == 0)
+            err = rlimit_set(task, resource, new);
     }
-
-    if (new_limit_addr != 0) {
-        struct rlimit_ rlimit;
-        if (user_get(new_limit_addr, rlimit))
-            return _EFAULT;
-        STRACE(" new={cur=%#x, max=%#x}", rlimit.cur, rlimit.max);
-        int err = check_setrlimit(resource, rlimit);
-        if (err < 0)
-            return err;
-        return rlimit_set(current, resource, rlimit);
-    }
+    unlock(&pids_lock);
+    if (err < 0)
+        return err;
+    if (old_limit_addr != 0 && user_put(old_limit_addr, old))
+        return _EFAULT;
     return 0;
 }
 
@@ -336,7 +347,7 @@ qword_t task_affinity(struct task *task) {
 int_t sys_sched_getaffinity(pid_t_ pid, dword_t cpusetsize, addr_t cpuset_addr) {
     STRACE("sched_getaffinity(%d, %d, %#x)", pid, cpusetsize, cpuset_addr);
     lock(&pids_lock);
-    struct task *task = pid == 0 ? current : pid_get_task(pid);
+    struct task *task = pid == 0 ? current : pid_get_task(pid_from(pid));
     qword_t mask = task != NULL ? task_affinity(task) : 0;
     unlock(&pids_lock);
     if (task == NULL)
@@ -362,11 +373,12 @@ int_t sys_sched_setaffinity(pid_t_ pid, dword_t cpusetsize, addr_t cpuset_addr) 
     if (mask == 0)
         return _EINVAL;
     lock(&pids_lock);
-    struct task *task = pid == 0 ? current : pid_get_task(pid);
-    if (task != NULL)
+    struct task *task = pid == 0 ? current : pid_get_task(pid_from(pid));
+    int err = task == NULL ? _ESRCH : may_change_task(task) ? 0 : _EPERM;
+    if (err == 0)
         task->affinity = mask;
     unlock(&pids_lock);
-    return task != NULL ? 0 : _ESRCH;
+    return err;
 }
 
 #define PRIO_PROCESS_ 0
@@ -378,7 +390,7 @@ int_t sys_getpriority(int_t which, pid_t_ who) {
     if (which != PRIO_PROCESS_)
         return 20 - current->nice;
     lock(&pids_lock);
-    struct task *task = who == 0 ? current : pid_get_task(who);
+    struct task *task = who == 0 ? current : pid_get_task(pid_from(who));
     int_t res = task != NULL ? 20 - task->nice : _ESRCH;
     unlock(&pids_lock);
     return res;
@@ -389,10 +401,12 @@ int_t sys_setpriority(int_t which, pid_t_ who, int_t prio) {
         return _EINVAL;
     prio = prio < -20 ? -20 : prio > 19 ? 19 : prio;
     lock(&pids_lock);
-    struct task *task = which != PRIO_PROCESS_ || who == 0 ? current : pid_get_task(who);
+    struct task *task = which != PRIO_PROCESS_ || who == 0 ? current : pid_get_task(pid_from(who));
     int err = 0;
     if (task == NULL)
         err = _ESRCH;
+    else if (!may_change_task(task))
+        err = _EPERM;
     else if (prio < task->nice && !superuser())
         err = _EACCES;
     else
@@ -448,4 +462,17 @@ int_t sys_ioprio_get(int_t UNUSED(which), int_t UNUSED(who), int_t UNUSED(ioprio
 }
 int_t sys_ioprio_set(int_t UNUSED(which), int_t UNUSED(who), int_t UNUSED(ioprio)) {
     return 0;
+}
+
+struct rusage_ rusage_of(struct task *task) {
+    return task == current ? rusage_get_current() : !task->thread_running ? (struct rusage_) {} : rusage_get_task(task);
+}
+struct rusage_ rusage_of_all(void) {
+    struct rusage_ all = {};
+    struct rusage host;
+    if (getrusage(RUSAGE_SELF, &host) == 0) {
+        all.utime = (struct timeval_) {host.ru_utime.tv_sec, host.ru_utime.tv_usec};
+        all.stime = (struct timeval_) {host.ru_stime.tv_sec, host.ru_stime.tv_usec};
+    }
+    return all;
 }

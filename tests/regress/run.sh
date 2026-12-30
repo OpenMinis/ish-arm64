@@ -57,11 +57,22 @@ if [ ! -d "$ROOTFS" ]; then
     exit 2
 fi
 
+# Host-side, so it needs no guest compiler: bind-mount links after a restart.
+bind_status=0
+if [ "$MOUNT_FLAG" = "-f" ]; then
+    echo "########## bind-mount links ##########"
+    sh tests/regress/regress_bind_stale.sh "$ISH" "$ROOTFS" || bind_status=1
+    echo
+    echo "########## one folder at two bind mounts ##########"
+    sh tests/regress/regress_bind_cwd.sh "$ISH" "$ROOTFS" || bind_status=1
+    echo
+fi
+
 CC_GUEST="${CC_GUEST:-aarch64-linux-musl-gcc}"
 if ! command -v "$CC_GUEST" >/dev/null 2>&1; then
     echo "SKIP: no guest cross-compiler ($CC_GUEST) available." >&2
     echo "      Install one or set CC_GUEST to build tests/regress/regress_syscall.c." >&2
-    exit 0
+    exit $bind_status
 fi
 
 SRC=tests/regress/regress_syscall.c
@@ -96,7 +107,7 @@ if [ "$MOUNT_FLAG" = "-f" ]; then
     fi
 fi
 
-status=0
+status=$bind_status
 
 if [ "$MOUNT_FLAG" = "-f" ]; then
     echo
@@ -116,6 +127,20 @@ else
         rm -f "$GUEST_ROOT/tmp/regress_fmov_imm"
     else
         echo "failed to build regress_fmov_imm" >&2
+        status=1
+    fi
+
+    # Dart SDK start-up syscalls.
+    echo
+    echo "########## Dart SDK start-up syscalls ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_dart_syscalls" \
+            tests/regress/regress_dart_syscalls.c; then
+        out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_dart_syscalls 2>/dev/null)
+        echo "$out"
+        echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_dart_syscalls"
+    else
+        echo "failed to build regress_dart_syscalls" >&2
         status=1
     fi
 
@@ -207,6 +232,20 @@ else
         status=1
     fi
 
+    # exit reported by the leader.
+    echo
+    echo "########## exit reported by the leader ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_exit_by_leader" \
+            tests/regress/regress_exit_by_leader.c; then
+        out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_exit_by_leader 2>/dev/null)
+        echo "$out"
+        echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_exit_by_leader"
+    else
+        echo "failed to build regress_exit_by_leader" >&2
+        status=1
+    fi
+
     echo
     echo "########## leaked thread exit ##########"
     if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_leaked_thread_exit" \
@@ -217,6 +256,48 @@ else
         rm -f "$GUEST_ROOT/tmp/regress_leaked_thread_exit"
     else
         echo "failed to build regress_leaked_thread_exit" >&2
+        status=1
+    fi
+
+    # timerfd_settime while it fires.
+    echo
+    echo "########## timerfd_settime while it fires ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_timerfd_settime_race" \
+            tests/regress/regress_timerfd_settime_race.c; then
+        out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_timerfd_settime_race 2>/dev/null)
+        echo "$out"
+        echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_timerfd_settime_race"
+    else
+        echo "failed to build regress_timerfd_settime_race" >&2
+        status=1
+    fi
+
+    # timerfd set again fires.
+    echo
+    echo "########## timerfd set again fires ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_timerfd_rearm" \
+            tests/regress/regress_timerfd_rearm.c; then
+        out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_timerfd_rearm 2>/dev/null)
+        echo "$out"
+        echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_timerfd_rearm"
+    else
+        echo "failed to build regress_timerfd_rearm" >&2
+        status=1
+    fi
+
+    # ppoll below a millisecond, select's count.
+    echo
+    echo "########## ppoll below a millisecond, select's count ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_ppoll_select" \
+            tests/regress/regress_ppoll_select.c; then
+        out=$(timeout 120 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_ppoll_select 2>/dev/null)
+        echo "$out"
+        echo "$out" | tail -1 | grep -q '^PASS' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_ppoll_select"
+    else
+        echo "failed to build regress_ppoll_select" >&2
         status=1
     fi
 
@@ -337,6 +418,19 @@ else
         status=1
     fi
 
+fi
+
+# Whom a program runs as.
+echo
+echo "########## whom a program runs as ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_exec_ids" tests/regress/regress_exec_ids.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_exec_ids 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_exec_ids"
+else
+    echo "failed to build regress_exec_ids" >&2
+    status=1
 fi
 
 # Signals against blocking calls: the output must equal the expected file,
@@ -478,6 +572,18 @@ else
     echo "failed to build or stage regress_fastmem_rights" >&2
     status=1
 fi
+# Process groups.
+echo
+echo "########## process groups ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_pgroup" tests/regress/regress_pgroup.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_pgroup 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_pgroup"
+else
+    echo "failed to build regress_pgroup" >&2
+    status=1
+fi
 rm -f "$rights_bin"
 
 # What Go's asynchronous preemption does: a signal handler that pushes a
@@ -497,6 +603,24 @@ else
     echo "failed to build or stage regress_signal_pushcall" >&2
     status=1
 fi
+# What a program would get that an embedding app starts: nothing of the emulator's.
+echo
+echo "########## host descriptors are close-on-exec ##########"
+fds_dir=$(mktemp -d)
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_host_cloexec" tests/regress/regress_host_cloexec.c &&
+        cc -O1 -o "$fds_dir/host_open_fds" tests/regress/host_open_fds.c; then
+    "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_host_cloexec 5 > "$fds_dir/said" 2>/dev/null & fds_pid=$!
+    for _ in $(seq 100); do grep -q open "$fds_dir/said" && break; sleep 0.1; done
+    # 666 is the command line's own, for its log.
+    grep -q open "$fds_dir/said" && "$fds_dir/host_open_fds" "$fds_pid" 666 || { echo "FAIL: see above"; status=1; }
+    wait "$fds_pid"
+    rm -f "$GUEST_ROOT/tmp/regress_host_cloexec"
+else
+    echo "failed to build regress_host_cloexec" >&2
+    status=1
+fi
+rm -rf "$fds_dir"
+
 rm -f "$push_bin"
 
 # UDP multicast over the loopback: joining and leaving groups, IP_PKTINFO
@@ -609,6 +733,31 @@ else
     echo "failed to build or stage regress_xnet" >&2
     status=1
 fi
+# A buffer past the end of the address space is EFAULT.
+echo
+echo "########## addresses that wrap around ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_address_wraps" tests/regress/regress_address_wraps.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_address_wraps 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_address_wraps"
+else
+    echo "failed to build regress_address_wraps" >&2
+    status=1
+fi
+
+# Ranges past the end of the address space.
+echo
+echo "########## ranges past the end of the address space ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_address_ranges" tests/regress/regress_address_ranges.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_address_ranges 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_address_ranges"
+else
+    echo "failed to build regress_address_ranges" >&2
+    status=1
+fi
 rm -rf "$xnet_dir"
 
 # Transparent UDP and DNS forwarding (fs/xnet.h, stage 2): the same fake
@@ -694,6 +843,32 @@ else
     status=1
 fi
 
+# What a plain user may do.
+echo
+echo "########## what a plain user may do ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_permissions" tests/regress/regress_permissions.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_permissions 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_permissions"
+else
+    echo "failed to build regress_permissions" >&2
+    status=1
+fi
+
+# Answers where no names can be made (/proc, /sys).
+echo
+echo "########## answers where no names can be made (/proc, /sys) ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_fixed_names" tests/regress/regress_fixed_names.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_fixed_names 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_fixed_names"
+else
+    echo "failed to build regress_fixed_names" >&2
+    status=1
+fi
+
 # #669: a loop whose hoisted window check failed re-entered its own block
 # forever (100% CPU, no syscalls). A livelock never returns: the timeouts are
 # the test. -O2 keeps high_base()'s loop in the shape that gets hoisted.
@@ -706,6 +881,18 @@ if "$CC_GUEST" -static -O2 -Wall -o "$GUEST_ROOT/tmp/regress_jit_hoist" tests/re
     rm -f "$GUEST_ROOT/tmp/regress_jit_hoist"
 else
     echo "failed to build regress_jit_hoist" >&2
+    status=1
+fi
+# A call that waits goes on with the file it was given when another thread closes the number.
+echo
+echo "########## closed by another thread meanwhile ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_close_in_use" tests/regress/regress_close_in_use.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_close_in_use 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_close_in_use"
+else
+    echo "failed to build regress_close_in_use" >&2
     status=1
 fi
 # A process above the fastmem window (a static Go binary's heap is at 2^38):
@@ -723,6 +910,57 @@ else
     echo "failed to build regress_jit_fastmem" >&2
     status=1
 fi
+# ftruncate() of a mapped file: SIGBUS for the program, EFAULT for a system call.
+echo
+echo "########## a mapped file that is cut ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_mmap_cut" tests/regress/regress_mmap_cut.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_mmap_cut 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_mmap_cut"
+else
+    echo "failed to build regress_mmap_cut" >&2
+    status=1
+fi
+
+# A file that is cut while it is mapped.
+echo
+echo "########## a file that is cut while it is mapped ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_cut_while_mapped" tests/regress/regress_cut_while_mapped.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_cut_while_mapped 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_cut_while_mapped"
+else
+    echo "failed to build regress_cut_while_mapped" >&2
+    status=1
+fi
+
+# What a program sees of itself at a fault.
+echo
+echo "########## what a program sees of itself at a fault ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_fault_state" tests/regress/regress_fault_state.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_fault_state 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_fault_state"
+else
+    echo "failed to build regress_fault_state" >&2
+    status=1
+fi
+
+# Messages that come late.
+echo
+echo "########## messages that come late ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_late_message" tests/regress/regress_late_message.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_late_message 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_late_message"
+else
+    echo "failed to build regress_late_message" >&2
+    status=1
+fi
 # DONTNEED outside the window: the kernel and the guest see the same pages
 # (the hypervisor engine kept the old ones; chromium's readdir spun).
 echo
@@ -736,6 +974,31 @@ else
     echo "failed to build regress_hvf_discard" >&2
     status=1
 fi
+# A tmpfs can be unmounted, and getcwd() works in one.
+echo
+echo "########## umount of a tmpfs ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_tmpfs" tests/regress/regress_tmpfs.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_tmpfs 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_tmpfs"
+else
+    echo "failed to build regress_tmpfs" >&2
+    status=1
+fi
+
+# What a tmpfs can do.
+echo
+echo "########## what a tmpfs can do ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_tmpfs_files" tests/regress/regress_tmpfs_files.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_tmpfs_files 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_tmpfs_files"
+else
+    echo "failed to build regress_tmpfs_files" >&2
+    status=1
+fi
 # IP_RECVERR / IPV6_RECVERR accepted (glibc's resolver over UDP).
 echo
 echo "########## setsockopt IP_RECVERR ##########"
@@ -746,6 +1009,18 @@ if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_ip_recverr" tests/regress
     rm -f "$GUEST_ROOT/tmp/regress_ip_recverr"
 else
     echo "failed to build regress_ip_recverr" >&2
+    status=1
+fi
+# Neither .. nor a link leads out of a chroot, and paths are told from its root.
+echo
+echo "########## chroot ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_chroot" tests/regress/regress_chroot.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_chroot 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_chroot"
+else
+    echo "failed to build regress_chroot" >&2
     status=1
 fi
 # SCM_RIGHTS on a 64-bit guest: the cmsghdr layout, several fds, truncation,
@@ -761,6 +1036,18 @@ else
     echo "failed to build regress_scm_rights" >&2
     status=1
 fi
+# A folder of mode 0700 stays closed to others right after root went through it.
+echo
+echo "########## folders closed to others ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_search_permission" tests/regress/regress_search_permission.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_search_permission 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_search_permission"
+else
+    echo "failed to build regress_search_permission" >&2
+    status=1
+fi
 # eventfd: the counter, EFD_SEMAPHORE, and pread/pwrite as ESPIPE (not a host crash).
 echo
 echo "########## eventfd ##########"
@@ -771,6 +1058,69 @@ if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_eventfd" tests/regress/re
     rm -f "$GUEST_ROOT/tmp/regress_eventfd"
 else
     echo "failed to build regress_eventfd" >&2
+    status=1
+fi
+# setitimer() in the handler, called off, and changed by another thread.
+echo
+echo "########## a timer set again as its signal comes ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_timer_again" tests/regress/regress_timer_again.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_timer_again 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_timer_again"
+else
+    echo "failed to build regress_timer_again" >&2
+    status=1
+fi
+
+# What is left of a timer.
+echo
+echo "########## what is left of a timer ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_alarm" tests/regress/regress_alarm.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_alarm 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_alarm"
+else
+    echo "failed to build regress_alarm" >&2
+    status=1
+fi
+# A fault and another signal together, and what a handler blocks.
+echo
+echo "########## several signals at once ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_signal_order" tests/regress/regress_signal_order.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_signal_order 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_signal_order"
+else
+    echo "failed to build regress_signal_order" >&2
+    status=1
+fi
+
+# Waiting calls and signals, and arguments out of every range.
+echo
+echo "########## waiting calls and signals, and arguments out of every range ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_waits" tests/regress/regress_waits.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_waits 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_waits"
+else
+    echo "failed to build regress_waits" >&2
+    status=1
+fi
+
+# What poll(), epoll and select() say of ends that are closed.
+echo
+echo "########## what poll(), epoll and select() say of ends that are closed ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_poll_ends" tests/regress/regress_poll_ends.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_poll_ends 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_poll_ends"
+else
+    echo "failed to build regress_poll_ends" >&2
     status=1
 fi
 # inotify events for every kind of change, signalfd, and a sigwait loop.
@@ -785,6 +1135,68 @@ else
     echo "failed to build regress_inotify" >&2
     status=1
 fi
+# mkfifo() on a name that is taken fails, and so does missing/..
+echo
+echo "########## names that are taken, and missing/.. ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_names" tests/regress/regress_names.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_names 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_names"
+else
+    echo "failed to build regress_names" >&2
+    status=1
+fi
+# Files as Linux has them, and arguments out of every range.
+echo
+echo "########## files as Linux has them, and arguments out of every range ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_files" tests/regress/regress_files.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_files 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_files"
+else
+    echo "failed to build regress_files" >&2
+    status=1
+fi
+# Files and folders held while they are used.
+echo
+echo "########## files and folders held while they are used ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_held_files" tests/regress/regress_held_files.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_held_files 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_held_files"
+else
+    echo "failed to build regress_held_files" >&2
+    status=1
+fi
+
+# The port of a netlink socket.
+echo
+echo "########## the port of a netlink socket ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_netlink_port" tests/regress/regress_netlink_port.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_netlink_port 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_netlink_port"
+else
+    echo "failed to build regress_netlink_port" >&2
+    status=1
+fi
+
+# A route netlink socket as Go and iproute2 use it.
+echo
+echo "########## A route netlink socket as Go and iproute2 use it ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_netlink" tests/regress/regress_netlink.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_netlink 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_netlink"
+else
+    echo "failed to build regress_netlink" >&2
+    status=1
+fi
 
 # add/sub/cmp (extended register), with sp and without
 if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_ext_reg" tests/regress/regress_ext_reg.c; then
@@ -794,6 +1206,18 @@ if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_ext_reg" tests/r
     rm -f "$GUEST_ROOT/tmp/regress_ext_reg"
 else
     echo "failed to build regress_ext_reg" >&2
+    status=1
+fi
+# Atomics across 16 bytes are SIGBUS in the program that does them.
+echo
+echo "########## atomics that are not aligned ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_misaligned_atomic" tests/regress/regress_misaligned_atomic.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_misaligned_atomic 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_misaligned_atomic"
+else
+    echo "failed to build regress_misaligned_atomic" >&2
     status=1
 fi
 # adcs/sbcs chains and mul/umulh pairs
@@ -806,6 +1230,42 @@ else
     echo "failed to build regress_carry" >&2
     status=1
 fi
+# What a process had mapped is free once its parent knows that it ended.
+echo
+echo "########## umount right after waitpid() ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_exit_unmaps" tests/regress/regress_exit_unmaps.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_exit_unmaps 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_exit_unmaps"
+else
+    echo "failed to build regress_exit_unmaps" >&2
+    status=1
+fi
+# An access to a page of PROT_NONE is a SIGSEGV with the right address, and EFAULT in a system call.
+echo
+echo "########## a page without any permission ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_no_access" tests/regress/regress_no_access.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_no_access 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_no_access"
+else
+    echo "failed to build regress_no_access" >&2
+    status=1
+fi
+# What a thread writes while another one forks is in the parent after it.
+echo
+echo "########## fork() with threads that write ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_fork_threads" tests/regress/regress_fork_threads.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_fork_threads 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_fork_threads"
+else
+    echo "failed to build regress_fork_threads" >&2
+    status=1
+fi
 # integer vector instructions against known results
 if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_simd_int" tests/regress/regress_simd_int.c; then
     out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_simd_int 2>/dev/null; echo "rc=$?")
@@ -816,6 +1276,18 @@ else
     echo "failed to build regress_simd_int" >&2
     status=1
 fi
+# Positions in the last 4095 bytes below 4 GB are no errors.
+echo
+echo "########## lseek below 4 GB ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_lseek_4g" tests/regress/regress_lseek_4g.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_lseek_4g 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_lseek_4g"
+else
+    echo "failed to build regress_lseek_4g" >&2
+    status=1
+fi
 # times, getrusage, process CPU clock, /proc/pid/stat
 if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_cputime" tests/regress/regress_cputime.c; then
     out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_cputime 2>/dev/null; echo "rc=$?")
@@ -824,6 +1296,18 @@ if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_cputime" tests/r
     rm -f "$GUEST_ROOT/tmp/regress_cputime"
 else
     echo "failed to build regress_cputime" >&2
+    status=1
+fi
+# Terminals: what ssh, tmux, script and a terminal program rely on. Up to two minutes when much is wrong.
+echo
+echo "########## terminals ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_pty" tests/regress/regress_pty.c; then
+    out=$(timeout 200 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_pty 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_pty"
+else
+    echo "failed to build regress_pty" >&2
     status=1
 fi
 # What headless Chromium and Firefox need: SO_PASSCRED/SCM_CREDENTIALS,
@@ -840,6 +1324,30 @@ else
     echo "failed to build regress_headless_browser" >&2
     status=1
 fi
+# Socket calls, and lengths out of every range.
+echo
+echo "########## socket calls, and lengths out of every range ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_sockets" tests/regress/regress_sockets.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_sockets 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_sockets"
+else
+    echo "failed to build regress_sockets" >&2
+    status=1
+fi
+# Who is at the other end of a Unix socket.
+echo
+echo "########## who is at the other end of a Unix socket ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_unix_peers" tests/regress/regress_unix_peers.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_unix_peers 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_unix_peers"
+else
+    echo "failed to build regress_unix_peers" >&2
+    status=1
+fi
 # The SIMD/FP instructions Geekbench 7 uses that the decoder lacked, against native results.
 echo
 echo "########## SIMD/FP coverage for Geekbench 7 ##########"
@@ -850,6 +1358,18 @@ if "$CC_GUEST" -static -O1 -march=armv8-a+crypto -o "$GUEST_ROOT/tmp/regress_sim
     rm -f "$GUEST_ROOT/tmp/regress_simd_gb7"
 else
     echo "failed to build regress_simd_gb7" >&2
+    status=1
+fi
+# The target of a link and the rest of the path do not fit one buffer together.
+echo
+echo "########## a long link in a long path ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_long_link" tests/regress/regress_long_link.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_long_link 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_long_link"
+else
+    echo "failed to build regress_long_link" >&2
     status=1
 fi
 # Processes creating, removing, linking and moving the same names at once.
@@ -864,6 +1384,18 @@ else
     echo "failed to build regress_fs_races" >&2
     status=1
 fi
+# open() of a FIFO, flock() and F_SETLKW begin again after a handler with SA_RESTART.
+echo
+echo "########## SA_RESTART: open, flock, fcntl ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_restart_open" tests/regress/regress_restart_open.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_restart_open 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_restart_open"
+else
+    echo "failed to build regress_restart_open" >&2
+    status=1
+fi
 # Epoll sets in epoll sets, and edges that are neither lost nor doubled.
 echo
 echo "########## nested epoll ##########"
@@ -874,6 +1406,18 @@ if "$CC_GUEST" -static -O1 -w -pthread -o "$GUEST_ROOT/tmp/regress_epoll_nested"
     rm -f "$GUEST_ROOT/tmp/regress_epoll_nested"
 else
     echo "failed to build regress_epoll_nested" >&2
+    status=1
+fi
+# Ptrace() and futexes.
+echo
+echo "########## ptrace() and futexes ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_ptrace_futex" tests/regress/regress_ptrace_futex.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_ptrace_futex 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_ptrace_futex"
+else
+    echo "failed to build regress_ptrace_futex" >&2
     status=1
 fi
 # A fault past a branch of its block: the pc and registers of the signal.
@@ -888,6 +1432,18 @@ else
     echo "failed to build regress_fault_pc" >&2
     status=1
 fi
+# Broken programs.
+echo
+echo "########## broken programs ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_bad_programs" tests/regress/regress_bad_programs.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_bad_programs 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_bad_programs"
+else
+    echo "failed to build regress_bad_programs" >&2
+    status=1
+fi
 # The scalar FP compares by register (Geekbench 7 under the JIT).
 echo
 echo "########## scalar FP compares by register ##########"
@@ -900,6 +1456,35 @@ else
     echo "failed to build regress_fcmp_scalar" >&2
     status=1
 fi
+# Every one of ARMv8.0, with sums of what a real processor answered.
+echo
+echo "########## vector and floating point instructions against a real processor ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_simd" tests/regress/regress_simd.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_simd 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_simd"
+else
+    echo "failed to build regress_simd" >&2
+    status=1
+fi
+# The optional instructions, with sums of what a real processor answered.
+echo
+echo "########## AES, SHA and PMULL ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_crypto" tests/regress/regress_crypto.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_crypto 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_crypto"
+else
+    echo "failed to build regress_crypto" >&2
+    status=1
+fi
+    for host in "" 0; do   # and as on a host without the instructions
+        out=$(ISH_HOST_CRYPTO=$host timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_crypto 2>/dev/null; echo "rc=$?")
+        echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+        echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    done
 # The issue's own trigger: busybox ash's `shift`, hot.
 out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/sh -c \
     'f() { shift; }; i=0; while [ $i -lt 200 ]; do f a b c d e; i=$((i+1)); done; echo shift-ok' < /dev/null 2>/dev/null; echo "rc=$?")
@@ -909,12 +1494,217 @@ else
     echo "FAIL: ash shift loop, exit ${out##*rc=} (124: timed out)"
     status=1
 fi
+# Mounts.
+echo
+echo "########## mounts ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_mounts" tests/regress/regress_mounts.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_mounts 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_mounts"
+else
+    echo "failed to build regress_mounts" >&2
+    status=1
+fi
 
+# A mounted folder of the host's: links in it do not lead the host out of it.
+echo
+echo "########## inside of a mounted folder ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_realfs_inside" tests/regress/regress_realfs_inside.c; then
+    beside=$(mktemp -d)
+    mkdir -p "$beside/in" "$beside/out/dir"
+    echo outside > "$beside/out/secret"
+    ln -s outside "$beside/out/l"
+    for name in victim mode size time; do echo keep > "$beside/out/$name"; done
+    touch -t 202001010000 "$beside/out/time"
+    # (a link's own time, and that of the last access, may change)
+    listing() { ls -l "$beside/out" | awk 'NR > 1 {print $1, $5, $6, $7, $8, $9, $10, $11}'; }
+    before=$(listing)
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/sh -c "mkdir -p /mnt/in; mount -t real '$beside/in' /mnt/in; exec /tmp/regress_realfs_inside /mnt/in '$beside/out'" 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    [ "$(listing)" = "$before" ] || { echo "FAIL: the folder beside it was changed:"; listing; status=1; }
+    rm -rf "$beside"
+    rm -f "$GUEST_ROOT/tmp/regress_realfs_inside"
+else
+    echo "failed to build regress_realfs_inside" >&2
+    status=1
+fi
+
+
+# close_range(~0, UNSHARE) and exec in a child that shares the descriptor table.
+echo
+echo "########## close_range and shared descriptor tables ##########"
+if "$CC_GUEST" -static -O1 -o "$GUEST_ROOT/tmp/regress_close_range" tests/regress/regress_close_range.c; then
+    out=$(timeout 60 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_close_range 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc='
+    echo "$out" | grep -q '^PASS$' && echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_close_range"
+else
+    echo "failed to build regress_close_range" >&2
+    status=1
+fi
 echo
 echo "########## cp regressions ##########"
 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /bin/sh /tmp/regress_cp.sh ${FAKEFS_PATH:+"$FAKEFS_PATH"} || status=1
 
 rm -f "$BIN" "$GUEST_ROOT/tmp/regress_cp.sh"
+
+# Namespaces: host name and shared memory.
+echo
+echo "########## namespaces: host name and shared memory ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_namespaces" tests/regress/regress_namespaces.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_namespaces 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_namespaces"
+else
+    echo "failed to build regress_namespaces" >&2
+    status=1
+fi
+
+# Mounts by namespace, bind mounts and pivot_root().
+echo
+echo "########## mounts by namespace, bind mounts and pivot_root() ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_mount_ns" tests/regress/regress_mount_ns.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_mount_ns 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_mount_ns"
+else
+    echo "failed to build regress_mount_ns" >&2
+    status=1
+fi
+
+# Erofs, dbfs and overlay.
+echo
+echo "########## erofs, dbfs and overlay ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_overlay" tests/regress/regress_overlay.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_overlay 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_overlay"
+else
+    echo "failed to build regress_overlay" >&2
+    status=1
+fi
+
+# Processes by namespace.
+echo
+echo "########## processes by namespace ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_pid_ns" tests/regress/regress_pid_ns.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_pid_ns 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_pid_ns"
+else
+    echo "failed to build regress_pid_ns" >&2
+    status=1
+fi
+
+# Video: decoder and encoder devices.
+echo
+echo "########## video: decoder and encoder devices ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_video" tests/regress/regress_video.c; then
+    out=$(ISH_TEST_VIDEO=1 timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_video 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_video"
+else
+    echo "failed to build regress_video" >&2
+    status=1
+fi
+
+# The network by namespace.
+echo
+echo "########## the network by namespace ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_net_ns" tests/regress/regress_net_ns.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_net_ns 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_net_ns"
+else
+    echo "failed to build regress_net_ns" >&2
+    status=1
+fi
+
+# The policy of sockets, by group and both ways.
+echo
+echo "########## the policy of sockets, by group and both ways ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_firewall" tests/regress/regress_firewall.c; then
+    out=$(ISH_NETPOLICY_RULES=tests/regress/regress_firewall.rules timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_firewall 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_firewall"
+else
+    echo "failed to build regress_firewall" >&2
+    status=1
+fi
+
+# Users by namespace.
+echo
+echo "########## users by namespace ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_user_ns" tests/regress/regress_user_ns.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_user_ns 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_user_ns"
+else
+    echo "failed to build regress_user_ns" >&2
+    status=1
+fi
+
+# Control groups, version 2.
+echo
+echo "########## control groups, version 2 ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_cgroup" tests/regress/regress_cgroup.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_cgroup 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_cgroup"
+else
+    echo "failed to build regress_cgroup" >&2
+    status=1
+fi
+
+# The terminals of each mount of devpts.
+echo
+echo "########## the terminals of each mount of devpts ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_devpts" tests/regress/regress_devpts.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_devpts 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_devpts"
+else
+    echo "failed to build regress_devpts" >&2
+    status=1
+fi
+
+# Devices of file systems that are on none.
+echo
+echo "########## Devices of file systems that are on none ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_mount_devs" tests/regress/regress_mount_devs.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_mount_devs 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_mount_devs"
+else
+    echo "failed to build regress_mount_devs" >&2
+    status=1
+fi
+
+# AF_VSOCK.
+echo
+echo "########## AF_VSOCK ##########"
+if "$CC_GUEST" -static -O1 -pthread -o "$GUEST_ROOT/tmp/regress_vsock" tests/regress/regress_vsock.c; then
+    out=$(timeout 90 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_vsock 2>/dev/null; echo "rc=$?")
+    echo "$out" | grep -v '^rc=' | grep -v ' ok$'
+    echo "$out" | grep -q '^rc=0$' || { echo "FAIL: exit ${out##*rc=}"; status=1; }
+    rm -f "$GUEST_ROOT/tmp/regress_vsock"
+else
+    echo "failed to build regress_vsock" >&2
+    status=1
+fi
 
 echo
 if [ "$status" = "0" ]; then

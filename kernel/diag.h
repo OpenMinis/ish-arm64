@@ -62,7 +62,7 @@ enum ish_diag_counter {
     DIAG_TIMER_INHERITED_OPS,   // timer syscalls on a slot copied by fork (the timer is the parent's)
     // [FIX-261114-33] (appended)
     DIAG_GROUP_LATE_WRITE,      // reaped thread groups found written to while retired
-    DIAG_HOST_FAULTS,           // SIGSEGV/SIGBUS taken by crash_handler (main.c)
+    DIAG_HOST_FAULTS,           // SIGSEGV/SIGBUS that the host raised (asbestos/recover.c)
     DIAG_HOST_FAULTS_FM,        // of which fastmem faults the JIT resolved (poll page, shadow open, slow path)
     DIAG_COUNTER_COUNT
 };

@@ -64,6 +64,8 @@ struct rusage_ {
 
 // the calling thread's
 struct rusage_ rusage_get_current(void);
+struct rusage_ rusage_of(struct task *task);    // of one thread; with pids_lock
+struct rusage_ rusage_of_all(void);             // of all that runs here, the host's part included
 struct tgroup;
 // all threads', the ones that exited too. Call with pids_lock.
 struct rusage_ rusage_get_group(struct tgroup *group);

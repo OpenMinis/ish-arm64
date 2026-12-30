@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include "kernel/init.h"
 #include "kernel/fs.h"
+#include "fs/vsock.h"
 #include "fs/devices.h"
 #include "fs/dev.h"
 #include "fs/path.h"
@@ -29,7 +30,7 @@ void fakefs_set_rootfs_data_path(const char *abs_host_path);
 
 // -b GUEST=HOST[:ro]: show host directory (or file) HOST at GUEST, read-only
 // with :ro. Needs -f; the mount point is replaced by a link to HOST in the
-// rootfs and stays after exit (a later bind of GUEST replaces it).
+// rootfs, removed by a later start that finds no other ish on the rootfs.
 static int bind_from_cli(char *spec) {
     char *host = strchr(spec, '=');
     if (host == NULL || host == spec || host[1] == '\0') {
@@ -89,13 +90,21 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
     const char *console = "/dev/tty1";
     char **binds = NULL;
     int nbinds = 0;
-    while ((opt = getopt(argc, argv, "+r:f:d:c:n:b:")) != -1) {
+    while ((opt = getopt(argc, argv, "+r:f:t:d:c:n:b:v:")) != -1) {
         switch (opt) {
             case 'r':
             case 'f':
                 root = optarg;
                 if (opt == 'f')
                     fs = &fakefs;
+                break;
+            case 't':
+                // with -r: a file system of another kind, "dbfs" or "erofs"
+                fs = fs_find(optarg);
+                if (fs == NULL) {
+                    fprintf(stderr, "no file system \"%s\"\n", optarg);
+                    exit(1);
+                }
                 break;
             case 'd':
                 workdir = optarg;
@@ -106,6 +115,13 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
             case 'n':
                 if (native_offload_add(optarg) < 0)
                     fprintf(stderr, "warning: ignoring -n %s\n", optarg);
+                break;
+            case 'v':
+                // for other programs of the host: fs/vsock.h
+                if ((opt = vsock_serve(NULL, optarg)) < 0) {
+                    fprintf(stderr, "%s: %s (error %d)\n", optarg, opt == _EADDRINUSE ? "in use" : "no socket can be there", -opt);
+                    exit(1);
+                }
                 break;
             case 'b':
                 binds = realloc(binds, (nbinds + 1) * sizeof(*binds));
@@ -158,7 +174,7 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
     }
     free(binds);
 
-    // Create essential device nodes (only works with fakefs)
+    // Create essential device nodes (realfs cannot)
     if (fs != &realfs) {
         generic_mknodat(AT_PWD, "/dev/null", S_IFCHR|0666, dev_make(MEM_MAJOR, DEV_NULL_MINOR));
         generic_mknodat(AT_PWD, "/dev/zero", S_IFCHR|0666, dev_make(MEM_MAJOR, DEV_ZERO_MINOR));
@@ -168,6 +184,7 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
         generic_mknodat(AT_PWD, "/dev/tty", S_IFCHR|0666, dev_make(TTY_ALTERNATE_MAJOR, DEV_TTY_MINOR));
         generic_mknodat(AT_PWD, "/dev/console", S_IFCHR|0666, dev_make(TTY_ALTERNATE_MAJOR, DEV_CONSOLE_MINOR));
         generic_mknodat(AT_PWD, "/dev/ptmx", S_IFCHR|0666, dev_make(TTY_ALTERNATE_MAJOR, DEV_PTMX_MINOR));
+        generic_mknodat(AT_PWD, "/dev/vsock", S_IFCHR|0666, dev_make(MISC_MAJOR, DEV_VSOCK_MINOR));
     }
     // POSIX shared memory (shm_open, sem_open) lives in /dev/shm: without it
     // Python's multiprocessing has no locks, so no process pools (black runs

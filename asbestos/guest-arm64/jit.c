@@ -16,14 +16,13 @@
 #include <mach/mach_time.h>
 #include <sys/ucontext.h>
 #elif defined(__linux__)
-// Linux: one memfd mapped twice, like iOS; the cache is cleaned by address.
+// Linux: one memfd mapped twice, like iOS (platform/).
 #include <dlfcn.h>
 #include <fnmatch.h>
 #include <ucontext.h>
 #define TARGET_OS_OSX 0
-static inline void sys_icache_invalidate(void *p, size_t n) {
-    __builtin___clear_cache((char *) p, (char *) p + n);
-}
+#include "platform/platform.h"
+#define sys_icache_invalidate platform_jit_flush
 #else
 // Windows: one pagefile section mapped twice (px_jit_map_dual), like iOS.
 #define TARGET_OS_OSX 0
@@ -57,6 +56,7 @@ static int fnmatch(const char *p, const char *s, int flags) {
 #include <unistd.h>
 #include "kernel/diag.h"
 #include "util/macopt.h"
+#include "asbestos/guest-arm64/reserved.h"
 #include "asbestos/guest-arm64/jit.h"
 #include "asbestos/guest-arm64/aot.h"
 #include "asbestos/asbestos.h"
@@ -392,23 +392,11 @@ static bool map_dual(void) {
     dual_map = true;
     return true;
 #elif defined(__linux__)
-    // Two shared views of one memfd: written through one, run from the other
-    // (no page is ever writable and executable, which some kernels refuse).
-    int fd = memfd_create("ish-jit", MFD_CLOEXEC);
-    if (fd < 0)
+    // Two views of one memory: written through one, run from the other (no page
+    // is ever writable and executable, which some kernels refuse).
+    void *rw, *rx;
+    if (platform_jit_alloc(REGION_SIZE, &rw, &rx) < 0)
         return false;
-    if (ftruncate(fd, REGION_SIZE) != 0) {
-        close(fd);
-        return false;
-    }
-    void *rw = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
-    void *rx = rw == MAP_FAILED ? MAP_FAILED : mmap(NULL, REGION_SIZE, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_NORESERVE, fd, 0);
-    close(fd);
-    if (rx == MAP_FAILED) {
-        if (rw != MAP_FAILED)
-            munmap(rw, REGION_SIZE);
-        return false;
-    }
     region = rx;
     rw_delta = (intptr_t) rw - (intptr_t) rx;
     dual_map = true;
@@ -576,6 +564,22 @@ static bool region_commit(size_t end) {
 }
 #endif
 
+// Failed reservations must not consume space: what is smaller still fits, and
+// region_used stays inside of the region, up to where jit_report() writes it.
+#define REGION_NONE SIZE_MAX
+static size_t region_reserve(size_t bytes, size_t limit) {
+    if (bytes > limit)
+        return REGION_NONE;
+    size_t aligned = (bytes + 15) & ~(size_t) 15;
+    size_t off = atomic_load_explicit(&region_used, memory_order_relaxed);
+    for (;;) {
+        if (off > limit || aligned > limit - off)
+            return REGION_NONE;
+        if (atomic_compare_exchange_weak(&region_used, &off, off + aligned))
+            return off;
+    }
+}
+
 #if ISH_JIT_FLUSH
 static size_t region_start;           // what the stubs take, kept by a flush
 static _Atomic bool flush_wanted;       // full: start over once no guest code runs
@@ -584,8 +588,8 @@ static _Atomic unsigned region_flushes;
 static size_t region_limit = REGION_SIZE;   // ISH_JIT_REGION_MB: less, to test flushes
 
 static uint8_t *region_alloc(size_t bytes) {
-    size_t off = atomic_fetch_add(&region_used, (bytes + 15) & ~(size_t) 15);
-    if (off + bytes > region_limit) {
+    size_t off = region_reserve(bytes, region_limit);
+    if (off == REGION_NONE) {
         region_full = true;
         // A recording keeps pointers to what it recorded: no flush then.
         if (region_start && !getenv("ISH_JIT_RECORD"))
@@ -600,8 +604,8 @@ bool jit_flush_pending(void) {
 }
 #else
 static uint8_t *region_alloc(size_t bytes) {
-    size_t off = atomic_fetch_add(&region_used, (bytes + 15) & ~(size_t) 15);
-    if (off + bytes > REGION_SIZE) {
+    size_t off = region_reserve(bytes, REGION_SIZE);
+    if (off == REGION_NONE) {
         region_full = true;
         return NULL;
     }
@@ -828,6 +832,10 @@ struct em {
     // fastmem: each access and where its slow path starts (fm_shadow)
     struct { unsigned acc, slow; } fm[512];
     unsigned nfm;
+    // each lookup in the TLB, and its unit: a fault of the access after it goes on in
+    // that one's gadget (fm_record())
+    struct { unsigned at, spos; } look[512];
+    unsigned nlook;
 #endif
     bool fail;
     bool hflags;   // host NZCV currently equals the guest flags
@@ -871,6 +879,11 @@ struct em {
     int8_t fold_of[33];    // guest base -> its fold's host register, -1 none
     uint64_t foldok;       // fold_of[] entries still valid (the base unwritten since the loop head)
     int loop_head, body_end;
+    // The host's V_D still is guest vector register vlast if nothing was
+    // emitted since vlast_at: the next instruction reads it there, and not from
+    // memory, where it was stored a moment ago (vload(), vresult()).
+    unsigned vlast_at;
+    int8_t vlast;
 };
 
 static void put(struct em *e, uint32_t x) {
@@ -1477,6 +1490,12 @@ static void TLB_LOOKUP_INLINE(struct em *e, unsigned bytes, bool write, unsigned
     put(e, 0xF9400000u | ((offsetof(struct tlb_entry, data_minus_addr) / 8) << 10) | (T_I << 5) | T_E);  // ldr x11, [x10, #dma]
     put(e, 0x8B000000u | (T_A << 16) | (T_E << 5) | T_A);      // add x9, x11, x9
     set_role(e, role);
+#if ISH_JIT_OPT
+    if (e->nlook < sizeof(e->look) / sizeof(e->look[0])) {
+        e->look[e->nlook].at = e->n;
+        e->look[e->nlook++].spos = spos;
+    }
+#endif
 }
 
 #if ISH_JIT_OPT
@@ -1588,13 +1607,31 @@ static void emit_window_slow_paths(struct em *e) {
 // are the usual operands and v7 stands in where the encoding has only 4 bits
 // for Vm (an element of a halfword vector: v0..v15).
 static unsigned fp_off(int v) { return (unsigned) offsetof(struct cpu_state, fp) + 16u * (unsigned) v; }
+enum { V_N = 16, V_M = 17, V_D = 18, V_T = 19, V_ML = 7 };   // table registers: v19..v22
+
 static void vload(struct em *e, int h, int v) {
+    if (e->n != 0 && e->vlast_at == e->n && (int) e->n != e->loop_head) {
+        if (h != V_D || v == e->vlast) {
+            if (v != e->vlast)
+                put(e, 0x3DC00000u | ((fp_off(v) / 16) << 10) | (1u << 5) | (uint32_t) h);  // ldr qh, [x1, #fp[v]]
+            else if (h != V_D)
+                put(e, 0x4EA01C00u | ((uint32_t) V_D << 16) | ((uint32_t) V_D << 5) | (uint32_t) h);   // mov vh.16b, v18.16b
+            e->vlast_at = e->n;   // V_D is as it was
+            return;
+        }
+    }
     put(e, 0x3DC00000u | ((fp_off(v) / 16) << 10) | (1u << 5) | (uint32_t) h);  // ldr qh, [x1, #fp[v]]
 }
 static void vstore(struct em *e, int h, int v) {
     put(e, 0x3D800000u | ((fp_off(v) / 16) << 10) | (1u << 5) | (uint32_t) h);  // str qh, [x1, #fp[v]]
 }
-enum { V_N = 16, V_M = 17, V_D = 18, V_T = 19, V_ML = 7 };   // table registers: v19..v22
+// The end of an instruction whose result is in V_D. Not for a load: its slow
+// path comes back behind the store, with another V_D.
+static void vresult(struct em *e, int rd) {
+    vstore(e, V_D, rd);
+    e->vlast = (int8_t) rd;
+    e->vlast_at = e->n;
+}
 
 // Vd = op(Vn[, Vm]) on the host registers. base: the encoding with Rd, Rn and
 // (hm >= 0: a three-register form) bits 19:16 cleared; hm: the host register
@@ -1605,13 +1642,13 @@ static void simd_op(struct em *e, uint32_t base, int rd, int rn, int rm, int hm,
     // A register named twice is loaded once: the host instruction aliases
     // its operands the way the guest's did.
     int hn = rd_in && rd == rn ? V_D : V_N;
-    if (rd_in) vload(e, V_D, rd);
     if (hn == V_N) vload(e, V_N, rn);
     if (hm == V_M && rm == rn) hm = hn;
     else if (hm == V_M && rd_in && rm == rd) hm = V_D;
     else if (hm >= 0) vload(e, hm, rm);
+    if (rd_in) vload(e, V_D, rd);   // last: V_D may still have one of the others
     put(e, base | (hm >= 0 ? (uint32_t) hm << 16 : 0) | ((uint32_t) hn << 5) | V_D);
-    vstore(e, V_D, rd);
+    vresult(e, rd);
 }
 
 // Element sizes an integer vector instruction exists in (bit 1 << size)
@@ -1631,7 +1668,7 @@ static bool emit_simd(struct em *e, uint32_t x) {
         if ((x & 0x000F0000u) == 0 || (((x >> 16) & 0xF) == 8 && !Q)) return false;
         int hn = rn == 31 ? 31 : hreg(e, rn);
         put(e, (x & ~0x3FFu) | ((uint32_t) hn << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x & 0xBFE0FC00u) == 0x0E000400u || (x & 0xFFE0FC00u) == 0x5E000400u) {   // dup (element): vector, scalar
@@ -1654,7 +1691,7 @@ static bool emit_simd(struct em *e, uint32_t x) {
         vload(e, V_D, rd);
         int hn = rn == 31 ? 31 : hreg(e, rn);
         put(e, (x & ~0x3FFu) | ((uint32_t) hn << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x & 0xFFE08400u) == 0x6E000400u) {                                   // ins (element)
@@ -1666,7 +1703,7 @@ static bool emit_simd(struct em *e, uint32_t x) {
     if (fm == 0x9E670000u || fm == 0x1E270000u) {                              // fmov d, x / s, w
         int hn = rn == 31 ? 31 : hreg(e, rn);
         put(e, fm | ((uint32_t) hn << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if (fm == 0x9E660000u || fm == 0x1E260000u) {                              // fmov x, d / w, s
@@ -1681,11 +1718,12 @@ static bool emit_simd(struct em *e, uint32_t x) {
     int hm = -1;   // host register for Vm; -1: a two-register form (bits 20:16 are kept)
     bool scalar = (x & 0xDE000000u) == 0x5E000000u;   // 01x1111x: the scalar classes
     if (!scalar && (x & 0x9FF80400u) == 0x0F000400u) {                        // modified immediate (movi/mvni/orr/bic/fmov)
+        if (x & 0x800u) return false;                                          // fmov of halves: not every host has them
         unsigned cmode = (x >> 12) & 15;
         rd_in = (cmode & 1) && cmode < 12;                                     // orr / bic
         if (rd_in) vload(e, V_D, rd);
         put(e, (x & ~0x1Fu) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     } else if (!scalar && (x & 0x9F200400u) == 0x0E200400u) {                 // three same
         unsigned op = (x >> 11) & 31;
@@ -1718,6 +1756,7 @@ static bool emit_simd(struct em *e, uint32_t x) {
     } else if (!scalar && (x & 0x9F200C00u) == 0x0E200000u) {                 // three different (widening, narrowing)
         unsigned op = (x >> 12) & 15;
         if (op == 0xE) {                                                       // pmull / pmull2
+            if (size == 3 && !(guest_arm64_hwcap() >> 4 & 1)) return false;    // that of 64 bits is optional
             if (U || (size != 0 && size != 3)) return false;
         } else if (size == 3 || op == 0xF) {
             return false;
@@ -1817,9 +1856,9 @@ static bool emit_simd(struct em *e, uint32_t x) {
         for (unsigned i = 0; i < len; i++)
             vload(e, V_T + (int) i, (rn + (int) i) & 31);
         vload(e, V_M, rm);
-        vload(e, V_D, rd);   // tbx keeps out-of-range lanes
+        if (x & 0x1000u) vload(e, V_D, rd);   // tbx keeps out-of-range lanes
         put(e, base | ((uint32_t) V_M << 16) | ((uint32_t) V_T << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     } else if (scalar && (x & 0xDF200400u) == 0x5E200400u) {                  // scalar three same
         unsigned op = (x >> 11) & 31;
@@ -1895,6 +1934,18 @@ static bool emit_simd(struct em *e, uint32_t x) {
             return false;
         }
         rd_in = op == 0x02 || op == 0x06 || op == 0x08 || (op == 0x0A && U);
+    } else if ((x & 0xFFFFCC00u) == 0x4E284800u) {                            // aese aesd aesmc aesimc
+        if (!(guest_arm64_hwcap() >> 3 & 1)) return false;
+        rd_in = !(x & 0x2000u);
+    } else if ((x & 0xFFFFCC00u) == 0x5E280800u) {                            // sha1h sha1su1 sha256su0
+        unsigned op = (x >> 12) & 3;
+        if (op == 3 || !(guest_arm64_hwcap() >> (op == 2 ? 6 : 5) & 1)) return false;
+        rd_in = op != 0;
+    } else if ((x & 0xFFE08C00u) == 0x5E000000u) {                            // sha1c sha1p sha1m sha1su0 sha256h sha256h2 sha256su1
+        unsigned op = (x >> 12) & 7;
+        if (op == 7 || !(guest_arm64_hwcap() >> (op >= 4 ? 6 : 5) & 1)) return false;
+        rd_in = true;
+        hm = V_M;
     } else {
         return false;
     }
@@ -1913,7 +1964,7 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
     if (fm == 0x1EE24000u || fm == 0x1EE2C000u || fm == 0x1E23C000u || fm == 0x1E63C000u) {   // fcvt s/d, h; fcvt h, s/d
         vload(e, V_N, rn);
         put(e, (x & ~0x3FFu) | ((uint32_t) V_N << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if (fm == 0x9EAE0000u) {                                                  // fmov xd, vn.d[1]
@@ -1928,7 +1979,7 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
         int hn = rn == 31 ? 31 : hreg(e, rn);
         vload(e, V_D, rd);
         put(e, fm | ((uint32_t) hn << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x >> 22 & 3) > 1) return false;                                      // half precision
@@ -1938,7 +1989,7 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
         if (rmode == 0 && (op == 2 || op == 3)) {                             // scvtf ucvtf: Vd <- Xn, #fbits
             int hn = rn == 31 ? 31 : hreg(e, rn);
             put(e, (x & ~0x3FFu) | ((uint32_t) hn << 5) | V_D);
-            vstore(e, V_D, rd);
+            vresult(e, rd);
             return true;
         }
         if (rmode == 3 && op <= 1) {                                          // fcvtzs fcvtzu: Xd <- Vn, #fbits
@@ -1955,7 +2006,7 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
         int ra = (x >> 10) & 31;
         vload(e, V_N, rn); vload(e, V_M, rm); vload(e, V_T, ra);
         put(e, (x & ~0x001F7FFFu) | ((uint32_t) V_M << 16) | ((uint32_t) V_T << 10) | ((uint32_t) V_N << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x & 0x7F20FC00u) == 0x1E200000u) {                                   // conversions to / from integer
@@ -1963,7 +2014,7 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
         if (rmode == 0 && (op == 2 || op == 3)) {                             // scvtf ucvtf: Vd <- Xn/Wn
             int hn = rn == 31 ? 31 : hreg(e, rn);
             put(e, (x & ~0x3FFu) | ((uint32_t) hn << 5) | V_D);
-            vstore(e, V_D, rd);
+            vresult(e, rd);
             return true;
         }
         if (op <= 1 || (rmode == 0 && (op == 4 || op == 5))) {               // fcvt{n,p,m,z,a}{s,u}: Xd/Wd <- Vn
@@ -1981,19 +2032,19 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
         if (op == 6 || op == 7 || op == 13 || op > 15) return false;         // bfcvt, fcvt to half, unallocated
         vload(e, V_N, rn);
         put(e, (x & ~0x3FFu) | ((uint32_t) V_N << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x & 0xC00u) == 0x800u) {                                            // 2 source
         if (((x >> 12) & 15) > 8) return false;
         vload(e, V_N, rn); vload(e, V_M, rm);
         put(e, base | ((uint32_t) V_M << 16) | ((uint32_t) V_N << 5) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x & 0x1FE0u) == 0x1000u) {                                           // fmov immediate
         put(e, (x & ~0x1Fu) | V_D);
-        vstore(e, V_D, rd);
+        vresult(e, rd);
         return true;
     }
     if ((x & 0xFC07u) == 0x2000u) {                                           // fcmp fcmpe (register or #0.0)
@@ -2011,7 +2062,7 @@ static bool emit_fp_scalar(struct em *e, uint32_t x) {
         vload(e, V_N, rn); vload(e, V_M, rm);
         if (sel) {
             put(e, base | ((uint32_t) V_M << 16) | ((uint32_t) V_N << 5) | V_D);
-            vstore(e, V_D, rd);
+            vresult(e, rd);
         } else {
             put(e, (x & ~0x001F03E0u) | ((uint32_t) V_M << 16) | ((uint32_t) V_N << 5));
             store_flags(e);
@@ -2451,6 +2502,8 @@ static bool emit_insn1(struct em *e, uint32_t x, uint64_t pc, unsigned spos, boo
     int wrote = -1;
     e->locked = 0;
     *has_mem = false;
+    if (arm64_reserved(x))      // the second of two that the translator took together
+        return false;
     if (x == NOP || (x & 0xFFFFF01Fu) == 0xD503201Fu)     // hints
         return true;
     if ((x & 0xFFFFF0FFu) == 0xD50330BFu) {                // dmb: same barrier on the host
@@ -2630,17 +2683,24 @@ static struct rec_seg *record_segment(const struct em *e) {
 // fastmem: for each word of the code region, where the slow path of the access
 // there starts (word index + 1), 0 for anything else; the top bits count the
 // faults that went there (FM_COUNT). jit_fastmem_fault() looks the faulting
-// access up here.
+// access up here. And for the word behind each lookup in the TLB, where the stub
+// of its unit starts (FM_STUB): the access is at most FM_NEAR words from there.
 static uint32_t *fm_shadow;
 #define FM_IDX 0x1ffffffu      // 32M words: 128MB of code
 #define FM_COUNT (1u << 25)
+#define FM_STUB (127 * FM_COUNT)
+#define FM_NEAR 6
 #define FM_PATCH 8             // faults sent to the slow path before the access goes there for good
 
-static void fm_record(struct em *e, uint8_t *dst) {
-    if (!fastmem || !fm_shadow)
+static void fm_record(struct em *e, uint8_t *dst, const unsigned *stub_pos, const unsigned *stub_at, unsigned nstubs) {
+    if (!fm_shadow)
         return;
     uintptr_t base = (uintptr_t) (dst - region) / 4;
-    for (unsigned i = 0; i < e->nfm; i++)
+    for (unsigned i = 0; i < e->nlook; i++)
+        for (unsigned s = 0; s < nstubs; s++)
+            if (stub_pos[s] == e->look[i].spos)
+                __atomic_store_n(&fm_shadow[base + e->look[i].at], (uint32_t) (base + stub_at[s] + 1) | FM_STUB, __ATOMIC_RELEASE);
+    for (unsigned i = 0; fastmem && i < e->nfm; i++)
         __atomic_store_n(&fm_shadow[base + e->fm[i].acc], (uint32_t) (base + e->fm[i].slow + 1), __ATOMIC_RELEASE);
 }
 
@@ -2679,11 +2739,24 @@ static uint64_t fm_linux_esr(ucontext_t *uc) {
 bool jit_fastmem_fault(void *ucontext) {
     ucontext_t *uc = ucontext;
     uintptr_t pc = FM_PC(uc);
-    if (!fastmem || !fm_shadow || pc < (uintptr_t) region || pc >= (uintptr_t) region + REGION_SIZE)
+    if (!fm_shadow || pc < (uintptr_t) region || pc >= (uintptr_t) region + REGION_SIZE)
         return false;
     uint32_t *sh = &fm_shadow[(pc - (uintptr_t) region) / 4];
     uint32_t ent = __atomic_load_n(sh, __ATOMIC_ACQUIRE);
-    if (!(ent & FM_IDX))
+    if (!(ent & FM_IDX) || ent >= FM_STUB) {
+        // An access that found its page in the TLB: that may be stale, or the page of
+        // a file that was cut. The gadget does it again, and faults in a place that
+        // is known (cpu_recover_fault()); so far the guest's registers are as before.
+        for (unsigned back = 0; back <= FM_NEAR && sh - back >= fm_shadow; back++) {
+            ent = __atomic_load_n(sh - back, __ATOMIC_ACQUIRE);
+            if (ent >= FM_STUB) {
+                FM_PC(uc) = (uintptr_t) region + 4 * (uintptr_t) ((ent & FM_IDX) - 1);
+                return true;
+            }
+        }
+        return false;
+    }
+    if (!fastmem)
         return false;
     uintptr_t far = FM_FAR(uc);
     if (poll_on && far == FM_X(uc, 15) && far) {
@@ -2858,7 +2931,7 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
     }
     install_code(dst, e->buf, e->n);
 #if ISH_JIT_OPT
-    fm_record(e, dst);
+    fm_record(e, dst, stub_pos, stub_at, ns);
 #endif
     if (e->loop) {
         b->native_loop = (uint32_t *) (dst + 4 * e->loop_head);
@@ -3035,6 +3108,7 @@ void jit_unlink(struct fiber_block *from, int i) {
 
 // Patch the branch at `at` (b.cond / cbz / tbz / b) to jump to the current end.
 static void patch_here(struct em *e, unsigned at) {
+    e->vlast_at = 0;   // reached from elsewhere, too: vload()
     if (at & POLL_AT) {   // a poll (emit_count()): its fault comes here
         if ((at & ~POLL_AT) < e->npoll)
             e->poll[at & ~POLL_AT].slow = e->n;
@@ -3856,10 +3930,12 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     e->npool = 0;
     e->victim = 0;
     e->n = 0;
+    e->vlast_at = 0;
     e->nfix = 0;
     e->nrel = 0;
 #if ISH_JIT_OPT
     e->noop = 0;
+    e->nlook = 0;
 #endif
     LINKS_RESET(e);
     e->nmid = 0;
@@ -5201,6 +5277,11 @@ static void jit_translate(struct fiber_block *b, const struct jit_units *U, stru
 // Host fault inside native code: the pinned guest registers only live in host
 // registers, so copy them from the signal context into cpu_state before the
 // crash-recovery path re-runs the block.
+bool jit_is_native(uintptr_t pc) {
+    const struct aot_module *img;
+    return region && ((pc >= (uintptr_t) region && pc < (uintptr_t) region + REGION_SIZE) || in_aot_text(pc, &img));
+}
+
 bool jit_crash_sync_regs(uintptr_t pc, const uint64_t *x, uint64_t pstate) {
     if (!region || n_pinned <= 0)
         return false;
@@ -5898,13 +5979,11 @@ static void jit_init(void) {
 #else
     sba_jit = fastmem = false;   // no shadow window on this host (yet)
 #endif
-    if (fastmem) {
-        void *sh = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-        if (sh == MAP_FAILED)
-            fastmem = false;
-        else
-            fm_shadow = sh;
-    }
+    void *sh = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (sh == MAP_FAILED)
+        fastmem = false;
+    else
+        fm_shadow = sh;
 #endif
     // AOT images are PIC code, so PIC is the default once one is linked in.
     // On macOS it is the default anyway: translations are shared by every
@@ -6063,7 +6142,7 @@ void jit_step_end(struct jit_units *U, const struct jit_step *step,
     u->n = consumed == 4 ? 1 : consumed == 8 ? 2 : 0;
     u->w[0] = u->w[1] = 0;
     for (unsigned k = 0; k < u->n; k++)
-        tlb_read(tlb, step->ip + 4 * k, &u->w[k], 4);
+        tlb_read_code(tlb, step->ip + 4 * k, &u->w[k]);
 }
 
 void jit_block_init(struct fiber_block *b) {
@@ -6274,6 +6353,10 @@ static inline unsigned stream_bucket(int mod, uint64_t off, addr_t addr) {
 // The module and offset of ip, for a file-backed mapping (anonymous code is
 // its own module at base 0: made and remade too often to keep).
 static bool stream_locate(addr_t ip, int *mod, uint64_t *off, uint64_t *base) {
+    // There are no instructions at an odd address, only the fault. Compared
+    // word by word (stream_verify()) such a page has no end.
+    if (ip & 3)
+        return false;
     *mod = jit_locate(ip, off, base);
     return *mod >= 0 && *base != 0;
 }
@@ -6311,7 +6394,7 @@ static bool stream_verify(const struct stream_entry *e, struct tlb *tlb) {
             if (n > left)
                 n = left;
             const void *p = __tlb_read_ptr(tlb, pc);
-            if (!p || memcmp(p, gw, n * 4) != 0) {
+            if (!p || !host_same32(p, gw, n)) {
                 atomic_fetch_add_explicit(&st_stream_stale, 1, memory_order_relaxed);
                 return false;
             }

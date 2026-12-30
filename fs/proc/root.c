@@ -5,11 +5,13 @@
 #include <inttypes.h>
 #include <string.h>
 #include "kernel/calls.h"
+#include "fs/video.h"
 #include "fs/proc.h"
 #include "fs/dev.h"
 #include "platform/platform.h"
 #include "kernel/mm.h"
 #include "kernel/random.h"
+#include "kernel/ns.h"
 #include "util/sync.h"
 
 static int proc_show_version(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
@@ -171,7 +173,7 @@ static int proc_show_loadavg(struct proc_entry *UNUSED(entry), struct proc_data 
     for (int i = 0; i < 3; i++)
         n[i] = (unsigned long) (load[i] * 100 + 0.5);
     proc_printf(buf, "%lu.%02lu %lu.%02lu %lu.%02lu 1/1 %d\n",
-            n[0] / 100, n[0] % 100, n[1] / 100, n[1] % 100, n[2] / 100, n[2] % 100, current->pid);
+            n[0] / 100, n[0] % 100, n[1] / 100, n[1] % 100, n[2] / 100, n[2] % 100, proc_nr(current->pid));
     return 0;
 }
 
@@ -179,7 +181,10 @@ static int proc_readlink_self(struct proc_entry *UNUSED(entry), char *buf) {
     // Linux: the bare pid, no trailing slash. prometheus/procfs
     // (node_exporter) does strconv.Atoi(readlink("/proc/self")) and
     // panicked on "40/".
-    sprintf(buf, "%d", current->pid);
+    if (proc_nr(current->tgid) == 0)
+        return _ENOENT;     // another namespace's /proc
+    // (the first thread may have ended before the others)
+    sprintf(buf, "%d", proc_nr(current->group->leader->exiting ? current->pid : current->tgid));
     return 0;
 }
 
@@ -200,90 +205,124 @@ static void proc_print_escaped(struct proc_data *buf, const char *str) {
     *(at_start) = false; \
 } while (0)
 
-int proc_show_mounts(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    struct mount *mount;
-    list_for_each_entry(&mounts, mount, mounts) {
-        const char *point = mount->point;
-        if (point[0] == '\0')
-            point = "/";
+// What a process has mounted: the places of its namespace that are under its
+// root, the root first, by the paths it knows. free_mount_table() after.
+struct mount_table {
+    size_t count;
+    struct vfsmount **places;
+    int *parents;       // the ids of what they are mounted on
+    char **points;
+};
+static void free_mount_table(struct mount_table *table) {
+    for (size_t i = 0; i < table->count; i++) {
+        vfsmount_release(table->places[i]);
+        free(table->points[i]);
+    }
+    free(table->places);
+    free(table->parents);
+    free(table->points);
+}
+static int get_mount_table(struct proc_entry *entry, struct mount_table *table) {
+    struct ns *ns = NULL;
+    struct fs_info *fs = NULL;
+    lock(&pids_lock);
+    struct task *task = entry->pid != 0 ? pid_get_task(entry->pid) : current;
+    if (task != NULL) {
+        ns = ns_of(task, NS_MNT);
+        lock(&task->general_lock);
+        fs = task->fs;
+        if (fs != NULL)
+            fs->refcount++;
+        unlock(&task->general_lock);
+    }
+    unlock(&pids_lock);
+    if (ns == NULL || fs == NULL) {
+        if (ns != NULL)
+            ns_release(ns);
+        if (fs != NULL)
+            fs_info_release(fs);
+        return _EINVAL;
+    }
+    // (from another namespace the root is nowhere: all of them then)
+    char root[MAX_PATH];
+    if (fs_root_path(fs, root) < 0 || strcmp(root, "/") == 0 || root[1] == '\1')
+        root[0] = '\0';
+    fs_info_release(fs);
 
-        proc_print_escaped(buf, mount->source);
-        proc_printf(buf, " ");
-        proc_print_escaped(buf, point);
-        proc_printf(buf, " %s ", mount->fs->name);
-        bool at_start = true;
-        proc_printf_comma(buf, &at_start, "%s", mount->flags & MS_READONLY_ ? "ro" : "rw");
-        if (mount->flags & MS_NOSUID_)
-            proc_printf_comma(buf, &at_start, "nosuid");
-        if (mount->flags & MS_NODEV_)
-            proc_printf_comma(buf, &at_start, "nodev");
-        if (mount->flags & MS_NOEXEC_)
-            proc_printf_comma(buf, &at_start, "noexec");
-        if (strcmp(mount->info, "") != 0)
-            proc_printf_comma(buf, &at_start, "%s", mount->info);
-        proc_printf(buf, " 0 0\n");
-    };
+    size_t len = strlen(root);
+    struct vfsmount *place;
+    struct list *mounts = &((struct mnt_ns *) ns)->mounts;
+    lock(&mounts_lock);
+    size_t count = list_size(mounts);
+    *table = (struct mount_table) {0, calloc(count + 1, sizeof(void *)), calloc(count + 1, sizeof(int)), calloc(count + 1, sizeof(char *))};
+    // The list has the longest first; what is mounted on something comes after that here.
+    list_for_each_entry_reverse(mounts, place, mounts) {
+        if (table->places == NULL || table->parents == NULL || table->points == NULL)
+            break;
+        if (strncmp(place->point, root, len) != 0 || (place->point[len] != '/' && place->point[len] != '\0'))
+            continue;
+        char *point = strdup(place->point[len] != '\0' ? place->point + len : "/");
+        if (point == NULL)
+            break;
+        place->refcount++;
+        table->parents[table->count] = place->parent != NULL ? place->parent->id : 1;  // an ID not in the table, as on Linux
+        table->points[table->count] = point;
+        table->places[table->count++] = place;
+    }
+    unlock(&mounts_lock);
+    ns_release(ns);
     return 0;
 }
 
-// One line per mount, root first, as Linux writes it:
+static void proc_print_mount_flags(struct proc_data *buf, struct vfsmount *place) {
+    proc_printf(buf, "%s%s%s%s", vfsmount_readonly(place) ? "ro" : "rw", place->flags & MS_NOSUID_ ? ",nosuid" : "",
+            place->flags & MS_NODEV_ ? ",nodev" : "", place->flags & MS_NOEXEC_ ? ",noexec" : "");
+}
+
+int proc_show_mounts(struct proc_entry *entry, struct proc_data *buf) {
+    struct mount_table table;
+    int err = get_mount_table(entry, &table);
+    if (err < 0)
+        return err;
+    for (size_t i = 0; i < table.count; i++) {
+        struct mount *mount = table.places[i]->mount;
+        proc_print_escaped(buf, mount->source);
+        proc_printf(buf, " ");
+        proc_print_escaped(buf, table.points[i]);
+        proc_printf(buf, " %s ", mount->fs->name);
+        proc_print_mount_flags(buf, table.places[i]);
+        proc_printf(buf, "%s%s 0 0\n", mount->info[0] != '\0' ? "," : "", mount->info);
+    }
+    free_mount_table(&table);
+    return 0;
+}
+
+// One line per mount, as Linux writes it:
 // ID PARENT MAJOR:MINOR ROOT POINT OPTIONS - TYPE SOURCE SUPER-OPTIONS
 // The device numbers are what stat says of the mount's root, so a program can
 // match a file's st_dev against this table. Each fs's stat can take its own
-// locks, so the table is copied under mounts_lock and stat runs outside it.
-int proc_show_mountinfo(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    struct mount *mount;
-    lock(&mounts_lock);
-    size_t count = 0;
-    list_for_each_entry(&mounts, mount, mounts)
-        count++;
-    struct mount **table = malloc(count * sizeof(*table));
-    if (table == NULL) {
-        unlock(&mounts_lock);
-        return _ENOMEM;
-    }
-    size_t n = 0;
-    list_for_each_entry(&mounts, mount, mounts) {
-        mount->refcount++;
-        table[n++] = mount;
-    }
-    unlock(&mounts_lock);
-
-    // The list is longest mount point first: walk it backwards for root first,
-    // and a mount's parent is the next mount on from it whose point covers it.
-    for (size_t i = n; i-- > 0;) {
-        mount = table[i];
-        int parent = 1; // root's parent: an ID not in the table, as on Linux
-        for (size_t j = i + 1; j < n; j++) {
-            size_t len = strlen(table[j]->point);
-            if (strncmp(mount->point, table[j]->point, len) == 0 && mount->point[len] == '/') {
-                parent = table[j]->id;
-                break;
-            }
-        }
+// locks, so it runs without mounts_lock.
+int proc_show_mountinfo(struct proc_entry *entry, struct proc_data *buf) {
+    struct mount_table table;
+    int err = get_mount_table(entry, &table);
+    if (err < 0)
+        return err;
+    for (size_t i = 0; i < table.count; i++) {
+        struct vfsmount *place = table.places[i];
+        struct mount *mount = place->mount;
         struct statbuf stat = {};
-        mount->fs->stat(mount, "", &stat);
-        const char *point = mount->point[0] == '\0' ? "/" : mount->point;
-
-        proc_printf(buf, "%d %d %d:%d / ", mount->id, parent, dev_major(stat.dev), dev_minor(stat.dev));
-        proc_print_escaped(buf, point);
-        proc_printf(buf, " %s", mount->flags & MS_READONLY_ ? "ro" : "rw");
-        if (mount->flags & MS_NOSUID_)
-            proc_printf(buf, ",nosuid");
-        if (mount->flags & MS_NODEV_)
-            proc_printf(buf, ",nodev");
-        if (mount->flags & MS_NOEXEC_)
-            proc_printf(buf, ",noexec");
+        mount->fs->stat(mount, place->root, &stat);
+        proc_printf(buf, "%d %d %d:%d ", place->id, table.parents[i], dev_major(stat.dev), dev_minor(stat.dev));
+        proc_print_escaped(buf, place->root[0] != '\0' ? place->root : "/");
+        proc_printf(buf, " ");
+        proc_print_escaped(buf, table.points[i]);
+        proc_printf(buf, " ");
+        proc_print_mount_flags(buf, place);
         proc_printf(buf, " - %s ", mount->fs->name);
         proc_print_escaped(buf, mount->source);
-        proc_printf(buf, " %s", mount->flags & MS_READONLY_ ? "ro" : "rw");
-        if (strcmp(mount->info, "") != 0)
-            proc_printf(buf, ",%s", mount->info);
-        proc_printf(buf, "\n");
+        proc_printf(buf, " %s%s%s\n", mount->flags & MS_READONLY_ ? "ro" : "rw", mount->info[0] != '\0' ? "," : "", mount->info);
     }
-    for (size_t i = 0; i < n; i++)
-        mount_release(table[i]);
-    free(table);
+    free_mount_table(&table);
     return 0;
 }
 
@@ -394,7 +433,12 @@ static int proc_show_osrelease(struct proc_entry *UNUSED(entry), struct proc_dat
 
 SYSCTL_TEXT(core_pattern, "core")
 SYSCTL_TEXT(dmesg_restrict, "0")
-SYSCTL_TEXT(domainname, "(none)")
+static int proc_show_domainname(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    struct uname uts;
+    do_uname(&uts);
+    proc_printf(buf, "%s\n", uts.domain);
+    return 0;
+}
 SYSCTL_TEXT(kptr_restrict, "1")
 SYSCTL_TEXT(msgmax, "8192")
 SYSCTL_TEXT(msgmnb, "16384")
@@ -652,10 +696,21 @@ static struct proc_children proc_sys_net_children = PROC_CHILDREN({
     {"ipv6", S_IFDIR, .children = &proc_sys_net_ipv6_children},
     {"unix", S_IFDIR, .children = &proc_sys_net_unix_children},
 });
+// How many namespaces there may be; programs look here whether there are any.
+SYSCTL_TEXT(max_namespaces, "15000")
+static struct proc_children proc_sys_user_children = PROC_CHILDREN({
+    {"max_ipc_namespaces", .show = proc_show_max_namespaces},
+    {"max_mnt_namespaces", .show = proc_show_max_namespaces},
+    {"max_net_namespaces", .show = proc_show_max_namespaces},
+    {"max_pid_namespaces", .show = proc_show_max_namespaces},
+    {"max_user_namespaces", .show = proc_show_max_namespaces},
+    {"max_uts_namespaces", .show = proc_show_max_namespaces},
+});
 static struct proc_children proc_sys_children = PROC_CHILDREN({
     {"fs", S_IFDIR, .children = &proc_sys_fs_children},
     {"kernel", S_IFDIR, .children = &proc_sys_kernel_children},
     {"net", S_IFDIR, .children = &proc_sys_net_children},
+    {"user", S_IFDIR, .children = &proc_sys_user_children},
     {"vm", S_IFDIR, .children = &proc_sys_vm_children},
 });
 
@@ -679,7 +734,8 @@ static int proc_show_partitions(struct proc_entry *UNUSED(entry), struct proc_da
     return 0;
 }
 static int proc_show_cgroups(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    proc_printf(buf, "#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
+    // (hierarchy 0: they are in the one of version 2)
+    proc_printf(buf, "#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpu\t0\t1\t1\ncpuacct\t0\t1\t1\nmemory\t0\t1\t1\npids\t0\t1\t1\n");
     return 0;
 }
 static int proc_show_interrupts(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
@@ -691,7 +747,7 @@ static int proc_show_interrupts(struct proc_entry *UNUSED(entry), struct proc_da
 }
 // An empty directory: /sys/block and the like, which lsblk, blkid and
 // psutil's disk counters look through; there are no block devices here.
-bool proc_readdir_none(struct proc_entry *UNUSED(entry), unsigned long *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
+bool proc_readdir_none(struct proc_entry *UNUSED(entry), uint64_t *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
     return false;
 }
 static int proc_show_softirqs(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
@@ -742,7 +798,8 @@ static int proc_show_buddyinfo(struct proc_entry *UNUSED(entry), struct proc_dat
 }
 // The device drivers there are (fs/dev.c), by major number.
 static int proc_show_devices(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    proc_printf(buf, "Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n128 ptm\n136 pts\n240 ish\n\nBlock devices:\n");
+    proc_printf(buf, "Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n%s128 ptm\n136 pts\n240 ish\n\nBlock devices:\n",
+            video_has_codecs() ? " 81 video4linux\n" : "");
     return 0;
 }
 static int proc_show_pressure(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
@@ -784,7 +841,9 @@ static int proc_show_vmstat(struct proc_entry *UNUSED(entry), struct proc_data *
 }
 // /proc/thread-self: the calling thread
 static int proc_readlink_thread_self(struct proc_entry *UNUSED(entry), char *buf) {
-    sprintf(buf, "%d/task/%d", current->tgid, current->pid);
+    if (proc_nr(current->tgid) == 0)
+        return _ENOENT;
+    sprintf(buf, "%d/task/%d", proc_nr(current->tgid), proc_nr(current->pid));
     return 0;
 }
 
@@ -793,7 +852,7 @@ static int proc_show_filesystems(struct proc_entry *UNUSED(entry), struct proc_d
     // The types of /proc/mounts, the disk-backed ones without "nodev":
     // psutil's disk_partitions (glances, many monitors) lists a mount only
     // when its type is a disk type here.
-    proc_printf(buf, "nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevpts\n\tfake\n\treal\n");
+    proc_printf(buf, "nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevpts\nnodev\tcgroup2\n\tfake\n\treal\n");
     return 0;
 }
 
@@ -837,7 +896,7 @@ struct proc_dir_entry proc_root_entries[] = {
 };
 #define PROC_ROOT_LEN sizeof(proc_root_entries)/sizeof(proc_root_entries[0])
 
-static bool proc_root_readdir(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
+static bool proc_root_readdir(struct proc_entry *UNUSED(entry), uint64_t *index, struct proc_entry *next_entry) {
     if (*index < PROC_ROOT_LEN) {
         *next_entry = (struct proc_entry) {&proc_root_entries[*index], *index, NULL, NULL, 0, 0};
         (*index)++;
@@ -853,7 +912,7 @@ static bool proc_root_readdir(struct proc_entry *UNUSED(entry), unsigned long *i
         do {
             pid++;
             task = pid <= MAX_PID ? pid_get_task(pid) : NULL;
-        } while (pid <= MAX_PID && (task == NULL || !task_is_leader(task)));
+        } while (pid <= MAX_PID && (task == NULL || !task_is_leader(task) || proc_nr(pid) == 0));
         unlock(&pids_lock);
         if (pid > MAX_PID)
             return false;
@@ -875,6 +934,7 @@ static bool proc_root_lookup(const char *name, struct proc_entry *next_entry) {
     if (*name != '\0' || pid > MAX_PID)
         return false;
     lock(&pids_lock);
+    pid = pid_from_in(proc_ns, pid);
     bool found = pid_get_task(pid) != NULL;
     unlock(&pids_lock);
     if (found)
@@ -1054,7 +1114,7 @@ static void sys_cache_index_getname(struct proc_entry *entry, char *buf) {
 }
 static struct proc_dir_entry sys_cache_index = {NULL, S_IFDIR,
     .getname = sys_cache_index_getname, .children = &sys_cache_index_children};
-static bool sys_cache_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+static bool sys_cache_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry) {
     if (*index >= array_size(sys_caches))
         return false;
     *next_entry = (struct proc_entry) {&sys_cache_index, .pid = (pid_t_) *index, .fd = entry->fd};
@@ -1091,7 +1151,7 @@ static struct proc_dir_entry sys_cpu_files[] = {
     {"smt", S_IFDIR, .children = &sys_cpu_smt_children},
 };
 #define SYS_CPU_FILES (sizeof(sys_cpu_files) / sizeof(sys_cpu_files[0]))
-static bool sys_cpu_readdir(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
+static bool sys_cpu_readdir(struct proc_entry *UNUSED(entry), uint64_t *index, struct proc_entry *next_entry) {
     if (*index < SYS_CPU_FILES)
         *next_entry = (struct proc_entry) {&sys_cpu_files[*index]};
     else if (*index < SYS_CPU_FILES + proc_cpu_count())
@@ -1174,14 +1234,22 @@ static struct proc_children sys_devices_system_children = PROC_CHILDREN({
     {"cpu", S_IFDIR, .readdir = sys_cpu_readdir},
     {"node", S_IFDIR, .children = &sys_node_children},
 });
+static struct proc_children sys_virtual_children = PROC_CHILDREN({
+    {"video4linux", S_IFDIR, .readdir = sys_video_devices_readdir},
+});
 static struct proc_children sys_devices_children = PROC_CHILDREN({
     {"system", S_IFDIR, .children = &sys_devices_system_children},
+    {"virtual", S_IFDIR, .children = &sys_virtual_children},
 });
 // /sys/class/net (fs/proc/net.c)
 extern struct proc_children sys_class_children;
 static struct proc_children sys_dev_children = PROC_CHILDREN({
     {"block", S_IFDIR, .readdir = proc_readdir_none},
-    {"char", S_IFDIR, .readdir = proc_readdir_none},
+    {"char", S_IFDIR, .readdir = sys_video_numbers_readdir},
+});
+// Where the control groups are mounted.
+static struct proc_children sys_fs_children = PROC_CHILDREN({
+    {"cgroup", S_IFDIR, .readdir = proc_readdir_none},
 });
 static struct proc_children sys_children = PROC_CHILDREN({
     {"block", S_IFDIR, .readdir = proc_readdir_none},
@@ -1189,6 +1257,7 @@ static struct proc_children sys_children = PROC_CHILDREN({
     {"dev", S_IFDIR, .children = &sys_dev_children},
     {"devices", S_IFDIR, .children = &sys_devices_children},
     {"firmware", S_IFDIR, .children = &sys_firmware_children},
+    {"fs", S_IFDIR, .children = &sys_fs_children},
     {"kernel", S_IFDIR, .children = &sys_kernel_children},
 });
 struct proc_dir_entry sys_root = {NULL, S_IFDIR, .children = &sys_children};

@@ -11,7 +11,7 @@ struct task;
 
 struct proc_entry {
     struct proc_dir_entry *meta;
-    unsigned long index;
+    uint64_t index;
     char **child_names;
     char *name;
     pid_t_ pid;
@@ -56,7 +56,7 @@ struct proc_dir_entry {
     struct proc_children *children;
 
     // directory with dynamic contents
-    bool (*readdir)(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry);
+    bool (*readdir)(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry);
 
     // The entry called name, in a directory whose readdir does not list all
     // there are. Tried before readdir.
@@ -65,6 +65,15 @@ struct proc_dir_entry {
     // st_nlink of a directory, if not 2; called with pids_lock held and the
     // entry's task (NULL if it is gone)
     unsigned (*nlink)(struct task *task);
+
+    // It shows what is inside of a process: only for who may_look_into() that.
+    bool inside;
+    // Only who has opened it writes to it: a program with more rights may be
+    // given it, for something else.
+    bool by_opener;
+    // A switch or a path of the host's: nothing for a container, that is, for who
+    // has a mount namespace of its own.
+    bool host;
 
     struct proc_dir_entry *parent;
     atomic_int inode;   // given out by proc_entry_inode
@@ -78,7 +87,18 @@ struct proc_children {
 #define PROC_CHILDREN(...) { .count = sizeof((struct proc_dir_entry[])__VA_ARGS__) / sizeof(struct proc_dir_entry), .entries = __VA_ARGS__ }
 
 extern struct proc_dir_entry proc_root;
+
+// The pid namespace of the /proc that this thread looks at: the one it was
+// mounted in. An entry has the number in the first namespace, its name and what
+// it says that in this one.
+struct pid_ns;
+extern __thread struct pid_ns *proc_ns;
+dword_t proc_nr(dword_t id);
 extern struct proc_dir_entry sys_root;
+// fs/proc/video.c
+bool sys_video_devices_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next);
+bool sys_video_class_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next);
+bool sys_video_numbers_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next);
 extern struct proc_dir_entry proc_pid;
 extern struct proc_children proc_ish_children;
 
@@ -94,7 +114,7 @@ void free_string_array(char **array);
 int proc_show_mountinfo(struct proc_entry *entry, struct proc_data *buf);
 int proc_show_mounts(struct proc_entry *entry, struct proc_data *buf);
 
-bool proc_dir_read(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry);
+bool proc_dir_read(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry);
 
 void proc_buf_append(struct proc_data *buf, const void *data, size_t size);
 void proc_printf(struct proc_data *buf, const char *format, ...);

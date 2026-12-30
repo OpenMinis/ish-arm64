@@ -2,6 +2,7 @@
 #include <unistd.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -12,6 +13,7 @@
 
 #define DEFAULT_CHANNEL memory
 #include "debug.h"
+#include "kernel/calls.h"
 #include "kernel/errno.h"
 #include "kernel/diag.h"
 #include "kernel/signal.h"
@@ -23,12 +25,13 @@
 #include "kernel/task.h"
 #include "kernel/resource.h"
 #include "fs/fd.h"
+#include "fs/real.h"
 #include "kernel/sba.h"
 #include "kernel/hvf.h"
 
 // increment the change count
 static void mem_changed(struct mem *mem);
-#if ISH_OPT
+#if ISH_OPT || defined(ENGINE_DYNARMIC)
 static void mem_changed_range(struct mem *mem, page_t start, pages_t pages);
 #else
 #define mem_changed_range(mem, start, pages) mem_changed(mem)
@@ -36,7 +39,10 @@ static void mem_changed_range(struct mem *mem, page_t start, pages_t pages);
 static struct mmu_ops mem_mmu_ops;
 
 #include "kernel/mm.h"
+#include "kernel/cgroup.h"
 #include "emu/tlb.h"
+#include "platform/platform.h"
+#include "kernel/calls.h"
 
 #ifdef FASTMEM
 // Where the window's time goes (printed with ISH_XJIT_STATS=1)
@@ -293,6 +299,7 @@ static bool fm_eager(void) {
 // ARM64: 4-level page table for 48-bit address space
 // ============================================================
 
+#ifndef ENGINE_DYNARMIC
 static void mem_poke_readers(void *arg) {
     struct mmu *mmu = &((struct mem *) arg)->mmu;
     mmu_tlbs_lock(mmu);
@@ -307,6 +314,7 @@ static void mem_poke_readers(void *arg) {
     mmu_tlbs_unlock(mmu);
     // (threads in a hypervisor VM don't hold the lock while the guest runs)
 }
+#endif
 
 void mem_init(struct mem *mem) {
     mem->pgdir = calloc(1, sizeof(struct pt_node));
@@ -361,8 +369,10 @@ void mem_init(struct mem *mem) {
     // so a loop never comes back until something pokes it: Julia's threads
     // spinning on a runtime mutex kept the lock from the mprotect of the
     // thread that held that mutex, and all of them hung for good.
+#ifndef ENGINE_DYNARMIC   // that one looks at lock.writers by itself
     mem->lock.writer_waits = mem_poke_readers;
     mem->lock.writer_waits_arg = mem;
+#endif
 }
 
 int pt_map_lazy(struct mem *mem, page_t start, pages_t pages, unsigned flags) {
@@ -453,6 +463,9 @@ void mem_destroy(struct mem *mem) {
            current ? current->pid : -1, (void *) mem,
            (unsigned long long) MM_OF_MEM(mem)->seq, mem->lock.val, mem->lock.pid);
     write_wrlock(&mem->lock);
+#ifdef ENGINE_DYNARMIC
+    asbestos_detach_threads(mem->mmu.asbestos);
+#endif
     mem_retired_release(mem);
     mem->dying = true;   // asbestos_free() drops every block at once (pt_unmap_always)
 #if ISH_SBA
@@ -549,6 +562,20 @@ struct pt_entry *mem_pt(struct mem *mem, page_t page) {
     return entry;
 }
 
+// The pages that count for a control group: anonymous, a process's own, and with
+// any permission at all.
+static bool page_counts(unsigned flags) {
+    return (flags & P_ANONYMOUS) && !(flags & P_SHARED) && anon_page_is_charged(flags);
+}
+static inline void mem_charge(struct mem *mem, int delta, unsigned flags) {
+    if (!page_counts(flags))
+        return;
+    if (mem->cgroup != NULL)
+        cgroup_mem_charge(mem, delta);
+    else
+        mem->charged += delta;
+}
+
 // Every write that puts a page in a pt_entry or takes it out adjusts the L2
 // node's count for the L3 table (struct pt_node.used).
 static void pt_used_adjust(struct mem *mem, page_t page, int delta, unsigned flags) {
@@ -562,6 +589,7 @@ static void pt_used_adjust(struct mem *mem, page_t page, int delta, unsigned fla
         __atomic_store_n(&mem->resident_peak, now, __ATOMIC_RELAXED);
     if (flags & P_SHARED)
         __atomic_add_fetch(&mem->resident_shared, (uint64_t) (int64_t) delta, __ATOMIC_RELAXED);
+    mem_charge(mem, delta, flags);
 }
 
 static void mem_pt_del(struct mem *mem, page_t page) {
@@ -1183,6 +1211,10 @@ int pt_map_data(struct mem *mem, page_t start, pages_t pages, struct data *data,
             pt_used_adjust(mem, page, 1, flags);
         else if ((pt->flags ^ flags) & P_SHARED)   // replaced in place with the other kind
             __atomic_add_fetch(&mem->resident_shared, (flags & P_SHARED) ? 1 : (uint64_t) -1, __ATOMIC_RELAXED);
+        if (pt->data != NULL) {
+            mem_charge(mem, -1, pt->flags);
+            mem_charge(mem, 1, flags);
+        }
         pt->offset = ((page - start) << PAGE_BITS) + offset;
         pt->flags = flags;
         __atomic_store_n(&pt->data, data, __ATOMIC_RELEASE);   // last: the entry is in use from here (mem_pt)
@@ -1196,7 +1228,17 @@ int pt_map_data(struct mem *mem, page_t start, pages_t pages, struct data *data,
         sba_open(mem, start, pages);
     }
 #endif
+#ifdef ENGINE_DYNARMIC
+    asbestos_pages_mapped(mem->mmu.asbestos, start, pages);
+#endif
     return 0;
+}
+
+void mem_mapped_file(struct mem *mem, page_t page, struct fd *fd, size_t offset) {
+    struct data *data = mem_pt(mem, page)->data;
+    data->fd = fd_retain(fd);
+    data->file_offset = offset;
+    user_expect_lost_pages();
 }
 
 int pt_unmap(struct mem *mem, page_t start, pages_t pages) {
@@ -1207,6 +1249,8 @@ int pt_unmap(struct mem *mem, page_t start, pages_t pages) {
 }
 
 static bool data_frees_host(struct data *data) {
+    if (data->release != NULL)
+        return false;
 #if ISH_SBA
     if (data->sba)
         return false;
@@ -1234,6 +1278,8 @@ static void data_free(struct data *data) {
         px_vm_forget_host(data->data, data->size);   // a VM may have it mapped
 #endif
         munmap(data->data, data->size);
+    } else if (data->release != NULL) {
+        data->release(data->owner);
     }
     if (data->fd != NULL)
         fd_close(data->fd);
@@ -1829,6 +1875,8 @@ int pt_map_nothing(struct mem *mem, page_t start, pages_t pages, unsigned flags)
         atomic_fetch_add_explicit(&st_anon_pages_mapped, (uint64_t)pages,
                                   memory_order_relaxed);
     }
+    if (host_prot == PROT_NONE && !(flags & (P_SHARED | P_GROWSDOWN)))
+        flags |= P_UNTOUCHED;
     err = pt_map(mem, start, pages, memory, 0, flags | P_ANONYMOUS);
 #if ISH_SBA
     if (sba) {
@@ -2137,8 +2185,34 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
             return _ENOMEM;
         }
     }
+    // Host pages whose access grows, in one call for all that follow each other.
+    char *grow_start = NULL, *grow_end = NULL;
+    int grow_prot = PROT_READ | (flags & P_WRITE ? PROT_WRITE : 0);
     for (page_t page = start; page < start + pages; page++) {
         struct pt_entry *entry = mem_pt(mem, page);
+#ifdef GUEST_64BIT
+        // A thread's stack: mapped without access, then all but the guard page
+        // is opened. The pages are as good as not mapped yet.
+        if (entry != NULL && entry->flags & P_UNTOUCHED && flags & P_RWX) {
+            page_t run_start = page;
+            struct pt_entry *next;
+            while (page + 1 < start + pages && (next = mem_pt(mem, page + 1)) != NULL && next->flags & P_UNTOUCHED)
+                page++;
+            pages_t run = page + 1 - run_start;
+#if ANON_MMAP_LIMIT_PAGES > 0
+            if (!anon_pages_reserve((long) run))
+                return _ENOMEM;
+#endif
+            int err = pt_map_nothing(mem, run_start, run, (flags & P_RWX) | P_ANONYMOUS);
+            if (err < 0) {
+#if ANON_MMAP_LIMIT_PAGES > 0
+                anon_pages_unreserve((long) run);
+#endif
+                return err;
+            }
+            continue;
+        }
+#endif
         if (entry == NULL) {
             struct mem_reservation *lazy = mem_find_reservation(mem, page);
             if (lazy != NULL && lazy->data != NULL)
@@ -2193,6 +2267,8 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
         }
         int old_flags = entry->flags;
         entry->flags = flags | (old_flags & P_META_FLAGS);
+        if (page_counts(old_flags) != page_counts(entry->flags))
+            mem_charge(mem, page_counts(old_flags) ? -1 : 1, page_counts(old_flags) ? old_flags : entry->flags);
 #if ANON_MMAP_LIMIT_PAGES > 0
         // [T-ish-anon-count-mprotect] mprotect can flip the very predicate the
         // charge/uncharge pair is keyed on, so the count has to follow it.
@@ -2237,18 +2313,30 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
             void *data = (char *) entry->data->data + entry->offset;
             // force to be page aligned
             data = (void *) ((uintptr_t) data & ~(real_page_size - 1));
-            int prot = PROT_READ;
-            if (flags & P_WRITE) prot |= PROT_WRITE;
-            if (mprotect(data, real_page_size, prot) < 0) {
+            if (old_flags & P_ANONYMOUS) {
+                if (grow_end != NULL && (char *) data >= grow_start && (char *) data <= grow_end) {
+                    if ((char *) data == grow_end)
+                        grow_end += real_page_size;
+                    continue;
+                }
+                if (grow_end != NULL && mprotect(grow_start, grow_end - grow_start, grow_prot) < 0)
+                    return errno_map();
+                grow_start = data;
+                grow_end = grow_start + real_page_size;
+                continue;
+            }
+            if (mprotect(data, real_page_size, grow_prot) < 0) {
                 // A private file page the host maps read-only (a read view on
                 // Windows) cannot be made writable in place; copy it on the
                 // first write, as a private mapping should.
-                if (!(flags & P_WRITE) || (old_flags & P_ANONYMOUS))
+                if (!(flags & P_WRITE))
                     return errno_map();
                 entry->flags |= P_COW;
             }
         }
     }
+    if (grow_end != NULL && mprotect(grow_start, grow_end - grow_start, grow_prot) < 0)
+        return errno_map();
 #if ISH_SBA
     if (flags & (P_READ | P_WRITE | P_EXEC))
         sba_adopt(mem, start, pages);
@@ -2299,6 +2387,7 @@ static pages_t fm_fork_copy_(struct mem *src, struct mem *dst, page_t page) {
         free(written);
         return 0;
     }
+    mem_pt(dst, page)->data->origin = data_origin(sd);
     struct data *dd = mem_pt(dst, page)->data;
     dd->window = true;
     dd->name = sd->name;
@@ -2434,6 +2523,7 @@ static pages_t fm_fork_plain(struct mem *src, struct mem *dst, page_t page) {
         }
         struct data *dd = mem_pt(dst, page + i)->data;
         dd->name = sd->name;
+        dd->origin = data_origin(sd);
         if (sd->fd != NULL) {
             dd->fd = fd_retain(sd->fd);
             dd->file_offset = sd->file_offset + mem_pt(src, page + i)->offset;
@@ -2594,8 +2684,17 @@ static void mem_changed(struct mem *mem) {
     mem_changed_range(mem, 0, ~(pages_t) 0);
 }
 #else
+#ifdef ENGINE_DYNARMIC
+static void mem_changed(struct mem *mem) {
+    mem_changed_range(mem, 0, 0);   // any of them
+}
+static void mem_changed_range(struct mem *mem, page_t start, pages_t pages) {
+    __atomic_add_fetch(&mem->mmu.changes, 1, __ATOMIC_SEQ_CST);
+    asbestos_mapping_changed(mem->mmu.asbestos, start, pages);
+#else
 static void mem_changed(struct mem *mem) {
     __atomic_add_fetch(&mem->mmu.changes, 1, __ATOMIC_SEQ_CST);
+#endif
     ish_diag_add(DIAG_MEM_CHANGED, 1);   // [FEAT-261027-15]
 #ifdef GUEST_64BIT
     mmu_tlbs_stale(&mem->mmu);
@@ -2930,6 +3029,9 @@ have_entry:
             watch_record_memptr(addr);
         }
     }
+    // The host's page has no permissions either: touching it would end the whole process.
+    if (entry != NULL && !(entry->flags & P_RWX))
+        return NULL;
     if (entry != NULL && (type == MEM_WRITE || type == MEM_WRITE_PTRACE)) {
         // if page is unwritable, well tough luck
         if (type != MEM_WRITE_PTRACE && !(entry->flags & P_WRITE))
@@ -2965,9 +3067,11 @@ have_entry:
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
         }
         // if page is cow, ~~milk~~ copy it
-        if (entry->flags & P_COW) {
+        while (entry->flags & P_COW) {
             void *copy = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, 0, 0);
+            if (copy == MAP_FAILED)
+                return NULL;
 
             read_wrunlock(&mem->lock);
 #ifndef NDEBUG
@@ -3005,6 +3109,11 @@ have_entry:
             }
             write_wrunlock(&mem->lock);
             read_wrlock(&mem->lock);
+            // Without the lock for a moment: another thread may have forked, and the page is to be copied once more, or it may
+            // be gone.
+            entry = mem_pt(mem, page);
+            if (entry == NULL || (type != MEM_WRITE_PTRACE && !(entry->flags & P_WRITE)))
+                return NULL;
         }
     }
 
@@ -3136,6 +3245,14 @@ static struct mmu_ops mem_mmu_ops = {
     .translate_write_nofault = mem_mmu_translate_write_nofault,
 };
 
+bool mem_no_access(struct mem *mem, addr_t addr) {
+    read_wrlock(&mem->lock);
+    struct pt_entry *pt = mem_pt(mem, PAGE(addr));
+    bool none = pt != NULL && !(pt->flags & P_RWX);
+    read_wrunlock(&mem->lock);
+    return none;
+}
+
 int mem_segv_reason(struct mem *mem, addr_t addr) {
     struct pt_entry *pt = mem_pt(mem, PAGE(addr));
     if (pt == NULL)
@@ -3143,13 +3260,61 @@ int mem_segv_reason(struct mem *mem, addr_t addr) {
     return SEGV_ACCERR_;
 }
 
+bool mem_page_is_lost_locked(struct mem *mem, addr_t addr) {
+    bool lost = false;
+#if !defined(_WIN32) && !defined(PLATFORM_NT)   // a file that is mapped cannot be cut there
+    struct pt_entry *pt = mem_pt(mem, PAGE(addr));
+    struct fd *fd = pt != NULL ? pt->data->fd : NULL;
+    if (fd != NULL && (fd->ops->mmap == realfs_mmap || (S_ISREG(fd->type) && fd->mount != NULL && fd->mount->fs->fstat != NULL))) {
+        struct data *data = pt->data;
+        // data->data is where the host page with file_offset begins
+        uint64_t in_file = data->file_offset - data->file_offset % real_page_size + pt->offset + PGOFFSET(addr);
+        uint64_t size = UINT64_MAX;
+        struct stat stat;
+        struct statbuf guest_stat;
+        if (fd->ops->mmap != realfs_mmap) {
+            // of a file system that keeps its files in the host's (fs/dbfs.h)
+            if (fd->mount->fs->fstat(fd, &guest_stat) >= 0)
+                size = guest_stat.size;
+        } else if (fstat(fd->real_fd, &stat) == 0) {
+            size = stat.st_size;
+        }
+        lost = in_file - in_file % real_page_size >= size;
+    }
+#else
+    (void) mem, (void) addr;
+#endif
+    return lost;
+}
+
+bool mem_page_is_lost(struct mem *mem, addr_t addr) {
+    read_wrlock(&mem->lock);
+    bool lost = mem_page_is_lost_locked(mem, addr);
+    read_wrunlock(&mem->lock);
+    return lost;
+}
+
+bool mem_find_host_addr(struct mem *mem, uintptr_t host, addr_t *addr) {
+    for (page_t page = 0; page < MEM_PAGES; mem_next_page(mem, &page)) {
+        struct pt_entry *pt = mem_pt(mem, page);
+        if (pt == NULL || pt->data == NULL || pt->data->data == NULL)
+            continue;
+        uintptr_t start = (uintptr_t) pt->data->data + pt->offset;
+        if (host - start < PAGE_SIZE) {
+            *addr = ((addr_t) page << PAGE_BITS) + (host - start);
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t real_page_size;
 __attribute__((constructor)) static void get_real_page_size() {
-    real_page_size = sysconf(_SC_PAGESIZE);
+    real_page_size = platform_page_size();
 }
 
 void mem_coredump(struct mem *mem, const char *file) {
-    int fd = open(file, O_CREAT | O_RDWR | O_TRUNC, 0666);
+    int fd = open(file, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0666);
     if (fd < 0) {
         perror("open");
         return;
@@ -3176,4 +3341,71 @@ void mem_coredump(struct mem *mem, const char *file) {
     }
     printk("dumped %d pages\n", pages);
     close(fd);
+}
+
+uint64_t data_origin(struct data *data) {
+    static _Atomic uint64_t last;
+    if (data->origin == 0)
+        data->origin = ++last;
+    return data->origin;
+}
+
+#if !defined(_WIN32) && defined(GUEST_64BIT)
+#ifndef MINCORE_COPIED
+#define MINCORE_COPIED 0    // only Darwin tells who has written since
+#endif
+// What the host says of the memory around the last address asked for.
+struct host_pages { char *from; size_t count; unsigned char is[256]; };
+static unsigned host_page(struct host_pages *near, struct data *data, char *at) {
+    char *page = (char *) ((uintptr_t) at & ~(uintptr_t) (real_page_size - 1));
+    size_t n = near->from != NULL && page >= near->from ? (size_t) (page - near->from) / real_page_size : near->count;
+    if (n >= near->count) {
+        size_t left = ((char *) data->data + data->size - page + real_page_size - 1) / real_page_size;
+        near->from = page;
+        near->count = left > sizeof(near->is) ? sizeof(near->is) : left;
+        if (mincore(page, near->count * real_page_size, (void *) near->is) < 0) {
+            near->count = 1;
+            if (mincore(page, real_page_size, (void *) near->is) < 0)
+                near->is[0] = 0;
+        }
+        n = 0;
+    }
+    return near->is[n];
+}
+#endif
+
+long mem_touched(struct mem *mem, struct mem *first) {
+#if defined(_WIN32) || !defined(GUEST_64BIT)
+    (void) first;
+    return mem->charged;
+#else
+    long count = 0;
+    struct host_pages here = {}, there = {};
+    if (first != NULL)
+        read_wrlock(&first->lock);
+    read_wrlock(&mem->lock);
+    for (page_t page = 0; page < MEM_PAGES && mem->charged > 0; mem_next_page(mem, &page)) {
+        struct pt_entry *entry = mem_pt(mem, page);
+        if (entry == NULL || !page_counts(entry->flags) || entry->flags & P_UNTOUCHED)
+            continue;
+        unsigned is = host_page(&here, entry->data, (char *) entry->data->data + entry->offset);
+        if (!(is & 1))
+            continue;
+        struct pt_entry *same = first != NULL ? mem_pt(first, page) : NULL;
+        if (same != NULL && same->offset == entry->offset) {
+            if (same->data == entry->data)
+                continue;
+            if (entry->data->origin != 0 && same->data->origin == entry->data->origin && !(is & MINCORE_COPIED)) {
+                is = host_page(&there, same->data, (char *) same->data->data + same->offset);
+                if (is & 1 && !(is & MINCORE_COPIED))
+                    continue;
+            }
+        }
+        count++;
+    }
+    read_wrunlock(&mem->lock);
+    if (first != NULL)
+        read_wrunlock(&first->lock);
+    return count;
+#endif
 }

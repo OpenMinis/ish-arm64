@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <string.h>
 #include "debug.h"
 #include "kernel/fs.h"
@@ -20,18 +21,21 @@ struct select_context {
     char *readfds;
     char *writefds;
     char *exceptfds;
+    // what was asked for: a hangup or an error is told in those sets only
+    const char *want_read;
+    const char *want_write;
+    const char *want_except;
 };
 static int select_event_callback(void *context, int types, union poll_fd_info info) {
     struct select_context *c = context;
-    if (types & SELECT_READ)
-        bit_set(info.fd, c->readfds);
-    if (types & SELECT_WRITE)
-        bit_set(info.fd, c->writefds);
-    if (types & SELECT_EX)
-        bit_set(info.fd, c->exceptfds);
-    if (!(types & (SELECT_READ | SELECT_WRITE | SELECT_EX)))
-        return 0;
-    return 1;
+    int found = 0;
+    if (types & SELECT_READ && bit_test(info.fd, c->want_read))
+        bit_set(info.fd, c->readfds), found = 1;
+    if (types & SELECT_WRITE && bit_test(info.fd, c->want_write))
+        bit_set(info.fd, c->writefds), found = 1;
+    if (types & SELECT_EX && bit_test(info.fd, c->want_except))
+        bit_set(info.fd, c->exceptfds), found = 1;
+    return found;
 }
 
 static dword_t select_common(fd_t nfds, addr_t readfds_addr, addr_t writefds_addr, addr_t exceptfds_addr, struct timespec *timeout_addr, const char *name) {
@@ -103,10 +107,14 @@ static dword_t select_common(fd_t nfds, addr_t readfds_addr, addr_t writefds_add
     }
     STRACE("...\n");
 
+    char want_read[fdset_alloc], want_write[fdset_alloc], want_except[fdset_alloc];
+    memcpy(want_read, readfds, fdset_size);
+    memcpy(want_write, writefds, fdset_size);
+    memcpy(want_except, exceptfds, fdset_size);
     memset(readfds, 0, fdset_size);
     memset(writefds, 0, fdset_size);
     memset(exceptfds, 0, fdset_size);
-    struct select_context context = {readfds, writefds, exceptfds};
+    struct select_context context = {readfds, writefds, exceptfds, want_read, want_write, want_except};
     int err = poll_wait(poll, select_event_callback, &context, timeout_addr);
     STRACE("%d end %s ", current->pid, name);
     for (fd_t i = 0; i < nfds; i++) {
@@ -120,6 +128,10 @@ static dword_t select_common(fd_t nfds, addr_t readfds_addr, addr_t writefds_add
     poll_destroy(poll);
     if (err < 0)
         return err;
+    // One that can be read and written counts twice.
+    err = 0;
+    for (fd_t i = 0; i < nfds; i++)
+        err += !!bit_test(i, readfds) + !!bit_test(i, writefds) + !!bit_test(i, exceptfds);
 
     if (readfds_addr && user_write(readfds_addr, readfds, fdset_size))
         return _EFAULT;
@@ -169,19 +181,34 @@ static dword_t poll_common(addr_t fds, dword_t nfds, struct timespec *timeout) {
            timeout ? (long) timeout->tv_nsec : 0L);
     if (nfds == 0 && timeout != NULL && timeout->tv_sec == 0 && timeout->tv_nsec == 0)
         return 0;
-    struct pollfd_ polls[nfds];
+    // As many as the guest says: not more than it can have open, and only a
+    // few of them on the stack.
+    if (nfds > rlimit(RLIMIT_NOFILE_))
+        return _EINVAL;
+    struct {
+        struct pollfd_ poll;
+        struct fd *file;
+    } few[64];
+    void *many = NULL;
+    if (nfds > sizeof(few) / sizeof(few[0]) && (many = malloc(nfds * sizeof(few[0]))) == NULL)
+        return _ENOMEM;
+    struct fd **files = many != NULL ? many : (void *) few;
+    struct pollfd_ *polls = (void *) (files + nfds);
     if (fds != 0 || nfds != 0)
-        if (user_read(fds, polls, sizeof(struct pollfd_) * nfds))
+        if (user_read(fds, polls, sizeof(struct pollfd_) * nfds)) {
+            free(many);
             return _EFAULT;
+        }
     struct poll *poll = poll_create();
-    if (IS_ERR(poll))
+    if (IS_ERR(poll)) {
+        free(many);
         return PTR_ERR(poll);
+    }
 
     for (unsigned i = 0; i < nfds; i++)
         STRACE(" {%d, %#x}", polls[i].fd, polls[i].events);
     STRACE("...\n");
 
-    struct fd *files[nfds];
     for (unsigned i = 0; i < nfds; i++) {
         // [FIX-261109-13, FIX-261109-06] The reference is taken inside files->lock.
         // It was taken after f_get() returned (the old FIXME): a close() of
@@ -232,11 +259,10 @@ static dword_t poll_common(addr_t fds, dword_t nfds, struct timespec *timeout) {
     for (unsigned i = 0; i < nfds; i++)
         STRACE(" {%d, %#x}", polls[i].fd, polls[i].revents);
 
-    if (res < 0)
-        return res;
-    if (fds != 0 || nfds != 0)
+    if (res >= 0 && (fds != 0 || nfds != 0))
         if (user_write(fds, polls, sizeof(struct pollfd_) * nfds))
-            return _EFAULT;
+            res = _EFAULT;
+    free(many);
     return res;
 }
 
@@ -252,6 +278,8 @@ dword_t sys_pselect(fd_t nfds, addr_t readfds_addr, addr_t writefds_addr, addr_t
     if (timeout_addr != 0) {
         if (user_get(timeout_addr, timeout_timespec))
             return _EFAULT;
+        if (!timespec_take(&timeout_timespec))
+            return _EINVAL;
         timeout_ts = convert_timespec(timeout_timespec);
         timeout_ts_addr = &timeout_ts;
     }
@@ -294,6 +322,8 @@ dword_t sys_ppoll(addr_t fds, dword_t nfds, addr_t timeout_addr, addr_t sigmask_
         struct timespec_ timeout_timespec;
         if (user_get(timeout_addr, timeout_timespec))
             return _EFAULT;
+        if (!timespec_take(&timeout_timespec))
+            return _EINVAL;
         timeout_ts = convert_timespec(timeout_timespec);
     }
 

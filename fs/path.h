@@ -2,6 +2,7 @@
 #define PATH_H
 #include <stdbool.h>
 #include <stdint.h>
+struct fd;
 
 #define AT_PWD (struct fd *) -2
 
@@ -25,6 +26,9 @@
 //
 // at is the file descriptor to use as a base to interpret relative paths. If
 // at is AT_PWD, uses current->pwd (with appropriate locking).
+// What a path from the real root is for who is in a chroot; one that is not in
+// it stays as it is.
+void path_from_root(char *path);
 int path_normalize(struct fd *at, const char *path, char *out, int flags);
 bool path_is_normalized(const char *path);
 

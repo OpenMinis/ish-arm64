@@ -11,6 +11,31 @@
 .text
 
 /*
+ * AES, PMULL of 64 bits, SHA1 and SHA2 in C (crypto_helpers.c), for a host without them
+ * Code stream: [gadget addr][the guest's instruction]
+ */
+.gadget crypto_soft
+    stp x19, x20, [sp, #-0x60]!
+    stp x21, x22, [sp, #0x10]
+    stp x23, x24, [sp, #0x20]
+    stp x25, x26, [sp, #0x30]
+    stp x27, x28, [sp, #0x40]
+    str lr, [sp, #0x50]
+    save_c
+    add x0, _cpu, #CPU_fp   // (_cpu is x1)
+    ldr w1, [_pc]
+    bl NAME(crypto_soft)
+    restore_c
+    ldr lr, [sp, #0x50]
+    ldp x27, x28, [sp, #0x40]
+    ldp x25, x26, [sp, #0x30]
+    ldp x23, x24, [sp, #0x20]
+    ldp x21, x22, [sp, #0x10]
+    ldp x19, x20, [sp], #0x60
+    add _pc, _pc, #8
+    gret
+
+/*
  * AESE - AES single round encryption
  * Performs AddRoundKey, SubBytes, and ShiftRows
  * Code stream: [gadget addr][rd | rn<<8]

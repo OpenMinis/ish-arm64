@@ -33,6 +33,8 @@ struct dev_ops *mem_devs[256] = {
 
 // dispatch device for major device 1
 static int mem_open(int major, int minor, struct fd *fd) {
+    if (minor < 0 || (size_t) minor >= sizeof(mem_devs) / sizeof(mem_devs[0]))
+        return _ENXIO;
     struct dev_ops *dev = mem_devs[minor];
     if (dev == NULL) {
         return _ENXIO;

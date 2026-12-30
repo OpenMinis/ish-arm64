@@ -75,8 +75,10 @@ struct sigaction_ {
 #define CLD_STOPPED_ 5
 #define CLD_CONTINUED_ 6
 #define TRAP_TRACE_ 2
+#define BUS_ADRALN_ 1
 #define SEGV_MAPERR_ 1
 #define SEGV_ACCERR_ 2
+#define BUS_ADRERR_ 2
 
 union sigval_ {
     int_t sv_int;
@@ -146,13 +148,21 @@ struct sigevent_ {
 void send_signal(struct task *task, int sig, struct siginfo_ info);
 // send a signal without regard for whether the signal is blocked or ignored
 void deliver_signal(struct task *task, int sig, struct siginfo_ info);
+// send current a signal for what it did itself, a fault: it cannot wait or be
+// ignored, the thread would only do the same again. Blocked or ignored it ends
+// the process, as Linux's force_sig_fault() does.
+void force_signal(int sig, struct siginfo_ info);
 // send a signal to current if it's not blocked or ignored, return whether that worked
 // exists specifically for sending SIGTTIN/SIGTTOU
 bool try_self_signal(int sig);
 // send a signal to all processes in a group, could return ESRCH
 int send_group_signal(dword_t pgid, int sig, struct siginfo_ info);
+// The same with pids_lock held, for a group and for one process.
+int send_group_signal_locked(dword_t pgid, int sig, struct siginfo_ info);
+struct tgroup;
+void send_process_signal_locked(struct tgroup *group, int sig, struct siginfo_ info);
 int send_session_signal(dword_t sid, int sig, struct siginfo_ info);
-#ifdef _WIN32
+#ifdef PLATFORM_WINDOWS
 int send_tree_signal(uint64_t tree, int sig, struct siginfo_ info);
 #endif
 int send_all_signal(int sig, struct siginfo_ info);

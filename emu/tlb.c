@@ -1,5 +1,6 @@
 #include "emu/cpu.h"
 #include "emu/tlb.h"
+#include "util/cas16.h"
 #include "kernel/task.h"
 #include "kernel/memory.h"
 #include "kernel/hvf.h"
@@ -44,6 +45,7 @@ void tlb_refresh(struct tlb *tlb, struct mmu *mmu) {
         // Address space changed (execve); block cache and ret_cache are invalid
         memset(tlb->block_cache, 0, sizeof(tlb->block_cache));
         tlb->block_cache_gen = 0;
+#ifndef ENGINE_DYNARMIC // it moves its frame to the new address space itself
         if (tlb->frame != NULL) {
             // Pokers (mem_poke_readers, world_poke) read tlb->frame under the
             // tlbs lock of the mmu this TLB is listed on: take it out, let one
@@ -58,6 +60,7 @@ void tlb_refresh(struct tlb *tlb, struct mmu *mmu) {
 #endif
             free(frame);
         }
+#endif
     }
     tlb->mmu = mmu;
 #if ISH_SBA
@@ -95,7 +98,15 @@ static void tlb_unlist(struct tlb *tlb) {
     mm_release(mmu_mm(old));
 }
 
+static __thread struct tlb *thread_tlb;
+
+void tlb_leave(void) {
+    if (thread_tlb != NULL)
+        tlb_unlist(thread_tlb);
+}
+
 void tlb_attach(struct tlb *tlb, struct mmu *mmu) {
+    thread_tlb = tlb;
     if (tlb->listed != mmu) {
         tlb_unlist(tlb);
         mm_retain(mmu_mm(mmu));
@@ -149,6 +160,18 @@ void tlb_flush(struct tlb *tlb) {
 #endif
 }
 
+bool tlb_find_host_addr(struct tlb *tlb, uintptr_t host, addr_t *addr) {
+    for (unsigned i = 0; i < TLB_SIZE; i++) {
+        struct tlb_entry *e = &tlb->entries[i];
+        addr_t guest = (addr_t) (host - e->data_minus_addr);
+        if (e->page != TLB_PAGE_EMPTY && TLB_PAGE(guest) == e->page) {
+            *addr = guest;
+            return true;
+        }
+    }
+    return false;
+}
+
 #if ISH_OPT
 // Most changes are an mmap, munmap, mprotect or a page marked as code: a few
 // pages each, while a flush rewrites all TLB_SIZE entries (256KB) and every
@@ -197,9 +220,16 @@ flush:
 void tlb_free(struct tlb *tlb) {
 #ifdef GUEST_64BIT
     tlb_unlist(tlb);
+    if (thread_tlb == tlb)
+        thread_tlb = NULL;
 #endif
+#ifdef ENGINE_DYNARMIC
+    extern void engine_thread_free(struct fiber_frame *thread);
+    engine_thread_free(tlb->frame);
+#else
     if (tlb->frame != NULL)
         free(tlb->frame);
+#endif
     free(tlb);
 }
 
@@ -501,6 +531,57 @@ __no_instrument void c_ic_ivau(struct tlb *tlb, addr_t addr) {
 #endif
 }
 
+// Atomics that are not aligned. As on processors with FEAT_LSE2 they work
+// within 16 aligned bytes, and are done on all 16 here: the host may not have
+// it. Across those Linux raises SIGBUS, and so does handle_interrupt() for the
+// -1 that comes with guest_misaligned. The host's instruction must not try: its
+// own SIGBUS comes inside of a helper, where _cpu is not in x1 any more, and the
+// crash handler wrote the guest's fault over whatever x1 pointed to.
+__thread bool guest_misaligned;
+
+static inline bool is_misaligned(addr_t addr, uint32_t size) {
+    return (addr & ((1u << size) - 1)) != 0;
+}
+
+static uint64_t rmw_value(uint64_t old, uint64_t value, uint32_t size, uint32_t op) {
+    unsigned shift = 64 - (8u << size);
+    int64_t signed_old = (int64_t) (old << shift), signed_value = (int64_t) (value << shift);
+    switch (op) {
+        case 0: return old + value;
+        case 1: return old & ~value;
+        case 2: return old ^ value;
+        case 3: return old | value;
+        case 4: return signed_old > signed_value ? old : value;
+        case 5: return signed_old < signed_value ? old : value;
+        case 6: return old > value ? old : value;
+        case 7: return old < value ? old : value;
+        default: return value;
+    }
+}
+
+// expected is NULL if it is changed whatever it is.
+static int misaligned_atomic(char *ptr, uint64_t value, uint32_t size, uint32_t op, const uint64_t *expected, uint64_t *old_out) {
+    unsigned bytes = 1u << size, at = (uintptr_t) ptr & 15;
+    if (at + bytes > 16) {
+        guest_misaligned = true;
+        return -1;
+    }
+    uint64_t mask = size == 3 ? UINT64_MAX : (1ull << (8 * bytes)) - 1;
+    __uint128_t *whole = (__uint128_t *) (ptr - at), now = 0;
+    // Only to see what is there: it is 0 already, or stays as it is.
+    cas16(whole, &now, now);
+    for (;;) {
+        uint64_t old = (uint64_t) (now >> (8 * at)) & mask;
+        *old_out = old;
+        if (expected != NULL && old != (*expected & mask))
+            return 0;
+        __uint128_t after = now & ~((__uint128_t) mask << (8 * at));
+        after |= (__uint128_t) (rmw_value(old, value & mask, size, op) & mask) << (8 * at);
+        if (cas16(whole, &now, after))
+            return 0;
+    }
+}
+
 // Atomic memory operations (LSE): LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP
 // Return: 0 on success, -1 on segfault or unsupported op
 // Helper macros for atomic RMW with CAS loop (for min/max that lack atomic builtins)
@@ -522,6 +603,8 @@ __no_instrument int c_atomic_rmw(struct tlb *tlb, addr_t addr, uint64_t value,
     void *ptr = __tlb_write_ptr(tlb, addr);
     if (ptr == NULL)
         return -1;
+    if (is_misaligned(addr, size))
+        return op <= 8 ? misaligned_atomic(ptr, value, size, op, NULL, old_out) : -1;
 
     switch (size) {
         case 0: { // 8-bit
@@ -603,6 +686,8 @@ __no_instrument int c_atomic_cas(struct tlb *tlb, addr_t addr, uint64_t expected
     void *ptr = __tlb_write_ptr(tlb, addr);
     if (ptr == NULL)
         return -1;
+    if (is_misaligned(addr, size))
+        return misaligned_atomic(ptr, desired, size, 8, &expected, old_out);
 
     switch (size) {
         case 0: { // 8-bit
@@ -658,9 +743,11 @@ __no_instrument int c_atomic_cas128(struct tlb *tlb, addr_t addr,
     // otherwise. Enforce it: an unaligned __atomic_compare_exchange_16 on a
     // misaligned pointer is not lock-free (it takes libatomic's global lock),
     // so it would silently lose atomicity against a correctly-aligned CASP from
-    // another thread. Return -1 so the caller raises INT_GPF like the HW fault.
-    if (addr & 0xf)
+    // another thread. Return -1 so the caller raises SIGBUS like the HW fault.
+    if (addr & 0xf) {
+        guest_misaligned = true;
         return -1;
+    }
     // 16-byte access must not straddle a page boundary for a single ptr.
     if (PGOFFSET(addr) > PAGE_SIZE - 16)
         return -1;
@@ -669,8 +756,7 @@ __no_instrument int c_atomic_cas128(struct tlb *tlb, addr_t addr,
         return -1;
     __uint128_t exp = ((__uint128_t)exp_hi << 64) | (__uint128_t)exp_lo;
     __uint128_t des = ((__uint128_t)des_hi << 64) | (__uint128_t)des_lo;
-    __atomic_compare_exchange_n((__uint128_t *)ptr, &exp, des,
-                                false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    cas16(ptr, &exp, des);
     // exp is updated to the actual old value on failure (and unchanged =
     // old value on success).
     *old_lo = (uint64_t)exp;
@@ -692,6 +778,11 @@ __no_instrument int c_stxr_cas(struct tlb *tlb, addr_t addr,
     void *ptr = __tlb_write_ptr(tlb, addr);
     if (ptr == NULL)
         return -1;
+    if (is_misaligned(addr, size)) {
+        // The processor would have refused the load before.
+        guest_misaligned = true;
+        return -1;
+    }
 
     switch (size) {
         case 0: { // 8-bit
@@ -739,6 +830,10 @@ __no_instrument int c_stxp_cas(struct tlb *tlb, addr_t addr,
         void *ptr = __tlb_write_ptr(tlb, addr);
         if (ptr == NULL)
             return -1;
+        if (is_misaligned(addr, 3)) {
+            guest_misaligned = true;
+            return -1;
+        }
         return __atomic_compare_exchange_n((uint64_t *)ptr, &exp, des,
                                            false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
     }
@@ -747,9 +842,11 @@ __no_instrument int c_stxp_cas(struct tlb *tlb, addr_t addr,
     // STXP requires 16-byte alignment; unaligned pair-exclusives fault on real
     // hardware. Enforce it — an unaligned __atomic_compare_exchange_16 is not
     // lock-free (libatomic global lock), silently losing atomicity. Return -1
-    // so the caller raises INT_GPF like the HW alignment fault.
-    if (addr & 0xf)
+    // so the caller raises SIGBUS like the HW alignment fault.
+    if (addr & 0xf) {
+        guest_misaligned = true;
         return -1;
+    }
     // 16-byte access must not straddle a page.
     if (PGOFFSET(addr) > PAGE_SIZE - 16)
         return -1;
@@ -758,8 +855,7 @@ __no_instrument int c_stxp_cas(struct tlb *tlb, addr_t addr,
         return -1;
     __uint128_t exp = ((__uint128_t)exp2 << 64) | (__uint128_t)exp1;
     __uint128_t des = ((__uint128_t)new2 << 64) | (__uint128_t)new1;
-    return __atomic_compare_exchange_n((__uint128_t *)ptr, &exp, des,
-                                       false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
+    return cas16(ptr, &exp, des) ? 0 : 1;
 }
 
 // LDP/STP helper functions for pair loads/stores

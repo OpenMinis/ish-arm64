@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "asbestos/guest-arm64/reserved.h"
 #include "asbestos/gen.h"
 #ifdef ISH_JIT
 #include "asbestos/guest-arm64/jit.h"
@@ -426,6 +427,8 @@ extern void gadget_sqrdmulh_elem_vec(void);// SQRDMULH Vd, Vn, Vm[idx] (sat roun
 extern void gadget_sqdmull_elem_vec(void); // SQDMULL Vd, Vn, Vm[idx] (sat doubling mul long by element)
 extern void gadget_sqdmlal_elem_vec(void); // SQDMLAL Vd, Vn, Vm[idx] (sat doubling mul-accum long by element)
 extern void gadget_sqdmlsl_elem_vec(void); // SQDMLSL Vd, Vn, Vm[idx] (sat doubling mul-subtract long by element)
+extern unsigned char ish_host_crypto;      // crypto_helpers.c
+extern void gadget_crypto_soft(void);      // AES, PMULL of 64 bits, SHA1 and SHA2 on a host without them
 extern void gadget_aese(void);             // AESE Vd.16B, Vn.16B (AES encrypt)
 extern void gadget_aesd(void);             // AESD Vd.16B, Vn.16B (AES decrypt)
 extern void gadget_aesmc(void);            // AESMC Vd.16B, Vn.16B (AES mix columns)
@@ -1105,12 +1108,21 @@ int gen_step(struct gen_state *state, struct tlb *tlb) {
     state->orig_ip_extra = 0;
     state->tlb = tlb;
 
+    // (handle_interrupt() sees where it is, and makes it SIGBUS)
+    if (state->ip & 3) {
+        gen_interrupt(state, INT_GPF);
+        return 0;
+    }
     uint32_t insn;
     if (!arm64_read_insn(&state->ip, tlb, &insn)) {
         gen_interrupt(state, INT_GPF);
         return 0;
     }
     state->last_insn = insn;
+    if (arm64_reserved(insn)) {
+        gen_interrupt(state, INT_UNDEFINED);
+        return 0;
+    }
 
 #ifndef DISABLE_DECREF_FUSION
     // Peephole: fuse CPython's inlined Py_DECREF fast path into one gadget.
@@ -1312,7 +1324,7 @@ static bool simd_modimm_pattern(uint32_t cmode, uint8_t imm8, uint64_t *pattern)
  * Returns true if successful, false if read fails.
  */
 static bool gen_peek_next_insn(struct gen_state *state, uint32_t *next_insn) {
-    return tlb_read(state->tlb, state->ip, next_insn, sizeof(*next_insn));
+    return tlb_read_code(state->tlb, state->ip, next_insn);
 }
 
 // Integer vector instructions of three registers: a gadget for each element
@@ -1721,7 +1733,7 @@ static bool gen_carry_chain(struct gen_state *state, uint32_t insn) {
     unsigned n = 1;
     for (; n < 4; n++) {
         uint32_t next;
-        if (!tlb_read(state->tlb, state->ip + 4 * (n - 1), &next, sizeof(next)) || (regs = carry_regs(next, next_op)) < 0)
+        if (!tlb_read_code(state->tlb, state->ip + 4 * (n - 1), &next) || (regs = carry_regs(next, next_op)) < 0)
             break;
         arg |= (uint64_t) regs << (15 * n);
     }
@@ -2177,7 +2189,7 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
                     if (!cmp_sh && cmp_rd == 31 && cmp_rn == rd) {
                         // Peek 2nd insn (B.cond)
                         addr_t br_ip = state->ip + 4;
-                        if (tlb_read(state->tlb, br_ip, &br_insn, sizeof(br_insn)) &&
+                        if (tlb_read_code(state->tlb, br_ip, &br_insn) &&
                             (br_insn & 0xff000010) == 0x54000000) {
                             uint32_t cond = br_insn & 0xf;
                             init_fused_bcond_tables();
@@ -6678,6 +6690,15 @@ skip_three_different:
         gen(state, (uintptr_t) gadget_ext_vec);
         // Pack: rd | rn<<8 | rm<<16 | imm4<<24 | Q<<28
         gen(state, rd | (rn << 8) | (rm << 16) | (imm4 << 24) | (Q << 28));
+        return 1;
+    }
+
+    if (!ish_host_crypto && ((insn & 0xffffcc00) == 0x4e284800 ||       // AESE, AESD, AESMC, AESIMC
+            (insn & 0xbfe0fc00) == 0x0ee0e000 ||                        // PMULL and PMULL2 of 64 bits
+            ((insn & 0xffffcc00) == 0x5e280800 && (insn & 0x3000) != 0x3000) ||     // SHA1H, SHA1SU1, SHA256SU0
+            ((insn & 0xffe08c00) == 0x5e000000 && (insn & 0x7000) != 0x7000))) {    // the others of SHA1 and SHA2
+        gen(state, (uintptr_t) gadget_crypto_soft);
+        gen(state, insn);
         return 1;
     }
 

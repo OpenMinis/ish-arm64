@@ -4,7 +4,7 @@
 
 struct real_poll {
     int fd;
-#ifdef _WIN32
+#ifdef PLATFORM_WINDOWS
     struct real_poll_set *set;
 #endif
 };
@@ -69,13 +69,15 @@ struct poll_fd {
     struct list polls;
 };
 
-// these are defined in system headers somewhere
+// these are defined in system headers somewhere (which must not come later)
+#include <signal.h>
 #undef POLL_IN
 #undef POLL_OUT
 #undef POLL_MSG
 #undef POLL_ERR
 #undef POLL_PRI
 #undef POLL_HUP
+#undef POLL_RDHUP
 
 #define POLL_READ 1
 #define POLL_PRI 2
@@ -83,6 +85,7 @@ struct poll_fd {
 #define POLL_ERR 8
 #define POLL_HUP 16
 #define POLL_NVAL 32
+#define POLL_RDHUP 0x2000
 #define POLL_ONESHOT (1 << 30)
 #define POLL_EDGETRIGGERED (1ul << 31)
 struct poll_event {

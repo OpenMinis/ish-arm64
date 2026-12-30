@@ -2,6 +2,7 @@
 // says so) read-write. See fs/netfs.h for the contract; the design is
 // docs/internal/network-mount-design.md §3-A in the Minis app repository.
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@
 #include "kernel/fs.h"
 #include "kernel/task.h"
 #include "kernel/signal.h"
+#include "kernel/ns.h"
 #include "fs/fd.h"
 #include "fs/inode.h"
 #include "fs/netfs.h"
@@ -25,6 +27,7 @@
 #include "util/list.h"
 #include "util/sync.h"
 #include "misc.h"
+#include "platform/platform.h"
 
 #define NETFS_MAGIC 0x6e657466 // "netf"
 
@@ -136,7 +139,7 @@ static int call_begin(struct host_call *c, const char *op, const char *path) {
     // goes through host.cancel instead.
     sigset_t usr1;
     sigemptyset(&usr1);
-    sigaddset(&usr1, SIGUSR1);
+    sigaddset(&usr1, platform_interrupt_signal());
     pthread_sigmask(SIG_BLOCK, &usr1, &c->old_mask);
     if (current == NULL)
         return 0;
@@ -195,7 +198,7 @@ static bool mount_writable(struct mount *mount) {
         return false;
     sigset_t usr1, old;
     sigemptyset(&usr1);
-    sigaddset(&usr1, SIGUSR1);
+    sigaddset(&usr1, platform_interrupt_signal());
     pthread_sigmask(SIG_BLOCK, &usr1, &old);
     bool ok = ops.writable(mount_data(mount)->handle) != 0;
     pthread_sigmask(SIG_SETMASK, &old, NULL);
@@ -569,13 +572,12 @@ static struct list staged_files = LIST_INITIALIZER(staged_files);
 
 extern const struct fd_ops netfs_fdops;
 
-// An unlinked temp file in $TMPDIR: nothing is left behind, whatever
+// An unlinked temp file: nothing is left behind, whatever
 // happens to the process.
 static int stage_create(void) {
-    const char *dir = getenv("TMPDIR");
-    if (dir == NULL || dir[0] == '\0')
-        dir = "/tmp";
-    char tmpl[MAX_PATH];
+    char dir[MAX_PATH], tmpl[MAX_PATH];
+    if (!realfs_temporary(NULL, dir, sizeof(dir)))
+        return _ENOENT;
     size_t len = strlen(dir);
     if (snprintf(tmpl, sizeof(tmpl), "%s%snetfs-stage-XXXXXX", dir, (len > 0 && dir[len - 1] == '/') ? "" : "/")
             >= (int) sizeof(tmpl))
@@ -583,6 +585,7 @@ static int stage_create(void) {
     int fd = mkstemp(tmpl);
     if (fd < 0)
         return errno_map();
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
     unlink(tmpl);
     return fd;
 }
@@ -1399,9 +1402,10 @@ int netfs_mount(const char *point, const char *source, const char *options, bool
 int netfs_set_readonly(const char *point, bool readonly) {
     lock(&mounts_lock);
     int err = _ENOENT;
-    struct mount *m;
-    list_for_each_entry(&mounts, m, mounts) {
-        if (m->fs == &netfs && strcmp(m->point, point) == 0) {
+    struct vfsmount *place;
+    list_for_each_entry(&mounts_here()->mounts, place, mounts) {
+        struct mount *m = place->mount;
+        if (m->fs == &netfs && strcmp(place->point, point) == 0) {
             if (readonly)
                 m->flags |= MS_READONLY_;
             else
@@ -1418,10 +1422,10 @@ int netfs_umount(const char *point) {
     lock(&mounts_lock);
     int err = do_umount(point);
     if (err == _EBUSY) {
-        struct mount *m;
-        list_for_each_entry(&mounts, m, mounts) {
-            if (strcmp(m->point, point) == 0) {
-                printk("netfs: umount %s busy: refcount=%u\n", point, m->refcount);
+        struct vfsmount *place;
+        list_for_each_entry(&mounts_here()->mounts, place, mounts) {
+            if (strcmp(place->point, point) == 0) {
+                printk("netfs: umount %s busy: refcount=%u\n", point, place->mount->refcount);
                 break;
             }
         }
@@ -1470,7 +1474,7 @@ static struct proc_dir_entry proc_netfs_mount = {
     .show = proc_netfs_show,
 };
 
-static bool proc_netfs_readdir(struct proc_entry *UNUSED(entry), unsigned long *index,
+static bool proc_netfs_readdir(struct proc_entry *UNUSED(entry), uint64_t *index,
                                struct proc_entry *next_entry) {
     char *name = NULL;
     unsigned long i = 0;

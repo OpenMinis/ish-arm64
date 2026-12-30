@@ -1,6 +1,7 @@
 #include <signal.h>
 #include <string.h>
 #include <time.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include "util/timer.h"
 #include "fs/dev.h"
@@ -8,9 +9,13 @@
 #include "fs/fd.h"
 #include "fs/real.h"
 #include "fs/tty.h"
+#include "kernel/mm.h"
 #include "kernel/calls.h"
 #include "kernel/init.h"
+#include "kernel/ns.h"
+#include "asbestos/recover.h"
 #include "kernel/personality.h"
+#include "platform/platform.h"
 
 int mount_root(const struct fs_ops *fs, const char *source) {
     char source_realpath[MAX_PATH + 1];
@@ -28,9 +33,13 @@ static void establish_signal_handlers() {
     sigact.sa_handler = sigusr1_handler;
     sigact.sa_flags = 0;
     sigemptyset(&sigact.sa_mask);
-    sigaddset(&sigact.sa_mask, SIGUSR1);
-    sigaction(SIGUSR1, &sigact, NULL);
+    sigaddset(&sigact.sa_mask, platform_interrupt_signal());
+    sigaction(platform_interrupt_signal(), &sigact, NULL);
     signal(SIGPIPE, SIG_IGN);
+#if defined(GUEST_ARM64) && defined(ENGINE_ASBESTOS)
+    cpu_catch_faults(SIGSEGV);
+    cpu_catch_faults(SIGBUS);
+#endif
 }
 
 // copied from include/asm-generic/resource.h in the kernel
@@ -80,6 +89,7 @@ static struct task *construct_task(struct task *parent) {
     task->sighand = sighand_new();
     task->files = fdtable_new(3); // why is there a 3 here
 
+    task->nsproxy = nsproxy_of(parent);
     task->fs = fs_info_new();
     task->fs->umask = 0022;
     // we'll need to have current set to do the open call
@@ -94,9 +104,36 @@ static struct task *construct_task(struct task *parent) {
     return task;
 }
 
+// What all guests have open is this process's: it needs as many as it may have, not the
+// 256 (macOS) or 1024 (Linux) that a program gets unless it asks.
+static void raise_file_limit(void) {
+#if !defined(_WIN32) && !defined(PLATFORM_NT)
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) < 0)
+        return;
+    rlim_t most = limit.rlim_max, had = limit.rlim_cur;
+    if (most == RLIM_INFINITY || most > 1 << 20)
+        most = 1 << 20;
+    // Darwin has a limit of its own below that, and does not say which.
+    for (; most > had && most > 256; most /= 2) {
+        limit.rlim_cur = most;
+        if (setrlimit(RLIMIT_NOFILE, &limit) == 0)
+            break;
+    }
+#endif
+}
+
 int become_first_process() {
+    raise_file_limit();
     // now seems like a nice time
     establish_signal_handlers();
+#ifndef __APPLE__
+    // Unless the host said how much (kernel/mm.h).
+    if (atomic_load(&anon_page_limit) == ANON_MMAP_LIMIT_PAGES) {
+        uint64_t pages = platform_host_ram() / 2 / platform_page_size();
+        ish_set_anon_page_limit(pages > ANON_MMAP_LIMIT_PAGES ? ANON_MMAP_LIMIT_PAGES : (long) pages);
+    }
+#endif
 
     struct task *task = construct_task(NULL);
     if (IS_ERR(task))

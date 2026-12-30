@@ -10,7 +10,15 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#if defined(__APPLE__)
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#if defined(ISH_JIT)
+#include "asbestos/guest-arm64/jit.h"
+#endif
+#if !defined(__aarch64__)
+// The translator for x86-64 hosts has them all, whatever the host can do.
+#elif defined(__APPLE__)
 #include <sys/sysctl.h>
 #elif defined(__linux__)
 #include <sys/auxv.h>
@@ -24,11 +32,23 @@
  * ISH_HOST_SHA512=0 forces the software path (for testing).
  */
 unsigned char ish_host_sha512 = 0;
+/*
+ * The same for AES, PMULL of 64 bits, SHA1 and SHA2, which are optional, too (a
+ * Raspberry Pi 4 has none of them): crypto_soft() does them where one is
+ * missing. ISH_HOST_CRYPTO=0 forces that. A program that is not told of them
+ * has ways of its own, but in gadgets those are slower than the C here by 3 to
+ * 17 times (openssl speed on a Raspberry Pi 4), so it is told that it has them.
+ * Translated by the JIT most of its own ways are faster, so there it is not.
+ */
+#define CRYPTO_HWCAP 0x78u
+unsigned char ish_host_crypto = 1;
 static bool ish_host_dotprod = false;
 static uint32_t ish_host_hwcap = 0xf8;
 
 __attribute__((constructor)) static void detect_host_features(void) {
-#if defined(__APPLE__)
+#if !defined(__aarch64__)
+    ish_host_dotprod = true;
+#elif defined(__APPLE__)
     int v = 0;
     size_t n = sizeof(v);
     ish_host_dotprod = sysctlbyname("hw.optional.arm.FEAT_DotProd", &v, &n, NULL, 0) == 0 && v != 0;
@@ -40,6 +60,12 @@ __attribute__((constructor)) static void detect_host_features(void) {
     ish_host_hwcap = getauxval(AT_HWCAP);
     ish_host_dotprod = (ish_host_hwcap & 1u << 20) != 0;
 #endif
+    const char *force = getenv("ISH_HOST_CRYPTO");
+    if (force != NULL && force[0] == '0')
+        ish_host_hwcap &= ~CRYPTO_HWCAP;
+    ish_host_crypto = (ish_host_hwcap & CRYPTO_HWCAP) == CRYPTO_HWCAP;
+    if (!ish_host_crypto)
+        ish_host_hwcap &= ~CRYPTO_HWCAP;   // all or none
 }
 
 __attribute__((constructor)) static void detect_host_sha512(void) {
@@ -48,7 +74,9 @@ __attribute__((constructor)) static void detect_host_sha512(void) {
         ish_host_sha512 = force[0] != '0';
         return;
     }
-#if defined(__APPLE__)
+#if !defined(__aarch64__)
+    ish_host_sha512 = true;
+#elif defined(__APPLE__)
     int v = 0;
     size_t n = sizeof(v);
     if (sysctlbyname("hw.optional.armv8_2_sha512", &v, &n, NULL, 0) == 0)
@@ -64,7 +92,13 @@ __attribute__((constructor)) static void detect_host_sha512(void) {
 uint32_t guest_arm64_hwcap(void) {
     // FP ASIMD EVTSTRM ATOMICS; AES PMULL SHA1 SHA2 CRC32
     static const uint32_t always = 0x107, optional = 0xf8;
-    return always | (ish_host_hwcap & optional) | (ish_host_dotprod ? 1u << 20 : 0) | (ish_host_sha512 ? 1u << 21 : 0);
+    uint32_t hwcap = always | (ish_host_hwcap & optional) | (ish_host_dotprod ? 1u << 20 : 0) | (ish_host_sha512 ? 1u << 21 : 0);
+#if defined(ISH_JIT)
+    bool soft = !jit_enabled();
+#else
+    bool soft = true;
+#endif
+    return !ish_host_crypto && soft ? hwcap | CRYPTO_HWCAP : hwcap;
 }
 
 // The CPU identification registers Linux lets EL0 read (MRS traps, the
@@ -180,148 +214,52 @@ static const uint8_t sm4_sbox[256] = {
     0x18, 0xf0, 0x7d, 0xec, 0x3a, 0xdc, 0x4d, 0x20, 0x79, 0xee, 0x5f, 0x3e, 0xd7, 0xcb, 0x39, 0x48
 };
 
+#if defined(__aarch64__)
 /*
- * AES ShiftRows transformation
- * Row 0: no shift
- * Row 1: shift left by 1
- * Row 2: shift left by 2
- * Row 3: shift left by 3
+ * AESE and AESD behind the XOR with the round key: the rows are shifted, then each byte is looked up. Byte k of the result comes
+ * from byte 5k (mod 16) of the state, or 13k for the way back.
  */
-static void aes_shiftrows(uint8_t *state) {
-    uint8_t tmp;
-
-    // Row 1: shift left by 1
-    tmp = state[1];
-    state[1] = state[5];
-    state[5] = state[9];
-    state[9] = state[13];
-    state[13] = tmp;
-
-    // Row 2: shift left by 2
-    tmp = state[2];
-    state[2] = state[10];
-    state[10] = tmp;
-    tmp = state[6];
-    state[6] = state[14];
-    state[14] = tmp;
-
-    // Row 3: shift left by 3 (= right by 1)
-    tmp = state[15];
-    state[15] = state[11];
-    state[11] = state[7];
-    state[7] = state[3];
-    state[3] = tmp;
+static inline uint64_t aes_look_up(const uint8_t box[256], uint64_t from) {
+    uint64_t to = 0;
+    for (int i = 0; i < 64; i += 8)
+        to |= (uint64_t) box[from >> i & 0xff] << i;
+    return to;
 }
 
-/*
- * AES Inverse ShiftRows transformation
- */
-static void aes_inv_shiftrows(uint8_t *state) {
-    uint8_t tmp;
-
-    // Row 1: shift right by 1
-    tmp = state[13];
-    state[13] = state[9];
-    state[9] = state[5];
-    state[5] = state[1];
-    state[1] = tmp;
-
-    // Row 2: shift right by 2
-    tmp = state[2];
-    state[2] = state[10];
-    state[10] = tmp;
-    tmp = state[6];
-    state[6] = state[14];
-    state[14] = tmp;
-
-    // Row 3: shift right by 3 (= left by 1)
-    tmp = state[3];
-    state[3] = state[7];
-    state[7] = state[11];
-    state[11] = state[15];
-    state[15] = tmp;
+static inline uint8x16_t aes_sub_shift(const uint8_t box[256], const uint8_t rows[16], uint8x16_t state) {
+    uint64x2_t moved = vreinterpretq_u64_u8(vqtbl1q_u8(state, vld1q_u8(rows)));
+    return vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(aes_look_up(box, vgetq_lane_u64(moved, 0))),
+                                             vcreate_u64(aes_look_up(box, vgetq_lane_u64(moved, 1)))));
 }
 
-/* Galois field multiplication */
-static uint8_t gmul(uint8_t a, uint8_t b) {
-    uint8_t p = 0;
-    for (int i = 0; i < 8; i++) {
-        if (b & 1)
-            p ^= a;
-        int hi_bit = a & 0x80;
-        a <<= 1;
-        if (hi_bit)
-            a ^= 0x1b; // x^8 + x^4 + x^3 + x + 1
-        b >>= 1;
-    }
-    return p;
+static const uint8_t aes_rows[16] = {0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11};
+static const uint8_t aes_inv_rows[16] = {0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3};
+
+/* Each byte times x in GF(2^8). */
+static inline uint8x16_t aes_double(uint8x16_t a) {
+    uint8x16_t top = vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(a), 7));
+    return veorq_u8(vshlq_n_u8(a, 1), vandq_u8(top, vdupq_n_u8(0x1b)));
 }
 
-/*
- * AESE: ShiftRows + SubBytes
- * Called from gadget after XOR with round key
- *
- * ARM specification order (from QEMU and ARM pseudocode):
- * 1. AddRoundKey (done in gadget before calling this)
- * 2. ShiftRows
- * 3. SubBytes
- */
-void aes_subbytes_shiftrows(uint8_t *state) {
-    // ShiftRows FIRST (per ARM specification)
-    aes_shiftrows(state);
-    // SubBytes SECOND
-    for (int i = 0; i < 16; i++) {
-        state[i] = aes_sbox[state[i]];
-    }
+/* Each column turned by one or two bytes. */
+static inline uint8x16_t aes_turn1(uint8x16_t a) {
+    uint32x4_t w = vreinterpretq_u32_u8(a);
+    return vreinterpretq_u8_u32(vsliq_n_u32(vshrq_n_u32(w, 8), w, 24));
+}
+static inline uint8x16_t aes_turn2(uint8x16_t a) { return vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a))); }
+
+/* AESMC: 2a0 + 3a1 + a2 + a3, and so on. */
+static inline uint8x16_t aes_mix(uint8x16_t a) {
+    uint8x16_t twice = aes_double(a), both = veorq_u8(a, aes_turn1(a));
+    return veorq_u8(veorq_u8(twice, aes_turn1(twice)), veorq_u8(aes_turn2(both), aes_turn1(a)));
 }
 
-/*
- * AESD: InvShiftRows + InvSubBytes
- * Called from gadget after XOR with round key
- *
- * ARM specification order (from QEMU and ARM pseudocode):
- * 1. AddRoundKey (done in gadget before calling this)
- * 2. InvShiftRows
- * 3. InvSubBytes
- */
-void aes_inv_subbytes_shiftrows(uint8_t *state) {
-    // InvShiftRows FIRST (per ARM specification)
-    aes_inv_shiftrows(state);
-    // InvSubBytes SECOND
-    for (int i = 0; i < 16; i++) {
-        state[i] = aes_inv_sbox[state[i]];
-    }
+/* AESIMC: the same, once 4(a0 + a2) and 4(a1 + a3) are added. */
+static inline uint8x16_t aes_unmix(uint8x16_t a) {
+    return aes_mix(veorq_u8(a, aes_double(aes_double(veorq_u8(a, aes_turn2(a))))));
 }
 
-/*
- * AESMC: MixColumns
- */
-void aes_mixcolumns(uint8_t *state) {
-    for (int c = 0; c < 4; c++) {
-        uint8_t *col = &state[c * 4];
-        uint8_t a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
-
-        col[0] = gmul(a0, 2) ^ gmul(a1, 3) ^ a2 ^ a3;
-        col[1] = a0 ^ gmul(a1, 2) ^ gmul(a2, 3) ^ a3;
-        col[2] = a0 ^ a1 ^ gmul(a2, 2) ^ gmul(a3, 3);
-        col[3] = gmul(a0, 3) ^ a1 ^ a2 ^ gmul(a3, 2);
-    }
-}
-
-/*
- * AESIMC: Inverse MixColumns
- */
-void aes_inv_mixcolumns(uint8_t *state) {
-    for (int c = 0; c < 4; c++) {
-        uint8_t *col = &state[c * 4];
-        uint8_t a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
-
-        col[0] = gmul(a0, 0x0e) ^ gmul(a1, 0x0b) ^ gmul(a2, 0x0d) ^ gmul(a3, 0x09);
-        col[1] = gmul(a0, 0x09) ^ gmul(a1, 0x0e) ^ gmul(a2, 0x0b) ^ gmul(a3, 0x0d);
-        col[2] = gmul(a0, 0x0d) ^ gmul(a1, 0x09) ^ gmul(a2, 0x0e) ^ gmul(a3, 0x0b);
-        col[3] = gmul(a0, 0x0b) ^ gmul(a1, 0x0d) ^ gmul(a2, 0x09) ^ gmul(a3, 0x0e);
-    }
-}
+#endif
 
 /*
  * SHA-1 helper functions
@@ -468,8 +406,7 @@ void sha1su1_helper(uint32_t *vd, uint32_t *vn) {
     vd[0] = rotl32(t0, 1);
     vd[1] = rotl32(t1, 1);
     vd[2] = rotl32(t2, 1);
-    // T[3] rotated by 1, then XORed with T[0] rotated by 1+2=3
-    vd[3] = rotl32(t3, 1) ^ rotl32(t0, 3);
+    vd[3] = rotl32(t3, 1) ^ rotl32(t0, 2);
 }
 
 /*
@@ -596,6 +533,78 @@ void sha256su1_helper(uint32_t *vd, uint32_t *vn, uint32_t *vm) {
     vd[2] = vd[2] + sha256_sig1(vd[0]) + vn[3];
     vd[3] = vd[3] + sha256_sig1(vd[1]) + vm[0];
 }
+
+#if defined(__aarch64__)
+/*
+ * PMULL of 64 bits, for a host without it (ish_host_crypto), from the one of bytes that every host has: each byte of a with
+ * each of b, in four turns whose products are put together shifted (Camara, Gouvea, Lopez, Dahab: Fast Software Polynomial
+ * Multiplication on ARM Processors using the NEON Engine).
+ */
+static inline poly8x8_t bytes_turned(uint64_t x, int by) { return vcreate_p8(by ? x >> 8 * by | x << (64 - 8 * by) : x); }
+
+static inline uint64x2_t bytes_product(uint64_t a, int turn_a, uint64_t b, int turn_b) {
+    return vreinterpretq_u64_p16(vmull_p8(bytes_turned(a, turn_a), bytes_turned(b, turn_b)));
+}
+
+/* What two turns by `by` bytes give, moved to where it belongs; `keep`: what of the upper half has not wrapped around. */
+static inline __uint128_t bytes_placed(uint64x2_t sum, uint64_t keep, int by) {
+    uint64_t low = vgetq_lane_u64(sum, 0), high = vgetq_lane_u64(sum, 1);
+    low ^= high;
+    high &= keep;
+    low ^= high;
+    return ((__uint128_t) high << 64 | low) << 8 * by;
+}
+
+static void pmull_soft(uint8_t *rd, const uint8_t *rn, const uint8_t *rm, uint32_t Q) {
+    uint64_t a, b;
+    memcpy(&a, rn + 8 * Q, 8);
+    memcpy(&b, rm + 8 * Q, 8);
+    uint64x2_t straight = bytes_product(a, 0, b, 0);
+    __uint128_t product = (__uint128_t) vgetq_lane_u64(straight, 1) << 64 | vgetq_lane_u64(straight, 0);
+    product ^= bytes_placed(veorq_u64(bytes_product(a, 1, b, 0), bytes_product(a, 0, b, 1)), 0xffffffffffff, 1);
+    product ^= bytes_placed(veorq_u64(bytes_product(a, 2, b, 0), bytes_product(a, 0, b, 2)), 0xffffffff, 2);
+    product ^= bytes_placed(veorq_u64(bytes_product(a, 3, b, 0), bytes_product(a, 0, b, 3)), 0xffff, 3);
+    product ^= bytes_placed(bytes_product(a, 0, b, 4), 0, 4);
+    memcpy(rd, &product, 16);
+}
+
+/*
+ * Any of the above, for a host that has none of them (ish_host_crypto): the guest's instruction on its registers.
+ */
+void crypto_soft(uint8_t *fp, uint32_t insn) {
+    uint8_t *to = fp + 16 * (insn & 31), *from = fp + 16 * (insn >> 5 & 31);
+    if ((insn & 0xbfe0fc00) == 0x0ee0e000) {
+        pmull_soft(to, from, fp + 16 * (insn >> 16 & 31), insn >> 30 & 1);
+        return;
+    }
+    if (insn >> 24 == 0x4e) {
+        uint8x16_t a = vld1q_u8(from);
+        switch (insn >> 12 & 15) {
+            case 4: a = aes_sub_shift(aes_sbox, aes_rows, veorq_u8(a, vld1q_u8(to))); break;
+            case 5: a = aes_sub_shift(aes_inv_sbox, aes_inv_rows, veorq_u8(a, vld1q_u8(to))); break;
+            case 6: a = aes_mix(a); break;
+            case 7: a = aes_unmix(a); break;
+        }
+        vst1q_u8(to, a);
+        return;
+    }
+    uint32_t *d = (uint32_t *) to, n[4], m[4];
+    memcpy(n, from, 16);
+    memcpy(m, fp + 16 * (insn >> 16 & 31), 16);
+    switch ((insn >> 21 & 1) << 3 | (insn >> 12 & 7)) {
+        case 0: sha1c_helper(d, n[0], m); break;
+        case 1: sha1p_helper(d, n[0], m); break;
+        case 2: sha1m_helper(d, n[0], m); break;
+        case 3: sha1su0_helper(d, n, m); break;
+        case 4: sha256h_helper(d, n, m); break;
+        case 5: sha256h2_helper(d, n, m); break;
+        case 6: sha256su1_helper(d, n, m); break;
+        case 8: d[0] = rotl32(n[0], 30); d[1] = d[2] = d[3] = 0; break;     // SHA1H
+        case 9: sha1su1_helper(d, n); break;
+        case 10: sha256su0_helper(d, n); break;
+    }
+}
+#endif
 
 /*
  * SHA512SU0: SHA-512 schedule update 0

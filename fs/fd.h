@@ -1,6 +1,7 @@
 #ifndef FD_H
 #define FD_H
 #include <dirent.h>
+#include <netinet/in.h>
 #include "kernel/memory.h"
 #include "util/list.h"
 #include "util/sync.h"
@@ -20,7 +21,7 @@ struct fd {
     lock_t poll_lock;
     struct fd *wake_next; // poll_wakeup_later()'s queue
     int wake_events;      // not 0: in that queue
-    unsigned long offset;
+    uint64_t offset;
     // Links this fd into the global pidfd registry (pidfd_open only).
     struct list pidfd_links;
 
@@ -80,6 +81,8 @@ struct fd {
             // See fs/sock.c.
             int netlink_peer_fd;
             uint32_t netlink_groups;
+            uint32_t netlink_port;  // its own, 0: none yet
+            struct list netlink_ports;
             uint32_t netlink_owe_seq;
             bool netlink_owe_done;
             long netlink_rcvtimeo_ms; // SO_RCVTIMEO; 0 = wait
@@ -89,6 +92,13 @@ struct fd {
             // A datagram socket that sent through the entry's UDP relay (or
             // connect()ed to a destination that does), NULL otherwise.
             struct xnet_udp *xudp;
+            struct vsock *vsock;    // AF_VSOCK (fs/vsock.h)
+            // fs/netns.h: the network it is in, and there its port, its own
+            // name and the other side's; family 0: none.
+            struct net_ns *net;
+            struct net_port *net_port;
+            bool net_v6_only;
+            struct sockaddr_in6 net_near, net_far;
             cond_t unix_got_peer;
             // Queue of struct scm for sending file descriptors
             // locked by fd->lock
@@ -99,6 +109,12 @@ struct fd {
                 uid_t_ gid;
             } unix_cred;
             bool unix_passcred; // SO_PASSCRED
+            // For the policy (fs/netpolicy.h): it is bound to a port that the
+            // guest chose, so who sends to it is looked at; SO_MARK; and what
+            // was sent elsewhere than the guest said, NULL: nothing.
+            bool policy_receives;
+            uint32_t mark;
+            struct sock_redirects *redirects;
             // listen() done: /proc/net/* show LISTEN (fs/proc/net.c; the host
             // does not tell on macOS, SO_ACCEPTCONN fails there)
             bool listening;
@@ -125,21 +141,33 @@ struct fd {
     union {
         struct {
             struct proc_entry entry;
+            uid_t_ opener;
             unsigned dir_index;
             struct proc_data data;
         } proc;
         struct {
             int num;
         } devpts;
-        struct {
-            struct tmp_dirent *dirent;
-            struct tmp_dirent *dir_pos;
-        } tmpfs;
         void *fs_data;
+    };
+
+    // fs/tmp.c: its name there, and where a listing is. (Not with the above: a
+    // device has a name, too.)
+    union {
+        struct { struct tmp_name *name, *at; } tmpfs;
+        // fs/androidfs.c
+        struct {
+            struct document *document;
+            struct androidfs_listing *listing;
+            bool appends;
+            struct list writers;
+            bool writes;
+        } androidfs;
     };
 
     // fs/inode data
     struct mount *mount;
+    struct vfsmount *place;     // where in it, NULL for what is in no namespace (fs/adhoc.c)
     int real_fd; // seeks on this fd require the lock TODO think about making a special lock just for that
     // [T-ish-flock-proxy] host fd + 1 of this open file's flock proxy (see
     // realfs_flock), 0 if it never took a flock
@@ -183,6 +211,10 @@ struct fd {
     // (a user-mounted host folder): fstat and fchmod then follow the bind
     // mount mode rule (see bind_mount_report_mode in fake.c).
     bool fake_via_bind;
+    // Slot + 1 of the bind mount this fd was opened through, 0 if none. Two
+    // mounts of one host folder resolve to the same host path, so only this
+    // tells getpath which guest path the process entered by.
+    int bind_mount;
     // [T-ish-exec-fewer-meta-txns] fakefs_open reads the stat row inside the
     // transaction it already holds for the path lookup and parks it here; the
     // first fstat after open (generic_openat's own) consumes it instead of
@@ -217,6 +249,7 @@ int fd_setflags(struct fd *fd, int flags);
 #define NAME_MAX 255
 struct dir_entry {
     qword_t inode;
+    byte_t type;    // Linux's DT_ number, S_IFMT >> 12; 0 when the file system does not say (whoever asks sets it to that before)
     char name[NAME_MAX + 1];
 };
 
@@ -287,14 +320,22 @@ void fdtable_release(struct fdtable *table);
 void fdtable_orphan(struct fdtable *table);
 void fdtable_release_orphan(struct fdtable *table);
 struct fdtable *fdtable_copy(struct fdtable *table);
+int fdtable_unshare(void);
 void fdtable_free(struct fdtable *table);
 void fdtable_do_cloexec(struct fdtable *table);
 struct fd *fdtable_get(struct fdtable *table, fd_t f);
 
 struct fd *f_get(fd_t f);
 bool fd_is_eventfd(struct fd *fd);   // kernel/eventfd.c
-struct fd *f_get_io(fd_t f);
+struct fd *f_get_io_retained(fd_t f);  // for FD_HELD
 struct fd *f_get_retained(fd_t f);
+// A variable that holds such a reference until the function is left. For every call that may wait: another thread may close
+// the number meanwhile, and the call goes on with what it has, as in Linux.
+static inline void fd_put_held(struct fd **fd) {
+    if (*fd != NULL && *fd != (struct fd *) -2)     // (AT_PWD, which is none)
+        fd_close(*fd);
+}
+#define FD_HELD __attribute__((cleanup(fd_put_held))) struct fd *
 // steals a reference to the fd, gives it to the table on success and destroys it on error
 // flags is checked for O_CLOEXEC and O_NONBLOCK
 fd_t f_install(struct fd *fd, int flags);

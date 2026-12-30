@@ -30,6 +30,12 @@ int fakefs_bind_unmount(const char *linux_path);
  * Returns true and writes to out_path if a match was found. */
 bool fakefs_bind_mount_resolve_path(const char *resolved, char *out_path, size_t out_size);
 
+/* Same, trying bind mount `slot` (struct fd's bind_mount - 1) first, so a
+ * folder mounted at two guest paths answers by the one the fd was opened
+ * through. A negative slot tries the mounts in order. */
+bool fakefs_bind_mount_resolve_path_via(int slot, const char *resolved,
+                                        char *out_path, size_t out_size);
+
 /* Translate a Linux (guest) path to its resolved host path via bind mount
  * table. Returns true and writes to out_path on a match. Used by native
  * offload handlers that execute on the host but receive guest paths. */

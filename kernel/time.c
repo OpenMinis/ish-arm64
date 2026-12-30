@@ -20,6 +20,7 @@
 #include "kernel/diag.h"
 #include "fs/poll.h"
 #include "kernel/task.h"
+#include "kernel/ns.h"
 
 #define TIMER_ABSTIME_ (1 << 0)
 
@@ -128,9 +129,8 @@ static int cpu_clock_gettime(int_t clock, struct timespec *ts) {
     if ((clock & 7) == 7)
         return _EINVAL; // the fd-based dynamic clocks, which ish has none of
     pid_t_ id = ~(clock >> 3);
-    if (id == 0)
-        id = current->pid;
     lock(&pids_lock);
+    id = id == 0 ? current->pid : (pid_t_) pid_from(id);
     struct task *task = pid_get_task(id);
     int err = _EINVAL;
     if (task != NULL && !task->zombie) {
@@ -204,11 +204,28 @@ dword_t sys_clock_settime(dword_t UNUSED(clock), addr_t UNUSED(tp)) {
     return _EPERM;
 }
 
-static void itimer_notify(struct task *task) {
+// The process may be on its way out: it is looked up, with pids_lock, by which it goes. Whoever frees this timer has pids_lock
+// and waits for the timer's lock, so that is not kept meanwhile.
+static void itimer_notify(void *process) {
+    struct timer *timer = timer_firing();
     struct siginfo_ info = {
         .code = SI_TIMER_,
     };
-    send_signal(task, SIGALRM_, info);
+    unlock(&timer->lock);
+    lock(&pids_lock);
+    // `dead`: the group is gone, and its number may be another's. Any thread that is still there will do.
+    struct pid *pid = timer->dead ? NULL : pid_get((pid_t_) (intptr_t) process);
+    if (pid != NULL && pid->task != NULL && pid->task->group != NULL) {
+        struct task *task;
+        list_for_each_entry(&pid->task->group->threads, task, group_links) {
+            if (!task->exiting && task->sighand != NULL) {
+                send_signal(task, SIGALRM_, info);
+                break;
+            }
+        }
+    }
+    unlock(&pids_lock);
+    lock(&timer->lock);
 }
 
 static int itimer_set(struct tgroup *group, int which, struct timer_spec spec, struct timer_spec *old_spec) {
@@ -218,7 +235,7 @@ static int itimer_set(struct tgroup *group, int which, struct timer_spec spec, s
     }
 
     if (!group->itimer) {
-        struct timer *timer = timer_new(CLOCK_REALTIME, (timer_callback_t) itimer_notify, current);
+        struct timer *timer = timer_new(CLOCK_REALTIME, itimer_notify, (void *) (intptr_t) current->tgid);
         if (IS_ERR(timer))
             return PTR_ERR(timer);
         group->itimer = timer;
@@ -237,6 +254,11 @@ int_t sys_setitimer(int_t which, addr_t new_val_addr, addr_t old_val_addr) {
         (long long)val.interval.sec, (long long)val.interval.usec,
         old_val_addr);
 
+    struct timespec_ interval = {.sec = val.interval.sec, .nsec = val.interval.usec}, value = {.sec = val.value.sec, .nsec = val.value.usec};
+    if (interval.nsec >= 1000000 || value.nsec >= 1000000 || !timespec_take(&interval) || !timespec_take(&value))
+        return _EINVAL;
+    val.interval.sec = interval.sec;
+    val.value.sec = value.sec;
     struct timer_spec spec = {
         .interval.tv_sec = val.interval.sec,
         .interval.tv_nsec = val.interval.usec * 1000,
@@ -262,6 +284,26 @@ int_t sys_setitimer(int_t which, addr_t new_val_addr, addr_t old_val_addr) {
             return _EFAULT;
     }
 
+    return 0;
+}
+
+int_t sys_getitimer(int_t which, addr_t val_addr) {
+    STRACE("getitimer(%d, 0x%x)", which, val_addr);
+    if (which != ITIMER_REAL_ && which != ITIMER_VIRTUAL_ && which != ITIMER_PROF_)
+        return _EINVAL;
+    struct timer_spec spec = {};    // (the other two cannot be set)
+    struct tgroup *group = current->group;
+    lock(&group->lock);
+    if (which == ITIMER_REAL_ && group->itimer != NULL)
+        timer_get(group->itimer, &spec);
+    unlock(&group->lock);
+    struct itimerval_ val;
+    val.interval.sec = spec.interval.tv_sec;
+    val.interval.usec = spec.interval.tv_nsec / 1000;
+    val.value.sec = spec.value.tv_sec;
+    val.value.usec = spec.value.tv_nsec / 1000;
+    if (user_put(val_addr, val))
+        return _EFAULT;
     return 0;
 }
 
@@ -424,6 +466,8 @@ dword_t sys_nanosleep(addr_t req_addr, addr_t rem_addr) {
     struct timespec_ req_ts;
     if (user_get(req_addr, req_ts))
         return _EFAULT;
+    if (!timespec_take(&req_ts))
+        return _EINVAL;
     STRACE("nanosleep({%lld, %lld}, 0x%x", (long long)req_ts.sec, (long long)req_ts.nsec, rem_addr);
 
     // Short-circuit only truly tiny sleeps (<=50us: Go's usleep(3..20) inside
@@ -452,6 +496,8 @@ dword_t sys_clock_nanosleep(dword_t clock, dword_t flags, addr_t req_addr, addr_
     struct timespec_ req_ts;
     if (user_get(req_addr, req_ts))
         return _EFAULT;
+    if (!timespec_take(&req_ts))
+        return _EINVAL;
     STRACE("clock_nanosleep(%d, %d, {%lld, %lld}, 0x%x)", clock, flags,
            (long long)req_ts.sec, (long long)req_ts.nsec, rem_addr);
 
@@ -617,10 +663,12 @@ static void posix_timer_callback(struct posix_timer *timer) {
     }
     if (timer->tgroup == NULL)
         return;
+    uint64_t missed = timer->timer->missed;
+    timer->overrun = missed < INT32_MAX ? (int_t) missed : INT32_MAX;
     struct siginfo_ info = {
         .code = SI_TIMER_,
         .timer.timer = timer->timer_id,
-        .timer.overrun = 0,
+        .timer.overrun = timer->overrun,
         .timer.value = timer->sig_value,
     };
     lock(&pids_lock);
@@ -666,6 +714,7 @@ int_t sys_timer_create(dword_t clock, addr_t sigevent_addr, addr_t timer_addr) {
 
     if (sigev.method == SIGEV_THREAD_ID_) {
         lock(&pids_lock);
+        sigev.tid = pid_from(sigev.tid);
         if (pid_get_task(sigev.tid) == NULL) {
             // [FIX-261031-04] Used to return with pids_lock held, after which
             // every fork, kill and wait waited for it forever.
@@ -696,6 +745,7 @@ int_t sys_timer_create(dword_t clock, addr_t sigevent_addr, addr_t timer_addr) {
     timer->timer = timer_new(real_clockid, (timer_callback_t) posix_timer_callback, timer);
     timer->signal = sigev.signo;
     timer->sig_value = sigev.value;
+    timer->overrun = 0;
     timer->seq = ish_diag_timer_seq_next();
     __atomic_store_n(&timer->magic, DIAG_TIMER_MAGIC, __ATOMIC_RELAXED);
     timer->tgroup = NULL;
@@ -740,6 +790,8 @@ int_t sys_timer_settime(dword_t timer_id, int_t flags, addr_t new_value_addr, ad
     struct itimerspec_ value;
     if (user_get(new_value_addr, value))
         return _EFAULT;
+    if (!timespec_take(&value.value) || !timespec_take(&value.interval))
+        return _EINVAL;
     // [FIX-261031-04] Was `> TIMERS_MAX`: id TIMERS_MAX read one past the
     // table. And a slot with no timer was dereferenced as if it had one.
     if (timer_id >= TIMERS_MAX) {
@@ -791,16 +843,7 @@ int_t sys_timer_gettime(dword_t timer_id, addr_t curr_value_addr) {
     timer_note_inherited(pt, DIAG_TIMER_CALL_GETTIME);
 
     struct timer_spec spec;
-    spec.interval = pt->timer->interval;
-    if (pt->timer->active) {
-        struct timespec now = timespec_now(pt->timer->clockid);
-        if (timespec_positive(timespec_subtract(pt->timer->end, now)))
-            spec.value = timespec_subtract(pt->timer->end, now);
-        else
-            spec.value = (struct timespec) {0, 0};
-    } else {
-        spec.value = (struct timespec) {0, 0};
-    }
+    timer_get(pt->timer, &spec);
     unlock(&current->group->lock);
 
     struct itimerspec_ value = timer_spec_from_real(spec);
@@ -823,8 +866,9 @@ int_t sys_timer_getoverrun(dword_t timer_id) {
         return _EINVAL;
     }
     timer_note_inherited(pt, DIAG_TIMER_CALL_GETOVERRUN);
+    int_t overrun = pt->overrun;
     unlock(&current->group->lock);
-    return 0;
+    return overrun;
 }
 
 int_t sys_timer_delete(dword_t timer_id) {
@@ -858,10 +902,17 @@ static struct fd_ops timerfd_ops;
 
 static void timerfd_callback(struct fd *fd) {
     lock(&fd->lock);
-    fd->timerfd.expirations++;
+    fd->timerfd.expirations += 1 + fd->timerfd.timer->missed;
     notify(&fd->cond);
     unlock(&fd->lock);
     poll_wakeup(fd, POLL_READ);
+}
+// What it counted by its old time is not for who reads it from now on. With the
+// timer's lock, so that nothing is lost of what it counts by the new one.
+static void timerfd_was_set(struct fd *fd) {
+    lock(&fd->lock);
+    fd->timerfd.expirations = 0;
+    unlock(&fd->lock);
 }
 
 fd_t sys_timerfd_create(int_t clockid, int_t flags) {
@@ -874,6 +925,7 @@ fd_t sys_timerfd_create(int_t clockid, int_t flags) {
         return _ENOMEM;
 
     fd->timerfd.timer = timer_new(real_clockid, (timer_callback_t) timerfd_callback, fd);
+    fd->timerfd.timer->was_set = (timer_callback_t) timerfd_was_set;
     return f_install(fd, flags);
 }
 
@@ -881,7 +933,7 @@ int_t sys_timerfd_settime(fd_t f, int_t flags, addr_t new_value_addr, addr_t old
     STRACE("timerfd_settime(%d, %d, %#x, %#x)", f, flags, new_value_addr, old_value_addr);
     if (flags & ~(TIMER_ABSTIME_))
         return _EINVAL;
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     if (fd->ops != &timerfd_ops)
@@ -889,6 +941,8 @@ int_t sys_timerfd_settime(fd_t f, int_t flags, addr_t new_value_addr, addr_t old
     struct itimerspec_ value;
     if (user_get(new_value_addr, value))
         return _EFAULT;
+    if (!timespec_take(&value.value) || !timespec_take(&value.interval))
+        return _EINVAL;
     struct timer_spec spec = timer_spec_to_real(value);
     struct timer_spec old_spec;
     if (flags & TIMER_ABSTIME_) {
@@ -896,9 +950,11 @@ int_t sys_timerfd_settime(fd_t f, int_t flags, addr_t new_value_addr, addr_t old
         spec.value = timespec_subtract(spec.value, now);
     }
 
-    lock(&fd->lock);
+    // Not under fd->lock: the timer thread runs timerfd_callback, which
+    // takes fd->lock, while holding timer->lock, and timer_set takes
+    // timer->lock. Holding fd->lock here is the reverse order (ABBA).
+    // timer->lock already serialises timer_set.
     int err = timer_set(fd->timerfd.timer, spec, &old_spec);
-    unlock(&fd->lock);
     if (err < 0)
         return err;
 
@@ -913,7 +969,7 @@ int_t sys_timerfd_settime(fd_t f, int_t flags, addr_t new_value_addr, addr_t old
 
 int_t sys_timerfd_gettime(fd_t f, addr_t curr_value_addr) {
     STRACE("timerfd_gettime(%d, %#x)", f, curr_value_addr);
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     if (fd->ops != &timerfd_ops)

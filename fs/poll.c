@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include "misc.h"
 #include "util/list.h"
+#include "util/hostfd.h"
 #include "kernel/errno.h"
 #include "kernel/fs.h"
 #include "fs/fd.h"
@@ -83,7 +84,7 @@ static int notify_pipe_get(int p[2]) {
         return 0;
     }
     pthread_mutex_unlock(&notify_pool_lock);
-    if (pipe(p) < 0)
+    if (host_pipe(p) < 0)
         return -1;
     fcntl(p[0], F_SETFL, O_NONBLOCK);
     fcntl(p[1], F_SETFL, O_NONBLOCK);
@@ -208,6 +209,12 @@ static int poll_real_refresh(struct poll *poll, struct fd *fd) {
                 first = pf;
             if (!pf->oneshot_fired)
                 types |= pf->types;
+#if HAVE_EPOLL
+            // Hangups are reported whatever was asked for. Without this a
+            // member that asks for nothing else looks like no member below.
+            if (!pf->oneshot_fired)
+                types |= POLL_HUP | POLL_ERR;
+#endif
         }
     }
     if (fd->ops == &epoll_ops)
@@ -806,18 +813,8 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
         }
 
         // wait for a ready notification
-        // [T-ish-sockrestart-set-change] Count the sockets this wait began and
-        // end exactly that many afterwards. Ending "every socket in the set"
-        // again went wrong when another thread changed the epoll set during
-        // the wait (tokio does, in codex): the count never got back to 0, the
-        // task stayed on sockrestart's listen_tasks after it was freed, and
-        // the next poll anywhere wrote through the dangling link (Linux host,
-        // SIGSEGV in sockrestart_begin_listen_wait).
-        int listen_waits = 0;
-        list_for_each_entry(&poll_->poll_fds, poll_fd, fds) {
-            if (sockrestart_begin_listen_wait(poll_fd->fd))
-                listen_waits++;
-        }
+        // Once per wait, not per member: members come and go while it waits.
+        sockrestart_begin_wait();
         unlock(&poll_->lock);
         if (spurious >= POLL_SPIN_GRACE)
             poll_spin_backoff(spurious);
@@ -855,7 +852,7 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
         // post-syscall guard ends the thread.
         if (task_orphaned(current)) {
             lock(&poll_->lock);
-            sockrestart_end_listen_waits(listen_waits);
+            sockrestart_end_wait();
             res = _EINTR;
             break;
         }
@@ -874,7 +871,7 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
         if (err == 0 && wait_timeout == &bounded_timeout) {
             spurious = 0;
             lock(&poll_->lock);
-            sockrestart_end_listen_waits(listen_waits);
+            sockrestart_end_wait();
             // Check for group exit so blocking threads unblock promptly
             if (current->group->doing_group_exit) {
                 res = _EINTR;
@@ -891,7 +888,7 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
             continue;
         }
         lock(&poll_->lock);
-        sockrestart_end_listen_waits(listen_waits);
+        sockrestart_end_wait();
 
         if (err < 0) {
             errno = saved_errno;
@@ -1018,7 +1015,7 @@ void poll_destroy(struct poll *poll) {
 #if HAVE_EPOLL
 
 static int real_poll_init(struct real_poll *real) {
-    real->fd = epoll_create1(0);
+    real->fd = epoll_create1(EPOLL_CLOEXEC);
     if (real->fd < 0)
         return -1;
     return 0;
@@ -1027,7 +1024,7 @@ static int real_poll_init(struct real_poll *real) {
 static int real_poll_wait(struct real_poll *real, struct real_poll_event *events, int max, struct timespec *timeout) {
     int timeout_millis = -1;
     if (timeout != NULL)
-        timeout_millis = timeout->tv_sec * 1000 + timeout->tv_nsec / 1000000;
+        timeout_millis = timeout->tv_sec * 1000 + (timeout->tv_nsec + 999999) / 1000000;  // never early
     return epoll_wait(real->fd, (struct epoll_event *) events, max, timeout_millis);
 }
 
@@ -1071,11 +1068,11 @@ static int real_poll_init(struct real_poll *real) {
 
 static int real_poll_update(struct real_poll *real, int fd, int types, void *data) {
     struct kevent e[3] = {
-        {.filter = EVFILT_READ, .flags = types & (POLL_READ | POLL_HUP) ? EV_ADD : EV_DELETE},
+        {.filter = EVFILT_READ, .flags = types & (POLL_READ | POLL_HUP | POLL_RDHUP) ? EV_ADD : EV_DELETE},
         {.filter = EVFILT_WRITE, .flags = types & POLL_WRITE ? EV_ADD : EV_DELETE},
         {.filter = EVFILT_EXCEPT, .flags = types & POLL_ERR ? EV_ADD : EV_DELETE},
     };
-    if (!(types & POLL_READ) && types & POLL_HUP) {
+    if (!(types & POLL_READ) && types & (POLL_HUP | POLL_RDHUP)) {
         // Set the low water mark really high so we'll only get woken up on a hangup
         e[0].fflags = NOTE_LOWAT;
         e[0].data = INT_MAX;
@@ -1116,7 +1113,7 @@ static int rpe_events(struct real_poll_event *rpe) {
         if (rpe->real.data > 0)
             events |= POLL_READ;
         if (rpe->real.flags & EV_EOF)
-            events |= POLL_HUP;
+            events |= POLL_HUP | POLL_RDHUP;
         return events;
     }
     if (rpe->real.filter == EVFILT_WRITE) return POLL_WRITE;
@@ -1175,7 +1172,7 @@ static int real_poll_init(struct real_poll *real) {
 static int real_poll_update(struct real_poll *real, int fd, int types, void *data) {
     struct real_poll_set *set = real->set;
     bool edge = (types & POLL_EDGETRIGGERED) != 0;
-    types &= POLL_READ | POLL_PRI | POLL_WRITE | POLL_ERR | POLL_HUP;
+    types &= POLL_READ | POLL_PRI | POLL_WRITE | POLL_ERR | POLL_HUP | POLL_RDHUP;
     pthread_mutex_lock(&set->lock);
     int i;
     for (i = 0; i < set->count; i++)

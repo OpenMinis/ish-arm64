@@ -4,6 +4,7 @@
 #include "kernel/task.h"
 #include "util/sync.h"
 #include "debug.h"
+#include "platform/platform.h"
 #include "kernel/errno.h"
 
 #if LOCK_SLOW_TRACE
@@ -66,6 +67,19 @@ int wait_for_ignore_signals(cond_t *cond, lock_t *lock, struct timespec *timeout
         unlock(&current->waiting_cond_lock);
     }
     int rc = 0;
+    // The host refuses a time that is none, at once and without letting the
+    // lock go: who waits in a loop then keeps everybody else out for good.
+    struct timespec sane;
+    if (timeout != NULL) {
+        sane = *timeout;
+        if (sane.tv_nsec < 0 || sane.tv_nsec >= 1000000000)
+            sane.tv_nsec = sane.tv_nsec < 0 ? 0 : 999999999;
+        if (sane.tv_sec < 0)
+            sane.tv_sec = sane.tv_nsec = 0;
+        if (sane.tv_sec > 1000000000)
+            sane.tv_sec = 1000000000;
+        timeout = &sane;
+    }
 #if LOCK_DEBUG
     struct lock_debug lock_tmp = lock->debug;
     lock->debug = (struct lock_debug) { .initialized = lock->debug.initialized };
@@ -91,7 +105,7 @@ int wait_for_ignore_signals(cond_t *cond, lock_t *lock, struct timespec *timeout
         clock_gettime(CLOCK_MONOTONIC, &abs_timeout);
         abs_timeout.tv_sec += timeout->tv_sec;
         abs_timeout.tv_nsec += timeout->tv_nsec;
-        if (abs_timeout.tv_nsec > 1000000000) {
+        if (abs_timeout.tv_nsec >= 1000000000) {
             abs_timeout.tv_sec++;
             abs_timeout.tv_nsec -= 1000000000;
         }
@@ -149,7 +163,7 @@ void sigusr1_handler() {
 #if 0
     sigset_t sigusr1;
     sigemptyset(&sigusr1);
-    sigaddset(&sigusr1, SIGUSR1);
+    sigaddset(&sigusr1, platform_interrupt_signal());
 
     if (current) {
         if (sigsetjmp(unwind_buf, 1)) {

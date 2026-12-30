@@ -1,15 +1,19 @@
 #include "ptrace.h"
 #include "kernel/calls.h"
 #include "kernel/errno.h"
+#include "kernel/ns.h"
 #include "kernel/signal.h"
 #include "task.h"
 #include <string.h>
 
 // Returns stopped child with the given pid, locked with the ptrace lock
+// With its ptrace.lock held, for the caller to give back. One that is stopped
+// does not go on, nor away, before it has that lock.
 static struct task *find_child(pid_t_ pid) {
     struct task *child = NULL;
+    lock(&pids_lock);       // children and threads come and go meanwhile
     list_for_each_entry(&current->children, child, siblings) {
-        if (child->pid == pid) {
+        if (pid_nr(child->pid) == (dword_t) pid) {
             lock(&child->ptrace.lock);
             if (child->ptrace.stopped) {
                 goto found;
@@ -20,6 +24,7 @@ static struct task *find_child(pid_t_ pid) {
     }
     child = NULL;
 found:
+    unlock(&pids_lock);
     return child;
 }
 
@@ -114,8 +119,10 @@ dword_t sys_ptrace(dword_t request, dword_t pid, addr_t addr, addr_t data) {
             struct user_ user_ = {};
             get_user_regs(&child->cpu, &user_.user_regs);
 
-            if (addr & (sizeof(peek) - 1) || addr >= sizeof(struct user_))
+            if (addr & (sizeof(peek) - 1) || addr >= sizeof(struct user_)) {
+                unlock(&child->ptrace.lock);
                 return _EIO;
+            }
 
             memcpy(&peek, (char *)&user_ + addr, sizeof(peek));
             if (user_put(data, peek)) {
@@ -207,6 +214,7 @@ dword_t sys_ptrace(dword_t request, dword_t pid, addr_t addr, addr_t data) {
 
             struct user_regs_struct_ user_regs_;
             if (user_get(data, user_regs_)) {
+                unlock(&child->ptrace.lock);
                 return _EFAULT;
             } else {
                 set_user_regs(&child->cpu, &user_regs_);
@@ -240,6 +248,7 @@ dword_t sys_ptrace(dword_t request, dword_t pid, addr_t addr, addr_t data) {
 
             struct user_fpregs_struct_ user_fpregs_;
             if (user_get(data, user_fpregs_)) {
+                unlock(&child->ptrace.lock);
                 return _EFAULT;
             } else {
                 // TODO set floating point registers
@@ -259,6 +268,7 @@ dword_t sys_ptrace(dword_t request, dword_t pid, addr_t addr, addr_t data) {
             if (!child) return _EPERM;
 
             if (data && user_put(data, child->ptrace.info)) {
+                unlock(&child->ptrace.lock);
                 return _EFAULT;
             }
             unlock(&child->ptrace.lock);

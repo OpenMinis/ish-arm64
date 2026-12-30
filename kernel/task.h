@@ -27,7 +27,8 @@ struct task {
 
     struct tgroup *group; // immutable
     struct list group_links;
-    pid_t_ pid, tgid; // immutable
+    pid_t_ pid, tgid; // immutable; what a guest gets to see is pid_nr() of them (kernel/ns.h)
+    struct pid_ns *pid_ns; // immutable, kept by its struct pid; NULL: the first one
     uid_t_ uid, gid;
     uid_t_ euid, egid;
     uid_t_ suid, sgid;
@@ -39,6 +40,7 @@ struct task {
     bool undumpable; // prctl(PR_SET_DUMPABLE, 0); inherited by fork, cleared by exec
     bool no_new_privs; // prctl(PR_SET_NO_NEW_PRIVS, 1); inherited by fork and exec, never cleared
     bool keepcaps; // prctl(PR_SET_KEEPCAPS): root's permissions outlive setuid; cleared by exec
+    bool ns_root; // of its user namespace, whoever it is there: it has just come in; until exec, or until it was 0 and changes that
     bool kept_setid; // they did: may still change its user and groups; until capset or exec
     dword_t dropped_caps; // prctl(PR_CAPBSET_DROP)
     qword_t affinity; // sched_setaffinity, 0 for all CPUs; kept by fork and exec, like nice
@@ -48,6 +50,15 @@ struct task {
 
     struct fdtable *files;
     struct fs_info *fs;
+    // kernel/cgroup.h: its group, NULL: the root; its place there while it lives;
+    // the CPU time it had when it came there; and whether it stands still.
+    struct cgroup *cgroup;
+    struct list cgroup_members;
+    uint64_t cgroup_user, cgroup_system, cgroup_looked;
+    bool cgroup_paused;
+    bool cgroup_still;  // (while a freeze is awaited) in the kernel, without using any time
+    bool in_kernel;     // handle_interrupt()
+    struct nsproxy *nsproxy; // kernel/ns.h; NULL once it is on its way out
 
     // locked by sighand->lock
     struct sighand *sighand;
@@ -72,7 +83,7 @@ struct task {
     // pipe creation overhead in Go runtime spin loops)
     int futex_pipe[2]; // [0]=read, [1]=write; -1 if not yet created
     void *sctimes;     // ISH_SYSCALL_TIMES (kernel/sctimes.c)
-#ifdef _WIN32
+#ifdef PLATFORM_WINDOWS
     // Windows: an event instead (a pipe there is two loopback sockets, and
     // every wait a WSAPoll); NULL if not yet created
     void *futex_wake;
@@ -140,6 +151,8 @@ struct task {
     // and this thread releases it and fs itself, as it may still use both.
     bool files_orphaned;
     struct task *files_next_orphan;   // do_exit_group's list of them
+    // The leaked thread frees this struct itself: it outlives its reaping (task_destroy).
+    bool thread_frees;
     // [T-ish-exit-valve-progress] Set by the thread itself on entering
     // do_exit, before it queues for pids_lock. do_exit_group's safety valve
     // reads it to tell a thread that is already exiting (merely waiting its
@@ -236,6 +249,7 @@ struct posix_timer {
     pid_t_ thread_pid;
     int_t signal;
     union sigval_ sig_value;
+    _Atomic int_t overrun;      // what the last time that it went off left out
     // [FIX-261031-04] Diagnostics only (kernel/diag.h): DIAG_TIMER_MAGIC from
     // timer_create until timer_delete or the group's death, and the order of
     // creation, so a fire on a timer that is gone can be told apart.
@@ -256,7 +270,7 @@ struct tgroup {
     pid_t_ sid, pgid;
     struct list session;
     struct list pgroup;
-#ifdef _WIN32
+#ifdef PLATFORM_WINDOWS
     // ish.exe --serve: the command this process descends from, 0 for none.
     // Set on a command's first process and copied by fork; setsid and being
     // reparented to init leave it alone, unlike sid and ppid.
@@ -267,6 +281,9 @@ struct tgroup {
     cond_t stopped_cond;
 
     struct tty *tty;
+    // Of a session leader whose terminal was hung up: the group that was in
+    // front there, for when the leader ends (tty_leader_exits).
+    pid_t_ tty_front;
     struct timer *itimer;
 #define TIMERS_MAX 16
     struct posix_timer posix_timers[TIMERS_MAX];
@@ -333,12 +350,19 @@ struct pid {
     struct task *task;
     struct list session;
     struct list pgroup;
+    // In a pid namespace that is not the first: the innermost, retained, and
+    // the number in it and in each around it, by their level.
+    struct pid_ns *ns;
+#define PID_NS_LEVELS 8
+    dword_t numbers[PID_NS_LEVELS];
 };
 
 // synchronizes obtaining a pointer to a task and freeing that task
 extern lock_t pids_lock;
 // these functions must be called with pids_lock
 struct pid *pid_get(dword_t pid);
+// After a process, or a group or session of its number, is gone: it may be free.
+void pid_check(dword_t id);
 struct task *pid_get_task(dword_t pid);
 struct task *pid_get_task_zombie(dword_t id); // don't return null if the task exists as a zombie
 
@@ -389,9 +413,22 @@ bool ish_timer_tick_hook_set(void);
 typedef int (*ish_fork_guard_t)(void);
 void ish_set_fork_guard(ish_fork_guard_t guard);
 
-#define superuser() (current != NULL && current->euid == 0)
+// Root, and so whoever has all rights (there is no other way to have some of
+// them here): in the first user namespace, which is over the whole system; or in
+// the caller's own. More of it in kernel/ns.h.
+bool superuser(void);
+bool is_root_here(void);
+// Whether a file, or a process, is one that such a root has the say over.
+struct statbuf;
+bool root_over(const struct statbuf *stat);
+bool root_over_task(struct task *task);
+// Whether the caller may change how `task` runs (its priority, limits, CPUs).
+bool may_change_task(struct task *task);
+// Whether it may look into it: memory, environment, files. With pids_lock.
+bool may_look_into(struct task *task);
 // CAP_SETUID and CAP_SETGID
-#define may_setid() (superuser() || (current != NULL && current->kept_setid))
+#define may_setid() (is_root_here() || (current != NULL && current->kept_setid))
+bool may_setgroups(void);
 
 // Update the thread name to match the current task, in the format "comm-pid".
 // Will ensure that the -pid part always fits, then will fit as much of comm as possible.

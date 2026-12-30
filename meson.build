@@ -1,6 +1,7 @@
 project('ish', 'c',
     default_options: ['default_library=static', 'c_std=gnu11', 'warning_level=2'])
 cc = meson.get_compiler('c')
+fs = import('fs')
 
 if cc.get_id() == 'clang'
     add_project_arguments('-Wimplicit-fallthrough', '-Wtautological-constant-in-range-compare', language: 'c')
@@ -20,16 +21,18 @@ foreach channel : log_on + log_off
     endif
 endforeach
 add_project_arguments('-DLOG_HANDLER_' + get_option('log_handler').to_upper() + '=1', language: 'c')
-add_project_arguments('-DENGINE_' + get_option('engine').to_upper() + '=1', language: 'c')
+# The headers mean something else without these: who links libish has to have them, too.
+ish_args = ['-DENGINE_' + get_option('engine').to_upper() + '=1']
 
 guest_arch = get_option('guest_arch')
-add_project_arguments('-DGUEST_' + guest_arch.to_upper() + '=1', language: 'c')
+ish_args += '-DGUEST_' + guest_arch.to_upper() + '=1'
 # x86 and x86_64 share the x86 decoder, gadgets and emu; arm64 and x86_64
 # share the 64-bit kernel (addresses, page tables, struct layouts).
 guest_x86_family = guest_arch in ['x86', 'x86_64']
 if guest_arch in ['arm64', 'x86_64']
-    add_project_arguments('-DGUEST_64BIT=1', language: 'c')
+    ish_args += '-DGUEST_64BIT=1'
 endif
+add_project_arguments(ish_args, language: 'c')
 
 if get_option('no_crlf')
     add_project_arguments('-DNO_CRLF', language: 'c')
@@ -47,8 +50,8 @@ if ish_xjit
     add_project_arguments('-DISH_XJIT=1', language: 'c')
 endif
 if ish_jit
-    if host_machine.system() not in ['darwin', 'windows', 'linux'] or host_machine.cpu_family() != 'aarch64'
-        error('-Djit=true needs guest_arch=arm64 on an Apple, Windows or Linux arm64 host')
+    if host_machine.system() not in ['darwin', 'windows', 'linux', 'android'] or host_machine.cpu_family() != 'aarch64'
+        error('-Djit=true needs guest_arch=arm64 on an Apple, Windows, Linux or Android arm64 host')
     endif
     add_project_arguments('-DISH_JIT=1', language: 'c')
     if not get_option('jit_emit')
@@ -62,7 +65,12 @@ add_project_arguments('-Wno-switch', language: 'c')
 
 # Windows: iSH's sources see POSIX through platform/windows/compat.h (forced
 # in) and the empty headers next to it; libpx implements it on Win32.
-host_windows = host_machine.system() == 'windows'
+windows_host = get_option('windows_host')
+if windows_host == 'auto'
+    windows_host = guest_arch == 'arm64' ? 'nt' : 'windows'
+endif
+host_windows = host_machine.system() == 'windows' and windows_host == 'windows'
+host_nt = host_machine.system() == 'windows' and windows_host == 'nt'
 if host_windows
     win_dir = meson.current_source_dir() / 'platform' / 'windows'
     add_project_arguments('-I' + (win_dir / 'include'), '-include', win_dir / 'compat.h',
@@ -81,6 +89,18 @@ endif
 # Adds ~9 instructions per gret (ring-buffer write); not for production builds.
 
 includes = [include_directories('.')]
+
+# platform/<name>.c: Android's kernel is Linux.
+platform_name = host_machine.system() == 'android' ? 'linux' : host_machine.system()
+
+if host_nt
+    # platform/nt gives every source here the names of a Linux libc: see its abi.h.
+    nt = meson.current_source_dir() / 'platform/nt'
+    nt_args = ['-include', nt / 'posix.h', '-I' + nt / 'include', '-I' + meson.current_source_dir(),
+        '-mno-ms-bitfields']
+    ish_args += nt_args
+    add_project_arguments(nt_args, '-DPLATFORM_NT_CORE', language: 'c')
+endif
 
 threads = dependency('threads')
 librt = cc.find_library('rt', required: false)
@@ -115,6 +135,14 @@ if host_windows
                        cc.find_library('winmm')])
 endif
 
+if host_nt
+    nt_host = library('nt_host', ['platform/nt/thread.c', 'platform/nt/memory.c', 'platform/nt/file.c', 'platform/nt/stream.c',
+        'platform/nt/poll.c', 'platform/nt/socket.c', 'platform/nt/system.c'],
+        include_directories: includes, c_args: '-DPLATFORM_NT_IMPLEMENTATION')
+    dependencies += declare_dependency(link_with: nt_host,
+        link_args: ['-lntdll', '-lws2_32', '-liphlpapi', '-lbcrypt', '-lpsapi', '-lonecore'])
+endif
+
 # vdso is arch-specific
 if guest_arch == 'x86'
     subdir('vdso/x86')
@@ -130,7 +158,7 @@ includes += vdso_inc
 
 offsets = custom_target('offsets',
     output: 'cpu-offsets.h', input: 'asbestos/offsets.c', depfile: 'cpu-offsets.h.d',
-    command: [find_program('tools/staticdefine.sh'), '@OUTDIR@/compile_commands.json', '@INPUT@', '@OUTPUT@', '@DEPFILE@'])
+    command: [find_program('tools/staticdefine.sh'), meson.global_build_root() / 'compile_commands.json', '@INPUT@', '@OUTPUT@', '@DEPFILE@'])
 
 # Common emu sources
 emu_src = [
@@ -171,6 +199,11 @@ if guest_x86_family
     if ish_xjit
         emu_src += 'asbestos/guest-x86/xjit.c'
     endif
+elif get_option('engine') == 'dynarmic'
+    if guest_arch != 'arm64'
+        error('-Dengine=dynarmic runs ARM64 guests only')
+    endif
+    emu_src += ['dynarmic/engine.c', 'dynarmic/dyn.cpp', 'asbestos/guest-arm64/crypto_helpers.c', offsets]
 elif guest_arch == 'arm64'
     emu_src += [
         'asbestos/asbestos.c',
@@ -197,7 +230,25 @@ elif guest_arch == 'arm64'
     endif
 endif
 
-libish_emu = library('ish_emu', emu_src, include_directories: includes)
+if get_option('engine') == 'dynarmic'
+    add_languages('cpp', native: false)
+    # GPLv3 and 0BSD (dynarmic) with BSL, MIT and BSD parts: deps/dynarmic/externals
+    dynarmic_src = meson.current_source_dir() / 'deps/dynarmic'
+    dynarmic_out = get_option('dynarmic_build')
+    if not fs.is_dir(dynarmic_out)
+        error('-Dengine=dynarmic needs -Ddynarmic_build=<the folder deps/build-dynarmic.sh built in>')
+    endif
+    dynarmic = declare_dependency(
+        compile_args: ['-I' + dynarmic_src / 'src', '-I' + dynarmic_src / 'externals/mcl/include'],
+        link_args: [dynarmic_out / 'src/dynarmic/libdynarmic.a', dynarmic_out / 'externals/mcl/src/libmcl.a',
+            dynarmic_out / 'externals/fmt/libfmt.a', dynarmic_out / 'externals/zydis/libZydis.a',
+            dynarmic_out / 'externals/zydis/zycore/libZycore.a', '-lstdc++'])
+    dependencies += dynarmic
+    libish_emu = library('ish_emu', emu_src, include_directories: includes, dependencies: dynarmic,
+        override_options: ['cpp_std=c++20'], c_args: ['-mcx16'], cpp_args: ['-mcx16'])
+else
+    libish_emu = library('ish_emu', emu_src, include_directories: includes)
+endif
 
 # The gadgets once more, as copyable templates (ISH_GADGET_TEMPLATES). Nothing
 # references them by name, so they are link_whole'd into ish below.
@@ -1766,7 +1817,7 @@ libfakefs = library('fakefs',
 subdir('deps')
 
 if get_option('kernel') == 'ish'
-    if get_option('engine') != 'asbestos'
+    if get_option('engine') == 'unicorn'
         error('Only asbestos is supported with ish kernel')
     endif
 
@@ -1780,6 +1831,7 @@ if get_option('kernel') == 'ish'
     endif
 
     src = [
+        'kernel/embed.c',
         'kernel/init.c',
         'kernel/errno.c',
 
@@ -1789,6 +1841,7 @@ if get_option('kernel') == 'ish'
         'kernel/hvf.c',
         'kernel/pmu.c',
         'kernel/user.c',
+        'asbestos/recover.c',
         'kernel/vdso.c', vdso,
         'kernel/task.c',
         'kernel/diag.c',
@@ -1802,6 +1855,10 @@ if get_option('kernel') == 'ish'
         'kernel/mmap.c',
         'kernel/shm.c',
         'kernel/uname.c',
+        'kernel/ns.c',
+        'kernel/pid_ns.c',
+        'kernel/user_ns.c',
+        'kernel/cgroup.c',
         'kernel/tls.c',
         'kernel/futex.c',
         'kernel/state_dump.c',
@@ -1835,12 +1892,19 @@ if get_option('kernel') == 'ish'
         'fs/path.c',
         'fs/real.c',
         'fs/fake.c',
+        'fs/fake-links.c',
+        'fs/pipenode.c',
+        'fs/erofs.c',
+        'fs/dbfs.c',
+        'fs/overlay.c',
         'fs/netfs.c',
+        'fs/androidfs.c',
 
         'fs/proc.c',
         'fs/proc/entry.c',
         'fs/proc/ish.c',
         'fs/proc/net.c',
+        'fs/proc/video.c',
         'fs/proc/root.c',
         'fs/proc/pid.c',
 
@@ -1848,6 +1912,9 @@ if get_option('kernel') == 'ish'
 
         'fs/adhoc.c',
         'fs/sock.c',
+        'fs/netns.c',
+        'fs/vsock.c',
+        'fs/cgroup.c',
         'fs/netlink.c',
         'fs/xnet.c',
         'fs/netpolicy.c',
@@ -1857,6 +1924,8 @@ if get_option('kernel') == 'ish'
         'fs/lock.c',
 
         'fs/dev.c',
+        'fs/video.c',
+        'fs/video-device.c',
         'fs/mem.c',
         'fs/tty.c',
         'fs/tty-real.c',
@@ -1874,7 +1943,8 @@ if get_option('kernel') == 'ish'
         'util/fchdir.c',
         'util/signpost.c',
 
-        'platform/' + host_machine.system() + '.c',
+        'platform/posix.c',
+        host_nt ? 'platform/nt/host.c' : 'platform/' + platform_name + '.c',
     ]
     # Linux x86_64 hosts: the guest window and its backend for the x86_64
     # guest (platform/host.h: ISH_HOST_WINDOW, ISH_HOST_VM)
@@ -1884,7 +1954,9 @@ if get_option('kernel') == 'ish'
 
     libish = library('ish', src,
         include_directories: includes)
+    # For an app that embeds it: subproject('ish').get_variable('ish')
     ish = declare_dependency(
+        compile_args: ish_args,
         link_with: [libish, libish_emu, libfakefs],
         # cpu-offsets.h is generated, and main.c includes it: every target
         # using ish waits for it before compiling (else a fresh build dir can
@@ -1900,7 +1972,7 @@ if get_option('kernel') == 'ish'
     # runtime) that runs outside MSYS2 without its DLLs on PATH.
     cli_link_args = host_windows ? ['-static'] : []
     # Windows: UTF-8 process code page (platform/windows/utf8.manifest).
-    cli_res = host_windows ? import('windows').compile_resources('platform/windows/utf8.rc') : []
+    cli_res = [files('tests/regress/video_host.c'), host_windows ? import('windows').compile_resources('platform/windows/utf8.rc') : []]
     if get_option('cli').enabled() or (get_option('cli').auto() and not meson.is_cross_build())
         # AOT images are not part of ish: the CLI links them in only when
         # given (-Dcli_aot=aot_<name>.S from tools/jit_aot/gen.py).
@@ -1908,7 +1980,7 @@ if get_option('kernel') == 'ish'
         if cli_aot.length() > 0 and not ish_jit
             error('-Dcli_aot needs -Djit=true (the images register with the JIT runtime)')
         endif
-        ish_exe = executable('ish', ['main.c', cli_res] + files(cli_aot), dependencies: ish, link_args: cli_link_args)
+        ish_exe = executable('ish', ['main.c', 'tests/regress/androidfs_host.c', cli_res] + files(cli_aot), dependencies: ish, link_args: cli_link_args)
         if guest_arch == 'arm64' and host_machine.system() == 'darwin' and host_machine.cpu_family() == 'aarch64'
             # Hypervisor.framework runs guest code (kernel/hvf.h) only for an
             # executable with its entitlement.
@@ -1917,8 +1989,16 @@ if get_option('kernel') == 'ish'
                           build_by_default: true)
         endif
     endif
+    if not get_option('cli').disabled()
+        # The kernel inside of another program (kernel/embed.h)
+        executable('embed_test', 'tests/embed/embed_test.c', dependencies: ish, link_args: cli_link_args, build_by_default: false)
+    endif
     if get_option('agent_harness') and not get_option('cli').disabled()
         executable('ish-agent-harness', ['tests/agent/harness.c', cli_res], dependencies: ish, link_args: cli_link_args)
+        # Host-side checks of platform/ (tests/platform); runs no guest code.
+        platform_test = executable('platform_test', 'tests/platform/platform_test.c',
+            dependencies: ish, build_by_default: false)
+        test('platform', platform_test)
     endif
 
 elif get_option('kernel') == 'linux'

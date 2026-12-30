@@ -20,7 +20,7 @@ static inline struct timespec timespec_now(clockid_t clockid) {
 // system call in a VM without an invariant TSC (3.5us a call); the tick count
 // is read from shared memory.
 static inline uint64_t coarse_now_ns(void) {
-#ifdef _WIN32
+#ifdef PLATFORM_WINDOWS
     return px_uptime_ms() * 1000000ull;
 #else
     struct timespec now;
@@ -64,6 +64,7 @@ static inline struct timespec timespec_normalize(struct timespec ts) {
     return ts;
 }
 
+// Called with the timer's lock, which it may let go of for a while.
 typedef void (*timer_callback_t)(void *data);
 struct timer {
     clockid_t clockid;
@@ -75,8 +76,13 @@ struct timer {
     bool thread_running;
     pthread_t thread;
     timer_callback_t callback;
+    timer_callback_t was_set;   // NULL, or called when it is set, with its lock
     void *data;
     lock_t lock;
+    cond_t changed;     // what the thread waits for: set again, or to go
+    unsigned sets;      // how many times it was set
+    _Atomic int setters;    // how many wait for the lock to set or free it
+    uint64_t missed;    // for the callback: how many times more it would have gone off meanwhile
 
     bool dead; // set by timer_free, the thread will free the timer if this is set when it finishes
     // [INV-261109-03] TIMER_LIVE_MAGIC from timer_new until it is freed; the
@@ -102,6 +108,8 @@ struct timer_spec {
     struct timespec interval;
 };
 int timer_set(struct timer *timer, struct timer_spec spec, struct timer_spec *oldspec);
+// Its interval, and the time until it goes off next: 0 if it does not.
+void timer_get(struct timer *timer, struct timer_spec *spec);
 // [INV-261109-03] The timer whose callback this thread is running (NULL
 // outside a callback), so a callback can check its data still belongs to it.
 struct timer *timer_firing(void);

@@ -7,6 +7,7 @@
 #include "kernel/fs.h"
 #include "fs/fd.h"
 #include "fs/path.h"
+#include "kernel/ns.h"
 
 struct newstat64 stat_convert_newstat64(struct statbuf stat) {
     struct newstat64 newstat;
@@ -15,8 +16,8 @@ struct newstat64 stat_convert_newstat64(struct statbuf stat) {
     newstat.ino = stat.inode;
     newstat.mode = stat.mode;
     newstat.nlink = stat.nlink;
-    newstat.uid = stat.uid;
-    newstat.gid = stat.gid;
+    newstat.uid = uid_nr(stat.uid);
+    newstat.gid = gid_nr(stat.gid);
     newstat.rdev = stat.rdev;
     newstat.size = stat.size;
     newstat.blksize = stat.blksize;
@@ -37,8 +38,8 @@ struct stat_arm64 stat_convert_arm64(struct statbuf stat) {
     arm64stat.ino = stat.inode;
     arm64stat.mode = stat.mode;
     arm64stat.nlink = stat.nlink;
-    arm64stat.uid = stat.uid;
-    arm64stat.gid = stat.gid;
+    arm64stat.uid = uid_nr(stat.uid);
+    arm64stat.gid = gid_nr(stat.gid);
     arm64stat.rdev = stat.rdev;
     arm64stat.__pad1 = 0;
     arm64stat.size = stat.size;
@@ -62,8 +63,8 @@ struct stat_x86_64 stat_convert_x86_64(struct statbuf stat) {
     out.ino = stat.inode;
     out.nlink = stat.nlink;
     out.mode = stat.mode;
-    out.uid = stat.uid;
-    out.gid = stat.gid;
+    out.uid = uid_nr(stat.uid);
+    out.gid = gid_nr(stat.gid);
     out.rdev = stat.rdev;
     out.size = stat.size;
     out.blksize = stat.blksize;
@@ -102,16 +103,17 @@ int generic_statat(struct fd *at, const char *path_raw, struct statbuf *stat, bo
 }
 
 // TODO get rid of this and maybe everything else in the file
+// Held: another thread may close it meanwhile.
 static struct fd *at_fd(fd_t f, const char *path) {
     if (f == AT_FDCWD_ || path[0] == '/')   // the fd is not looked at for an absolute path (Linux)
         return AT_PWD;
-    return f_get(f);
+    return f_get_retained(f);
 }
 
 static dword_t sys_stat_at(fd_t at_f, const char *path, addr_t statbuf_addr, bool follow_links) {
     int err;
     STRACE("stat(at=%d, path=\"%s\", statbuf=0x%x, follow_links=%d)", at_f, path, statbuf_addr, follow_links);
-    struct fd *at = at_fd(at_f, path);
+    FD_HELD at = at_fd(at_f, path);
     if (at == NULL)
         return _EBADF;
     struct statbuf stat = {};
@@ -168,7 +170,7 @@ dword_t sys_fstatat64(fd_t at, addr_t path_addr, addr_t statbuf_addr, dword_t fl
 
 dword_t sys_fstat64(fd_t fd_no, addr_t statbuf_addr) {
     STRACE("fstat64(%d, 0x%x)", fd_no, statbuf_addr);
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL)
         return _EBADF;
     struct statbuf stat = {};
@@ -195,7 +197,7 @@ dword_t sys_statx(fd_t at_f, addr_t path_addr, int_t flags, uint_t mask, addr_t 
     char path[MAX_PATH];
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
-    struct fd *at = at_fd(at_f, path);
+    FD_HELD at = at_fd(at_f, path);
     if (at == NULL)
         return _EBADF;
 
@@ -223,8 +225,8 @@ dword_t sys_statx(fd_t at_f, addr_t path_addr, int_t flags, uint_t mask, addr_t 
     statx.mask = STATX_BASIC_STATS_;
     statx.blksize = stat.blksize;
     statx.nlink = stat.nlink;
-    statx.uid = stat.uid;
-    statx.gid = stat.gid;
+    statx.uid = uid_nr(stat.uid);
+    statx.gid = gid_nr(stat.gid);
     statx.mode = stat.mode;
     statx.ino = stat.inode;
     statx.size = stat.size;

@@ -45,7 +45,12 @@ static int syslog_read(addr_t buf_addr, int_t len, int flags) {
         if ((size_t) len > fifo_capacity(&log_buf))
             len = fifo_capacity(&log_buf);
     }
+    // more than there is would read nothing at all
+    if ((size_t) len > fifo_size(&log_buf))
+        len = fifo_size(&log_buf);
     char *buf = malloc(len);
+    if (buf == NULL)
+        return _ENOMEM;
     fifo_read(&log_buf, buf, len, flags);
     int fail = user_write(buf_addr, buf, len);
     free(buf);

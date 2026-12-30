@@ -1,3 +1,4 @@
+#include <string.h>
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,9 +11,12 @@
 #include "kernel/diag.h"
 #include "fs/fd.h"
 #include "kernel/calls.h"
+#include "kernel/clone.h"
+#include "kernel/ns.h"
 #include "fs/tty.h"
 #include "kernel/mm.h"
 #include "kernel/ptrace.h"
+#include "kernel/cgroup.h"
 
 // Architecture-specific register access for fork/clone
 #if defined(GUEST_ARM64)
@@ -144,31 +148,6 @@ static void fork_rate_wait(struct task *task) {
     atomic_fetch_add(&fork_rate_sleep_ns, (uint64_t) wait_ns);
 }
 
-#define CSIGNAL_ 0x000000ff
-#define CLONE_VM_ 0x00000100
-#define CLONE_FS_ 0x00000200
-#define CLONE_FILES_ 0x00000400
-#define CLONE_SIGHAND_ 0x00000800
-#define CLONE_PTRACE_ 0x00002000
-#define CLONE_VFORK_ 0x00004000
-#define CLONE_PARENT_ 0x00008000
-#define CLONE_THREAD_ 0x00010000
-#define CLONE_NEWNS_ 0x00020000
-#define CLONE_SYSVSEM_ 0x00040000
-#define CLONE_SETTLS_ 0x00080000
-#define CLONE_PARENT_SETTID_ 0x00100000
-#define CLONE_CHILD_CLEARTID_ 0x00200000
-#define CLONE_DETACHED_ 0x00400000
-#define CLONE_UNTRACED_ 0x00800000
-#define CLONE_CHILD_SETTID_ 0x01000000
-#define CLONE_NEWCGROUP_ 0x02000000
-#define CLONE_NEWUTS_ 0x04000000
-#define CLONE_NEWIPC_ 0x08000000
-#define CLONE_NEWUSER_ 0x10000000
-#define CLONE_NEWPID_ 0x20000000
-#define CLONE_NEWNET_ 0x40000000
-#define CLONE_NS_FLAGS (CLONE_NEWNS_|CLONE_NEWCGROUP_|CLONE_NEWUTS_|CLONE_NEWIPC_|CLONE_NEWUSER_|CLONE_NEWPID_|CLONE_NEWNET_)
-#define CLONE_IO_ 0x80000000
 #define IMPLEMENTED_FLAGS (CLONE_VM_|CLONE_FILES_|CLONE_FS_|CLONE_SIGHAND_|CLONE_SYSVSEM_|CLONE_VFORK_|CLONE_THREAD_|\
         CLONE_SETTLS_|CLONE_CHILD_SETTID_|CLONE_PARENT_SETTID_|CLONE_CHILD_CLEARTID_|CLONE_DETACHED_)
 
@@ -186,12 +165,11 @@ static struct tgroup *tgroup_copy(struct tgroup *old_group) {
         group->tty->refcount++;
         unlock(&group->tty->lock);
     }
+    group->tty_front = 0;
     group->itimer = NULL;
-    // [INV-261109-03] The copied slots still name the parent's timers, which
-    // never fire into this copy: mark them so a fire that lands here (the
-    // parent's group freed, this block reused) is dropped, not delivered.
-    for (int i = 0; i < TIMERS_MAX; i++)
-        __atomic_store_n(&group->posix_timers[i].magic, 0, __ATOMIC_RELAXED);
+    // A child has none of its parent's timers. The copied slots named them
+    // still, and a timer_delete() in the child freed one under the parent.
+    memset(group->posix_timers, 0, sizeof(group->posix_timers));
     group->doing_group_exit = false;
     group->exec_task = NULL;
     group->rusage = group->children_rusage = (struct rusage_) {};
@@ -218,13 +196,17 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
         task_set_mm(task, mm_copy(mm));
     }
 
+    err = nsproxy_fork(task, flags);
+    if (err < 0)
+        goto fail_free_mem;
+
     if (flags & CLONE_FILES_) {
         task->files->refcount++;
     } else {
         task->files = fdtable_copy(task->files);
         if (IS_ERR(task->files)) {
             err = PTR_ERR(task->files);
-            goto fail_free_mem;
+            goto fail_free_ns;
         }
     }
 
@@ -235,6 +217,8 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
         task->fs = fs_info_copy(task->fs);
         if (task->fs == NULL)
             goto fail_free_files;
+        if (flags & CLONE_NEWNS_)
+            fs_info_follow(task->fs, (struct mnt_ns *) task->nsproxy->ns[NS_MNT]);
     }
 
     if (flags & CLONE_SIGHAND_) {
@@ -247,6 +231,11 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
 
     struct tgroup *old_group = task->group;
     lock(&pids_lock);
+    struct pid_ns *pid_ns = (struct pid_ns *) task->nsproxy->ns[NS_PID];
+    if (pid_ns->level > 0 && (err = pid_ns_join(task, pid_ns)) < 0) {
+        unlock(&pids_lock);
+        goto fail_free_sighand;
+    }
     lock(&old_group->lock);
     if (!(flags & CLONE_THREAD_)) {
         task->group = tgroup_copy(old_group);
@@ -279,11 +268,12 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
     }
 
     err = _EFAULT;
+    pid_t_ in_child = pid_nr_in(task->pid_ns, task->pid), in_parent = pid_nr(task->pid);
     if (flags & CLONE_CHILD_SETTID_)
-        if (user_put_task(task, ctid_addr, task->pid))
+        if (user_put_task(task, ctid_addr, in_child))
             goto fail_free_sighand;
     if (flags & CLONE_PARENT_SETTID_)
-        if (user_put(ptid_addr, task->pid))
+        if (user_put(ptid_addr, in_parent))
             goto fail_free_sighand;
     if (flags & CLONE_CHILD_CLEARTID_)
         task->clear_tid = ctid_addr;
@@ -298,24 +288,25 @@ fail_free_fs:
     fs_info_release(task->fs);
 fail_free_files:
     fdtable_release(task->files);
+fail_free_ns:
+    nsproxy_release(task->nsproxy);
 fail_free_mem:
     mm_release(task->mm);
     return err;
 }
 
-dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t ctid) {
-    STRACE("clone(0x%x, 0x%x, 0x%x, 0x%x, 0x%x)", flags, stack, ptid, tls, ctid);
-    if (flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS) {
-        // No namespaces here: EINVAL is what Linux says when it is built
-        // without them, and sandboxes (bwrap) try one and say so themselves,
-        // so that is not worth a line on the terminal.
-        if (flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS & ~CLONE_NS_FLAGS)
-            FIXME("unimplemented clone flags 0x%x", flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS);
+// `into`: the control group it begins in, NULL for the caller's.
+static dword_t do_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t ctid, struct cgroup *into, bool clear_sighand) {
+    if (flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS & ~CLONE_NS_FLAGS) {
+        FIXME("unimplemented clone flags 0x%x", flags & ~CSIGNAL_ & ~IMPLEMENTED_FLAGS & ~CLONE_NS_FLAGS);
         return _EINVAL;
     }
     if (flags & CLONE_SIGHAND_ && !(flags & CLONE_VM_))
         return _EINVAL;
     if (flags & CLONE_THREAD_ && !(flags & CLONE_SIGHAND_))
+        return _EINVAL;
+    // the threads of a process are in one pid namespace
+    if (flags & CLONE_THREAD_ && (flags & CLONE_NEWPID_ || ns_current(NS_PID) != (current->pid_ns != NULL ? &current->pid_ns->ns : pid_ns_type.first)))
         return _EINVAL;
 
     // [fork-guard] Let the host layer decide whether to allow this fork. A
@@ -337,7 +328,17 @@ dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t c
     struct task *task = task_create_(current);
     if (task == NULL)
         return _ENOMEM;
-    int err = copy_task(task, flags, stack, ptid, tls, ctid);
+    int err = cgroup_fork(task, into);
+    if (err == 0)
+        err = copy_task(task, flags, stack, ptid, tls, ctid);
+    if (err == 0 && into != NULL && !(flags & CLONE_VM_)) {
+        mm_retain(task->mm);
+        cgroup_mem_move(task->mm, into);
+    }
+    if (err == 0 && clear_sighand)
+        for (int sig = 0; sig < NUM_SIGS; sig++)
+            if (task->sighand->action[sig].handler != SIG_IGN_)
+                task->sighand->action[sig] = (struct sigaction_) {.handler = SIG_DFL_};
     if (err < 0) {
         // FIXME: there is a window between task_create_ and task_destroy where
         // some other thread could get a pointer to the task.
@@ -359,7 +360,7 @@ dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t c
     }
 
     // task might be destroyed by the time we finish, so save the pid
-    pid_t pid = task->pid;
+    pid_t pid = pid_nr(task->pid);
 
     if (current->ptrace.traced) {
         current->ptrace.trap_event = PTRACE_EVENT_FORK_;
@@ -402,6 +403,11 @@ dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t c
     return pid;
 }
 
+dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t ctid) {
+    STRACE("clone(0x%x, 0x%x, 0x%x, 0x%x, 0x%x)", flags, stack, ptid, tls, ctid);
+    return do_clone(flags, stack, ptid, tls, ctid, NULL, false);
+}
+
 // Linux clone3 clone_args structure (uapi/linux/sched.h). All fields u64.
 // We read only the subset iSH's sys_clone supports.
 struct clone_args_ {
@@ -442,8 +448,23 @@ dword_t sys_clone3(addr_t args_addr, dword_t size) {
     if (args.stack != 0)
         child_sp = (addr_t)(args.stack + args.stack_size);
 
-    return sys_clone(flags, child_sp, (addr_t)args.parent_tid,
-                     (addr_t)args.tls, (addr_t)args.child_tid);
+    if (args.flags & ~(0xffffffffull | CLONE_CLEAR_SIGHAND_ | CLONE_INTO_CGROUP_))
+        return _EINVAL;
+    if (args.flags & CLONE_CLEAR_SIGHAND_ && args.flags & CLONE_SIGHAND_)
+        return _EINVAL;
+    struct cgroup *into = NULL;
+    if (args.flags & CLONE_INTO_CGROUP_) {
+        if (args.cgroup > INT_MAX)
+            return _EINVAL;
+        into = cgroup_of_fd((fd_t) args.cgroup);
+        if (IS_ERR(into))
+            return PTR_ERR(into);
+    }
+    dword_t pid = do_clone(flags, child_sp, (addr_t)args.parent_tid,
+                     (addr_t)args.tls, (addr_t)args.child_tid, into, args.flags & CLONE_CLEAR_SIGHAND_);
+    if (into != NULL)
+        cgroup_release(into);
+    return pid;
 }
 
 dword_t sys_fork() {

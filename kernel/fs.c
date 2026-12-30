@@ -9,6 +9,7 @@
 #include "kernel/errno.h"
 #include "kernel/task.h"
 #include "kernel/fs.h"
+#include "kernel/ns.h"
 #include "fs/fd.h"
 #include "fs/poll.h"
 #include "fs/path.h"
@@ -20,10 +21,11 @@
 // The directory an *at call is relative to. As on Linux the fd is not
 // looked at when the path is absolute: MariaDB's bootstrap passed -1 with
 // an absolute path and got EBADF here, then crashed in its error path.
+// Held: another thread may close it meanwhile.
 static struct fd *at_fd(fd_t f, const char *path) {
     if (f == AT_FDCWD_ || (path != NULL && path[0] == '/'))
         return AT_PWD;
-    return f_get(f);
+    return f_get_retained(f);
 }
 
 static void apply_umask(mode_t_ *mode) {
@@ -35,7 +37,7 @@ static void apply_umask(mode_t_ *mode) {
 
 int access_check(struct statbuf *stat, int check) {
     if (check == 0) return 0;
-    if (superuser()) {
+    if (root_over(stat)) {
         // root may read and write anything, but execute only what somebody may
         if (check & AC_X && !S_ISDIR(stat->mode) && !(stat->mode & 0111))
             return _EACCES;
@@ -44,12 +46,38 @@ int access_check(struct statbuf *stat, int check) {
     // Align check with the correct bits in mode
     if (current->euid == stat->uid) {
         check <<= 6;
-    } else if (current->egid == stat->gid) {
+    } else if (in_group(stat->gid)) {
         check <<= 3;
     }
     if ((stat->mode & check) != (mode_t_) check)
         return _EACCES;
     return 0;
+}
+
+bool in_group(uid_t_ gid) {
+    if (current->egid == gid)
+        return true;
+    for (unsigned i = 0; i < current->ngroups; i++)
+        if (current->groups[i] == gid)
+            return true;
+    return false;
+}
+
+bool fs_checks_owners(struct mount *mount) {
+    return !superuser() && mount->fs != &realfs;
+}
+
+int attr_check(struct statbuf *stat, struct attr attr) {
+    if (attr.type == attr_size)
+        return access_check(stat, AC_W);
+    if (root_over(stat))
+        return 0;
+    bool ours = current->euid == stat->uid;
+    if (attr.type == attr_uid)
+        ours = ours && attr.uid == stat->uid;
+    if (attr.type == attr_gid)
+        ours = ours && (attr.gid == stat->gid || in_group(attr.gid));
+    return ours ? 0 : _EPERM;
 }
 
 // TODO ENAMETOOLONG
@@ -72,7 +100,7 @@ dword_t sys_faccessat(fd_t at_f, addr_t path_addr, mode_t_ mode, dword_t flags) 
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
     empty_path_is_fd(path, flags);
-    struct fd *at = at_fd(at_f, path);
+    FD_HELD at = at_fd(at_f, path);
     if (at == NULL)
         return _EBADF;
     STRACE("faccessat(%d, \"%s\", 0x%x, %d)", at_f, path, mode, flags);
@@ -104,7 +132,7 @@ fd_t sys_openat(fd_t at_f, addr_t path_addr, dword_t flags, mode_t_ mode) {
     if (flags & O_CREAT_)
         apply_umask(&mode);
 
-    struct fd *at = at_fd(at_f, path);
+    FD_HELD at = at_fd(at_f, path);
     if (at == NULL) {
         return _EBADF;
     }
@@ -124,7 +152,7 @@ dword_t sys_readlinkat(fd_t at_f, addr_t path_addr, addr_t buf_addr, dword_t buf
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
     STRACE("readlinkat(%d, \"%s\", %#x, %#x)", at_f, path, buf_addr, bufsize);
-    struct fd *at = at_fd(at_f, path);
+    FD_HELD at = at_fd(at_f, path);
     if (at == NULL)
         return _EBADF;
     // An empty path reads the symlink an O_PATH | O_NOFOLLOW fd is
@@ -135,7 +163,11 @@ dword_t sys_readlinkat(fd_t at_f, addr_t path_addr, addr_t buf_addr, dword_t buf
         if (err < 0)
             return err;
     }
-    char buf[bufsize];
+    if ((int_t) bufsize <= 0)
+        return _EINVAL;
+    char buf[MAX_PATH];
+    if (bufsize > sizeof(buf))
+        bufsize = sizeof(buf);
     ssize_t size = generic_readlinkat(at, path, buf, bufsize);
     if (size >= 0) {
         STRACE(" \"%.*s\"", size, buf);
@@ -160,10 +192,10 @@ dword_t sys_linkat(fd_t src_at_f, addr_t src_addr, fd_t dst_at_f, addr_t dst_add
     if (user_read_string(dst_addr, dst, sizeof(dst)))
         return _EFAULT;
     STRACE("linkat(%d, \"%s\", %d, \"%s\", %#x)", src_at_f, src, dst_at_f, dst, flags);
-    struct fd *src_at = at_fd(src_at_f, src);
+    FD_HELD src_at = at_fd(src_at_f, src);
     if (src_at == NULL)
         return _EBADF;
-    struct fd *dst_at = at_fd(dst_at_f, dst);
+    FD_HELD dst_at = at_fd(dst_at_f, dst);
     if (dst_at == NULL)
         return _EBADF;
     return generic_linkat(src_at, src, dst_at, dst, flags & AT_SYMLINK_FOLLOW_);
@@ -179,7 +211,7 @@ dword_t sys_unlinkat(fd_t at_f, addr_t path_addr, int_t flags) {
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
     STRACE("unlinkat(%d, \"%s\", %d)", at_f, path, flags);
-    struct fd *at = at_fd(at_f, path);
+    FD_HELD at = at_fd(at_f, path);
     if (at == NULL)
         return _EBADF;
     if (flags & AT_REMOVEDIR_)
@@ -206,10 +238,10 @@ dword_t sys_renameat2(fd_t src_at_f, addr_t src_addr, fd_t dst_at_f, addr_t dst_
     if (user_read_string(dst_addr, dst, sizeof(dst)))
         return _EFAULT;
     STRACE("renameat(%d, \"%s\", %d, \"%s\")", src_at_f, src, dst_at_f, dst);
-    struct fd *src_at = at_fd(src_at_f, src);
+    FD_HELD src_at = at_fd(src_at_f, src);
     if (src_at == NULL)
         return _EBADF;
-    struct fd *dst_at = at_fd(dst_at_f, dst);
+    FD_HELD dst_at = at_fd(dst_at_f, dst);
     if (dst_at == NULL)
         return _EBADF;
     return generic_renameat2(src_at, src, dst_at, dst, flags & RENAME_NOREPLACE_);
@@ -231,7 +263,7 @@ dword_t sys_symlinkat(addr_t target_addr, fd_t at_f, addr_t link_addr) {
     if (user_read_string(link_addr, link, sizeof(link)))
         return _EFAULT;
     STRACE("symlinkat(\"%s\", %d, \"%s\")", target, at_f, link);
-    struct fd *at = at_fd(at_f, link);
+    FD_HELD at = at_fd(at_f, link);
     if (at == NULL)
         return _EBADF;
     return generic_symlinkat(target, at, link);
@@ -247,7 +279,7 @@ dword_t sys_mknodat(fd_t at_f, addr_t path_addr, mode_t_ mode, dev_t_ dev) {
         return _EFAULT;
     STRACE("mknodat(%d, \"%s\", %#x, %#x)", at_f, path, mode, dev);
     apply_umask(&mode);
-    struct fd *at = at_fd(at_f, path);
+    FD_HELD at = at_fd(at_f, path);
     if (at == NULL)
         return _EBADF;
     return generic_mknodat(at, path, mode, dev);
@@ -292,7 +324,7 @@ static void io_buf_put(void *buf) {
 #endif
 
 static ssize_t sys_read_buf(fd_t fd_no, void *buf, size_t size) {
-    struct fd *fd = f_get_io(fd_no);
+    FD_HELD fd = f_get_io_retained(fd_no);
     if (fd == NULL)
         return _EBADF;
     if (S_ISDIR(fd->type))
@@ -331,8 +363,15 @@ static inline void io_count(bool write, ssize_t res) {
     }
 }
 
+// No call moves more than this, as on Linux.
+#define MAX_RW_COUNT_ 0x7ffff000
+static dword_t rw_count(addr_t addr, dword_t size) {
+    return user_span(addr, size > MAX_RW_COUNT_ ? MAX_RW_COUNT_ : size);
+}
+
 dword_t sys_read(fd_t fd_no, addr_t buf_addr, dword_t size) {
     STRACE("read(%d, 0x%x, %d)", fd_no, buf_addr, size);
+    size = rw_count(buf_addr, size);
     char *buf = io_buf_get(size);
     if (buf == NULL)
         return _ENOMEM;
@@ -347,7 +386,7 @@ dword_t sys_read(fd_t fd_no, addr_t buf_addr, dword_t size) {
 }
 
 static ssize_t sys_write_buf(fd_t fd_no, void *buf, size_t size) {
-    struct fd *fd = f_get_io(fd_no);
+    FD_HELD fd = f_get_io_retained(fd_no);
     if (fd == NULL)
         return _EBADF;
 
@@ -368,6 +407,7 @@ static ssize_t sys_write_buf(fd_t fd_no, void *buf, size_t size) {
 
 dword_t sys_write(fd_t fd_no, addr_t buf_addr, dword_t size) {
     // FIXME this is a DOS vector, should ideally use vectorized I/O
+    size = rw_count(buf_addr, size);
     char *buf = io_buf_get(size);
     if (buf == NULL)
         return _ENOMEM;
@@ -394,7 +434,24 @@ out:
 // that yet because it's more work and the efficiency gain from that is dwarfed
 // by the inefficiency of the emulator.
 
+#define UIO_MAXIOV_ 1024
+
+// What is beyond the most a call moves is cut off, as on Linux.
+static void iovec_limit(struct iovec_ *iovec, unsigned iovec_count) {
+    size_t left = MAX_RW_COUNT_;
+    for (unsigned i = 0; i < iovec_count; i++) {
+        if (iovec[i].len > left)
+            iovec[i].len = left;
+        // what comes after a piece that is not all there is not reached
+        uint_t there = user_span(iovec[i].base, iovec[i].len);
+        left = there < iovec[i].len ? 0 : left - there;
+        iovec[i].len = there;
+    }
+}
+
 static struct iovec_ *read_iovec(addr_t iovec_addr, unsigned iovec_count) {
+    if (iovec_count > UIO_MAXIOV_)
+        return ERR_PTR(_EINVAL);
 #ifdef GUEST_64BIT
     // ARM64 uses 64-bit iovec structure (16 bytes per entry)
     // We read the 64-bit version and convert to 32-bit for internal use
@@ -418,6 +475,7 @@ static struct iovec_ *read_iovec(addr_t iovec_addr, unsigned iovec_count) {
         iovec[i].len = (uint_t)iovec64[i].len;
     }
     free(iovec64);
+    iovec_limit(iovec, iovec_count);
     return iovec;
 #else
     dword_t iovec_size = sizeof(struct iovec_) * iovec_count;
@@ -428,6 +486,7 @@ static struct iovec_ *read_iovec(addr_t iovec_addr, unsigned iovec_count) {
         free(iovec);
         return ERR_PTR(_EFAULT);
     }
+    iovec_limit(iovec, iovec_count);
     return iovec;
 #endif
 }
@@ -513,7 +572,7 @@ error:
 }
 
 dword_t sys__llseek(fd_t f, dword_t off_high, dword_t off_low, addr_t res_addr, dword_t whence) {
-    struct fd *fd = f_get_io(f);
+    FD_HELD fd = f_get_io_retained(f);
     if (fd == NULL)
         return _EBADF;
     if (!fd->ops->lseek)
@@ -532,7 +591,7 @@ dword_t sys__llseek(fd_t f, dword_t off_high, dword_t off_low, addr_t res_addr, 
 }
 
 dword_t sys_lseek(fd_t f, dword_t off, dword_t whence) {
-    struct fd *fd = f_get_io(f);
+    FD_HELD fd = f_get_io_retained(f);
     if (fd == NULL)
         return _EBADF;
     if (!fd->ops->lseek)
@@ -548,7 +607,7 @@ dword_t sys_lseek(fd_t f, dword_t off, dword_t whence) {
 // 64-bit lseek for ARM64
 // Returns the new file position directly (not via pointer like _llseek)
 qword_t sys_lseek64(fd_t f, sqword_t off, dword_t whence) {
-    struct fd *fd = f_get_io(f);
+    FD_HELD fd = f_get_io_retained(f);
     if (fd == NULL)
         return _EBADF;
     if (!fd->ops->lseek)
@@ -563,10 +622,11 @@ qword_t sys_lseek64(fd_t f, sqword_t off, dword_t whence) {
 
 dword_t sys_pread(fd_t f, addr_t buf_addr, dword_t size, off_t_ off) {
     STRACE("pread(%d, 0x%x, %d, %d)", f, buf_addr, size, off);
-    struct fd *fd = f_get_io(f);
+    FD_HELD fd = f_get_io_retained(f);
     if (fd == NULL)
         return _EBADF;
-    char *buf = io_buf_get(size+1);
+    size = rw_count(buf_addr, size);
+    char *buf = io_buf_get((size_t) size + 1);
     if (buf == NULL)
         return _ENOMEM;
     lock(&fd->lock);
@@ -606,14 +666,17 @@ out:
 
 dword_t sys_pwrite(fd_t f, addr_t buf_addr, dword_t size, off_t_ off) {
     STRACE("pwrite(%d, 0x%x, %d, %d)", f, buf_addr, size, off);
-    struct fd *fd = f_get_io(f);
+    FD_HELD fd = f_get_io_retained(f);
     if (fd == NULL)
         return _EBADF;
-    char *buf = io_buf_get(size+1);
+    size = rw_count(buf_addr, size);
+    char *buf = io_buf_get((size_t) size + 1);
     if (buf == NULL)
         return _ENOMEM;
-    if (user_read(buf_addr, buf, size))
+    if (user_read(buf_addr, buf, size)) {
+        io_buf_put(buf);
         return _EFAULT;
+    }
     lock(&fd->lock);
     ssize_t res;
     if (fd->ops->pwrite) {
@@ -662,7 +725,7 @@ dword_t sys_preadv(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
                    addr_t pos_l, dword_t pos_h) {
     off_t_ off = pos_from_hilo(pos_l, pos_h);
     STRACE("preadv(%d, %#x, %d, %lld)", fd_no, iovec_addr, iovec_count, (long long)off);
-    struct fd *fd = f_get_io(fd_no);
+    FD_HELD fd = f_get_io_retained(fd_no);
     if (fd == NULL)
         return _EBADF;
     struct iovec_ *iovec = read_iovec(iovec_addr, iovec_count);
@@ -716,7 +779,7 @@ dword_t sys_pwritev(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
                     addr_t pos_l, dword_t pos_h) {
     off_t_ off = pos_from_hilo(pos_l, pos_h);
     STRACE("pwritev(%d, %#x, %d, %lld)", fd_no, iovec_addr, iovec_count, (long long)off);
-    struct fd *fd = f_get_io(fd_no);
+    FD_HELD fd = f_get_io_retained(fd_no);
     if (fd == NULL)
         return _EBADF;
     struct iovec_ *iovec = read_iovec(iovec_addr, iovec_count);
@@ -783,7 +846,7 @@ dword_t sys_preadv2(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
     if (flags & RWF_NOWAIT_) {
         // Don't block: if no data is ready right now, fail with EAGAIN the
         // way Linux does for a NOWAIT read that would sleep.
-        struct fd *fd = f_get_io(fd_no);
+        FD_HELD fd = f_get_io_retained(fd_no);
         if (fd == NULL)
             return _EBADF;
         if (fd->ops->poll && !(fd->ops->poll(fd) & POLL_READ))
@@ -843,7 +906,7 @@ static int set_nonblock(struct fd *fd, addr_t nb_addr) {
 
 dword_t sys_ioctl(fd_t f, dword_t cmd, addr_t arg) {
     STRACE("ioctl(%d, 0x%x, 0x%llx)", f, cmd, (unsigned long long)arg);
-    struct fd *fd = f_get_io(f);
+    FD_HELD fd = f_get_io_retained(f);
     if (fd == NULL)
         return _EBADF;
 
@@ -875,12 +938,14 @@ dword_t sys_ioctl(fd_t f, dword_t cmd, addr_t arg) {
 dword_t sys_getcwd(addr_t buf_addr, dword_t size) {
     STRACE("getcwd(%#x, %#x)", buf_addr, size);
     lock(&current->fs->lock);
-    struct fd *wd = current->fs->pwd;
+    struct fd *wd = fd_retain(current->fs->pwd);
+    unlock(&current->fs->lock);
     char pwd[MAX_PATH + 1];
     int err = generic_getpath(wd, pwd);
-    unlock(&current->fs->lock);
+    fd_close(wd);
     if (err < 0)
         return err;
+    path_from_root(pwd);
 
     if (strlen(pwd) + 1 > size)
         return _ERANGE;
@@ -902,17 +967,21 @@ static struct fd *open_dir(const char *path) {
     int err = generic_statat(AT_PWD, path, &stat, true);
     if (err < 0)
         return ERR_PTR(err);
-    if (!(stat.mode & S_IFDIR))
+    if (!S_ISDIR(stat.mode))
         return ERR_PTR(_ENOTDIR);
-
-    return generic_open(path, O_RDONLY_, 0);
+    // to go there, not to list it
+    err = access_check(&stat, AC_X);
+    if (err < 0)
+        return ERR_PTR(err);
+    return generic_open(path, O_PATH_ | O_DIRECTORY_, 0);
 }
 
 void fs_chdir(struct fs_info *fs, struct fd *fd) {
     lock(&fs->lock);
-    fd_close(fs->pwd);
+    struct fd *old = fs->pwd;
     fs->pwd = fd;
     unlock(&fs->lock);
+    fd_close(old);
 }
 
 dword_t sys_chdir(addr_t path_addr) {
@@ -928,12 +997,26 @@ dword_t sys_chdir(addr_t path_addr) {
     return 0;
 }
 
+static int may_enter(struct fd *dir) {
+    struct statbuf stat;
+    if (dir->mount == NULL || dir->mount->fs->fstat(dir, &stat) < 0 || !S_ISDIR(stat.mode))
+        return _ENOTDIR;
+    return access_check(&stat, AC_X);
+}
+
 dword_t sys_fchdir(fd_t f) {
     STRACE("fchdir(%d)", f);
-    struct fd *dir = f_get(f);
+    FD_HELD dir = f_get_retained(f);
     if (dir == NULL)
         return _EBADF;
+    if (!S_ISDIR(dir->type))
+        return _ENOTDIR;
     dir->refcount++;
+    int err = may_enter(dir);
+    if (err < 0) {
+        fd_close(dir);
+        return err;
+    }
     fs_chdir(current->fs, dir);
     return 0;
 }
@@ -947,10 +1030,16 @@ dword_t sys_chroot(addr_t path_addr) {
     struct fd *dir = open_dir(path);
     if (IS_ERR(dir))
         return PTR_ERR(dir);
+    if (!is_root_here()) {
+        fd_close(dir);
+        return _EPERM;
+    }
     lock(&current->fs->lock);
-    fd_close(current->fs->root);
+    struct fd *old = current->fs->root;
     current->fs->root = dir;
+    current->fs->chrooted = true;
     unlock(&current->fs->lock);
+    fd_close(old);
     return 0;
 }
 
@@ -1052,14 +1141,14 @@ dword_t sys_statfs64(addr_t path_addr, dword_t buf_size, addr_t buf_addr) {
 }
 
 dword_t sys_fstatfs(fd_t f, addr_t buf_addr) {
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     return statfs_mount(fd->mount, buf_addr);
 }
 
 dword_t sys_fstatfs64(fd_t f, addr_t buf_addr) {
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     return statfs64_mount(fd->mount, buf_addr);
@@ -1108,7 +1197,7 @@ dword_t sys_statfs_arm64(addr_t path_addr, addr_t buf_addr) {
 
 dword_t sys_fstatfs_arm64(fd_t f, addr_t buf_addr) {
     STRACE("fstatfs(%d, %#llx)", f, (unsigned long long)buf_addr);
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     return statfs_arm64_mount(fd->mount, buf_addr);
@@ -1116,9 +1205,13 @@ dword_t sys_fstatfs_arm64(fd_t f, addr_t buf_addr) {
 #endif
 
 dword_t sys_flock(fd_t f, dword_t operation) {
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
+    // shared, exclusive or none, each with or without waiting; not two, nor nothing
+    dword_t which = operation & ~4;
+    if (which != 1 && which != 2 && which != 8)
+        return _EINVAL;
     // TODO: POSIX doesn't allow flock to fail in this way. The check is here
     // because a segfault is worse.
     if (fd->mount->fs->flock == NULL)
@@ -1137,7 +1230,7 @@ static dword_t sys_utime_common(fd_t at_f, addr_t path_addr, struct timespec ati
     STRACE("utimensat(%d, %s, {{%lld, %lld}, {%lld, %lld}}, %d)", at_f, path,
             (long long)atime.tv_sec, (long long)atime.tv_nsec,
             (long long)mtime.tv_sec, (long long)mtime.tv_nsec, flags);
-    struct fd *at = at_fd(at_f, path_addr != 0 ? path : NULL);
+    FD_HELD at = at_fd(at_f, path_addr != 0 ? path : NULL);
     if (at == NULL)
         return _EBADF;
 
@@ -1171,7 +1264,7 @@ dword_t sys_utimensat(fd_t at_f, addr_t path_addr, addr_t times_addr, dword_t fl
     struct timespec atime;
     struct timespec mtime;
     if (times_addr == 0) {
-        atime = mtime = timespec_now(CLOCK_REALTIME);
+        atime = mtime = (struct timespec) {.tv_nsec = UTIME_NOW};
     } else {
         struct timespec_ times[2];
         if (user_get(times_addr, times))
@@ -1191,7 +1284,7 @@ dword_t sys_utimes(addr_t path_addr, addr_t times_addr) {
     struct timespec atime;
     struct timespec mtime;
     if (times_addr == 0) {
-        atime = mtime = timespec_now(CLOCK_REALTIME);
+        atime = mtime = (struct timespec) {.tv_nsec = UTIME_NOW};
     } else {
         struct timeval_ times[2];
         if (user_get(times_addr, times))
@@ -1223,9 +1316,23 @@ dword_t sys_utime(addr_t path_addr, addr_t times_addr) {
 }
 
 static int generic_fsetattr(struct fd *fd, struct attr attr) {
+    if (attr.type != attr_size && vfsmount_readonly(fd->place))
+        return _EROFS;
     if (fd->mount->fs->fsetattr == NULL)
         return _EPERM;
-    int err = fd->mount->fs->fsetattr(fd, attr);
+    int err = 0;
+    // (cutting it takes a descriptor that writes, which its callers look at)
+    if (attr.type != attr_size && fs_checks_owners(fd->mount)) {
+        struct statbuf stat;
+        err = fd->mount->fs->fstat(fd, &stat);
+        if (err >= 0)
+            err = attr_check(&stat, attr);
+        if (err < 0)
+            return err;
+        if (attr.type == attr_mode && !in_group(stat.gid) && !root_over(&stat))
+            attr.mode &= ~S_ISGID;
+    }
+    err = fd->mount->fs->fsetattr(fd, attr);
     if (err >= 0 && inotify_active())
         inotify_fd_event(fd, attr.type == attr_size ? IN_MODIFY_ : IN_ATTRIB_);
     // as generic_setattrat: what path walks know of a directory
@@ -1236,7 +1343,7 @@ static int generic_fsetattr(struct fd *fd, struct attr attr) {
 
 dword_t sys_fchmod(fd_t f, dword_t mode) {
     STRACE("fchmod(%d, %o)", f, mode);
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     mode &= ~S_IFMT;
@@ -1248,7 +1355,7 @@ dword_t sys_fchmodat(fd_t at_f, addr_t path_addr, dword_t mode) {
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
     STRACE("fchmodat(%d, \"%s\", %o)", at_f, path, mode);
-    struct fd *at = at_fd(at_f, path);
+    FD_HELD at = at_fd(at_f, path);
     if (at == NULL)
         return _EBADF;
     mode &= ~S_IFMT;
@@ -1270,7 +1377,7 @@ dword_t sys_fchmodat2(fd_t at_f, addr_t path_addr, dword_t mode, dword_t flags) 
         return sys_fchmodat(at_f, path_addr, mode);
     empty_path_is_fd(path, flags);
     STRACE("fchmodat2(%d, \"%s\", %o, %#x)", at_f, path, mode, flags);
-    struct fd *at = at_fd(at_f, path);
+    FD_HELD at = at_fd(at_f, path);
     if (at == NULL)
         return _EBADF;
     struct statbuf stat;
@@ -1287,9 +1394,29 @@ dword_t sys_chmod(addr_t path_addr, dword_t mode) {
     return sys_fchmodat(AT_FDCWD_, path_addr, mode);
 }
 
+// A program that changes hands is no longer one that runs as its owner.
+static bool loses_setid(struct statbuf *stat) {
+    return S_ISREG(stat->mode) && (stat->mode & S_ISUID || (stat->mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP));
+}
+static mode_t_ without_setid(mode_t_ mode) {
+    return mode & 07777 & ~(S_ISUID | (mode & S_IXGRP ? S_ISGID : 0));
+}
+
+// A guest's numbers to the kernel's, -1 (leave it) as it is.
+static bool owners_from(uid_t_ *owner, uid_t_ *group) {
+    uid_t_ from[] = {uid_from(*owner), gid_from(*group)};
+    if ((*owner != (uid_t_) -1 && from[0] == (uid_t_) -1) || (*group != (uid_t_) -1 && from[1] == (uid_t_) -1))
+        return false;
+    *owner = from[0];
+    *group = from[1];
+    return true;
+}
+
 dword_t sys_fchown32(fd_t f, uid_t_ owner, uid_t_ group) {
     STRACE("fchown(%d, %d, %d)", f, owner, group);
-    struct fd *fd = f_get(f);
+    if (!owners_from(&owner, &group))
+        return _EINVAL;
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     // realfs can't change ownership on host, silently succeed
@@ -1306,6 +1433,9 @@ dword_t sys_fchown32(fd_t f, uid_t_ owner, uid_t_ group) {
         if (err < 0)
             return err;
     }
+    struct statbuf stat;
+    if (fd->mount->fs->fstat(fd, &stat) >= 0 && loses_setid(&stat) && fd->mount->fs->fsetattr != NULL)
+        return fd->mount->fs->fsetattr(fd, make_attr(mode, without_setid(stat.mode)));
     return 0;
 }
 
@@ -1320,7 +1450,9 @@ dword_t sys_fchownat(fd_t at_f, addr_t path_addr, dword_t owner, dword_t group, 
     if (flags & AT_EMPTY_PATH_ && path[0] == '\0' && at_f != AT_FDCWD_)
         return sys_fchown32(at_f, owner, group);
     empty_path_is_fd(path, flags);
-    struct fd *at = at_fd(at_f, path);
+    if (!owners_from(&owner, &group))
+        return _EINVAL;
+    FD_HELD at = at_fd(at_f, path);
     if (at == NULL)
         return _EBADF;
     // realfs can't change ownership on host, silently succeed
@@ -1343,6 +1475,9 @@ dword_t sys_fchownat(fd_t at_f, addr_t path_addr, dword_t owner, dword_t group, 
         if (err < 0)
             return err;
     }
+    struct statbuf stat;
+    if (generic_statat(at, path, &stat, follow_links) >= 0 && loses_setid(&stat))
+        return generic_setattrat(at, path, make_attr(mode, without_setid(stat.mode)), follow_links);
     return 0;
 }
 
@@ -1366,14 +1501,14 @@ dword_t sys_truncate64(addr_t path_addr, off_t_ size) {
 
 dword_t sys_ftruncate64(fd_t f, off_t_ size) {
     STRACE("ftruncate64(%d, %lld [0x%llx])", f, (long long)size, (unsigned long long)size);
-    struct fd *fd = f_get_io(f);
+    FD_HELD fd = f_get_io_retained(f);
     if (fd == NULL)
         return _EBADF;
     return generic_fsetattr(fd, make_attr(size, size));
 }
 
 dword_t sys_fallocate(fd_t f, dword_t UNUSED(mode), off_t_ offset, off_t_ len) {
-    struct fd *fd = f_get_io(f);
+    FD_HELD fd = f_get_io_retained(f);
     if (fd == NULL)
         return _EBADF;
     struct statbuf statbuf;
@@ -1396,7 +1531,7 @@ dword_t sys_truncate64(addr_t path_addr, dword_t size_low, dword_t size_high) {
 
 dword_t sys_ftruncate64(fd_t f, dword_t size_low, dword_t size_high) {
     off_t_ size = ((qword_t) size_high << 32) | size_low;
-    struct fd *fd = f_get_io(f);
+    FD_HELD fd = f_get_io_retained(f);
     if (fd == NULL)
         return _EBADF;
     return generic_fsetattr(fd, make_attr(size, size));
@@ -1405,7 +1540,7 @@ dword_t sys_ftruncate64(fd_t f, dword_t size_low, dword_t size_high) {
 dword_t sys_fallocate(fd_t f, dword_t UNUSED(mode), dword_t offset_low, dword_t offset_high, dword_t len_low, dword_t len_high) {
     off_t_ offset = ((qword_t) offset_high << 32) | offset_low;
     off_t_ len = ((qword_t) len_high << 32) | len_low;
-    struct fd *fd = f_get_io(f);
+    FD_HELD fd = f_get_io_retained(f);
     if (fd == NULL)
         return _EBADF;
     struct statbuf statbuf;
@@ -1423,7 +1558,7 @@ dword_t sys_mkdirat(fd_t at_f, addr_t path_addr, mode_t_ mode) {
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
     STRACE("mkdirat(%d, %s, 0%o)", at_f, path, mode);
-    struct fd *at = at_fd(at_f, path);
+    FD_HELD at = at_fd(at_f, path);
     if (at == NULL)
         return _EBADF;
     apply_umask(&mode);
@@ -1444,7 +1579,7 @@ dword_t sys_rmdir(addr_t path_addr) {
 }
 
 dword_t sys_fsync(fd_t f) {
-    struct fd *fd = f_get_io(f);
+    FD_HELD fd = f_get_io_retained(f);
     if (fd == NULL)
         return _EBADF;
     int err = 0;
@@ -1527,10 +1662,10 @@ dword_t sys_sendfile(fd_t out_fd, fd_t in_fd, addr_t offset_addr, addr_t count) 
 }
 dword_t sys_sendfile64(fd_t out_fd, fd_t in_fd, addr_t offset_addr, addr_t count) {
     STRACE("sendfile64(%d, %d, 0x%x, %lld)", out_fd, in_fd, offset_addr, (long long) count);
-    struct fd *in = f_get_io(in_fd);
+    FD_HELD in = f_get_io_retained(in_fd);
     if (in == NULL)
         return _EBADF;
-    struct fd *out = f_get_io(out_fd);
+    FD_HELD out = f_get_io_retained(out_fd);
     if (out == NULL)
         return _EBADF;
     if (!S_ISREG(in->type) && !S_ISBLK(in->type))
@@ -1556,8 +1691,8 @@ static bool fd_is_pipe(struct fd *fd) {
 }
 dword_t sys_splice(fd_t in_fd, addr_t in_off_addr, fd_t out_fd, addr_t out_off_addr, addr_t count, dword_t flags) {
     STRACE("splice(%d, 0x%x, %d, 0x%x, %lld, %d)", in_fd, in_off_addr, out_fd, out_off_addr, (long long) count, flags);
-    struct fd *in = f_get_io(in_fd);
-    struct fd *out = f_get_io(out_fd);
+    FD_HELD in = f_get_io_retained(in_fd);
+    FD_HELD out = f_get_io_retained(out_fd);
     if (in == NULL || out == NULL)
         return _EBADF;
     bool from_pipe = fd_is_pipe(in), to_pipe = fd_is_pipe(out);
@@ -1591,8 +1726,8 @@ dword_t sys_copy_file_range(fd_t in_fd, addr_t in_off_addr, fd_t out_fd,
     STRACE("copy_file_range(%d, 0x%x, %d, 0x%x, %lld, %d)", in_fd, in_off_addr, out_fd, out_off_addr, (long long) len, flags);
     if (flags != 0)
         return _EINVAL;
-    struct fd *in = f_get_io(in_fd);
-    struct fd *out = f_get_io(out_fd);
+    FD_HELD in = f_get_io_retained(in_fd);
+    FD_HELD out = f_get_io_retained(out_fd);
     if (in == NULL || out == NULL)
         return _EBADF;
     if (S_ISDIR(in->type) || S_ISDIR(out->type))
@@ -1630,7 +1765,7 @@ struct xattr_target {
     char path[MAX_PATH];
     struct fd *fd;
     bool release_mount;
-    bool close_fd;
+    bool close_fd, readonly;
     struct statbuf stat;
 };
 
@@ -1648,7 +1783,7 @@ static int xattr_target_path(addr_t path_addr, bool follow, struct xattr_target 
     int err = path_normalize(AT_PWD, raw, t->path, follow ? N_SYMLINK_FOLLOW : N_SYMLINK_NOFOLLOW);
     bool in_proc = false;
     if (err >= 0) {
-        t->mount = find_mount_and_trim_path(t->path);
+        t->mount = find_mount_to_write(t->path, &t->readonly);
         t->release_mount = true;
         in_proc = t->mount->fs == &procfs;
         err = t->mount->fs->stat(t->mount, t->path, &t->stat);
@@ -1672,14 +1807,21 @@ static int xattr_target_path(addr_t path_addr, bool follow, struct xattr_target 
 }
 
 static int xattr_target_fd(fd_t f, struct xattr_target *t) {
-    struct fd *fd = f_get(f);
+    struct fd *fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
-    if (fd->mount == NULL || fd->mount->fs->fstat == NULL)
+    if (fd->mount == NULL || fd->mount->fs->fstat == NULL) {
+        fd_close(fd);
         return _ENOTSUP;
+    }
     t->fd = fd;
+    t->close_fd = true;
     t->mount = fd->mount;
-    return fd->mount->fs->fstat(fd, &t->stat);
+    t->readonly = vfsmount_readonly(fd->place);
+    int err = fd->mount->fs->fstat(fd, &t->stat);
+    if (err < 0)
+        xattr_target_release(t);
+    return err;
 }
 
 #define XATTR_ACL_ACCESS "system.posix_acl_access"
@@ -1713,23 +1855,14 @@ static int xattr_read_name(addr_t name_addr, char *name, enum xattr_ns *ns) {
     return _ENOTSUP;
 }
 
-static bool xattr_in_group(uid_t_ gid) {
-    if (current->egid == gid)
-        return true;
-    for (unsigned i = 0; i < current->ngroups; i++)
-        if (current->groups[i] == gid)
-            return true;
-    return false;
-}
-
 // want: 4 read, 2 write, as in the mode bits.
 static bool xattr_may(const struct statbuf *st, unsigned want) {
-    if (superuser())
+    if (root_over(st))
         return true;
     unsigned bits = st->mode;
     if (current->euid == st->uid)
         bits >>= 6;
-    else if (xattr_in_group(st->gid))
+    else if (in_group(st->gid))
         bits >>= 3;
     return (bits & want) == want;
 }
@@ -1737,7 +1870,7 @@ static bool xattr_may(const struct statbuf *st, unsigned want) {
 // Linux's xattr_permission. Reading a name the file cannot carry is ENODATA,
 // writing it EPERM.
 static int xattr_permission(const struct xattr_target *t, enum xattr_ns ns, const char *name, bool write) {
-    if (write && (t->mount->flags & MS_READONLY_))
+    if (write && t->readonly)
         return _EROFS;
     switch (ns) {
         case XATTR_NS_TRUSTED:
@@ -1753,11 +1886,11 @@ static int xattr_permission(const struct xattr_target *t, enum xattr_ns ns, cons
         case XATTR_NS_ACL:
             if (strcmp(name, XATTR_ACL_DEFAULT) == 0 && !S_ISDIR(t->stat.mode))
                 return write ? _EACCES : _ENODATA;
-            if (write && !superuser() && current->euid != t->stat.uid)
+            if (write && !root_over(&t->stat) && current->euid != t->stat.uid)
                 return _EPERM;
             return 0;
         case XATTR_NS_SECURITY:
-            if (write && !superuser() && current->euid != t->stat.uid)
+            if (write && !root_over(&t->stat) && current->euid != t->stat.uid)
                 return _EPERM;
             return 0;
     }
@@ -1939,7 +2072,9 @@ static dword_t xattr_remove(struct xattr_target *t, addr_t name_addr) {
     int err = xattr_target_fd(f, &t); \
     if (err < 0) \
         return err; \
-    return call
+    dword_t res = call; \
+    xattr_target_release(&t); \
+    return res
 
 dword_t sys_setxattr(addr_t path_addr, addr_t name_addr, addr_t value_addr, dword_t size, dword_t flags) {
     STRACE("setxattr(0x%x, 0x%x, 0x%x, %u, %u)", path_addr, name_addr, value_addr, size, flags);
@@ -1998,7 +2133,7 @@ dword_t sys_fadvise64(fd_t f, uint64_t offset, uint64_t len, dword_t advice) {
     STRACE("fadvise64(%d, %llu, %llu, %d)", f, offset, len, advice);
 
     // Validate file descriptor
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
 
@@ -2018,7 +2153,7 @@ dword_t sys_fadvise64(fd_t f, dword_t offset_low, dword_t offset_high,
 
     STRACE("fadvise64(%d, %llu, %llu, %d)", f, offset, len, advice);
 
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
 

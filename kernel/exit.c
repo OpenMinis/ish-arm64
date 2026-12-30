@@ -8,9 +8,11 @@
 #if __APPLE__
 #include <malloc/malloc.h>
 #endif
+#include "fs/vsock.h"
 #include "fs/path.h"
 #include "util/timer.h"
 #include "kernel/calls.h"
+#include "kernel/ns.h"
 #include "kernel/diag.h"
 #include "kernel/pmu.h"
 #include "kernel/sctimes.h"
@@ -21,6 +23,8 @@
 #include "kernel/hvf.h"
 #include "fs/fd.h"
 #include "fs/tty.h"
+#include "kernel/cgroup.h"
+#include "platform/platform.h"
 #ifdef ISH_JIT
 #include "asbestos/guest-arm64/jit.h"
 #endif
@@ -46,6 +50,11 @@ static bool exit_tgroup(struct task *task) {
         // firing into this group after it is freed - left for a later fix);
         // count them, and mark their slots gone so such a fire is recorded.
         ish_diag_timer_leak(group);
+
+        // What a session leader left in front of its terminal gets SIGHUP, and
+        // the terminal is free for another session.
+        if (group->sid == group->leader->pid)
+            tty_leader_exits(group);
 
         // The group will be removed from its group and session by reap_if_zombie,
         // because fish tries to set the pgid to that of an exited but not reaped
@@ -75,7 +84,7 @@ static struct task *find_new_parent(struct task *task) {
         if (!new_parent->exiting)
             return new_parent;
     }
-    return pid_get_task(1);
+    return pid_ns_init_of(task);
 }
 
 static void waitid_decode_status(struct siginfo_ *info);
@@ -90,15 +99,19 @@ void task_release_files(struct task *task) {
     lock(&task->general_lock);
     struct fdtable *files = task->files;
     struct fs_info *fs = task->fs;
+    struct nsproxy *ns = task->nsproxy;
     bool orphaned = task->files_orphaned;
     task->files = NULL;
     task->fs = NULL;
+    task->nsproxy = NULL;
     task->files_orphaned = false;
     unlock(&task->general_lock);
     if (files != NULL)
         (orphaned ? fdtable_release_orphan : fdtable_release)(files);
     if (fs != NULL)
         fs_info_release(fs);
+    if (ns != NULL)
+        nsproxy_release(ns);
 }
 
 noreturn void do_exit(int status) {
@@ -131,7 +144,9 @@ noreturn void do_exit(int status) {
     // the group leader has finished exiting and the group struct may be
     // freed. Don't touch any shared state — just kill the host thread.
     if (current->exiting) {
-        current = NULL;
+        // The mm it was left with is given back in task_run_tlb_cleanup.
+        if (!current->mm_release_deferred)
+            current = NULL;
         pthread_exit(NULL);
     }
     // [T-ish-exit-valve-progress] From here on this thread is leaving; tell
@@ -185,6 +200,11 @@ noreturn void do_exit(int status) {
         current->mm = NULL;
         current->mem = NULL;
         unlock(&current->general_lock);
+#ifdef GUEST_64BIT
+        // Not with the TLB, after the parent was told: what is mapped would be
+        // in use until then (umount after waitpid: EBUSY).
+        tlb_leave();
+#endif
         mm_release_from(mm, "do_exit");
         // [T-ish-mm-leak-refcount-handoff] We just released it, so the pthread
         // cleanup handler must NOT release again.
@@ -223,6 +243,7 @@ noreturn void do_exit(int status) {
     rusage_add(&current->group->rusage, &rusage);
     struct rusage_ group_rusage = current->group->rusage;
     unlock(&current->group->lock);
+    cgroup_exit(current);
     // release the sighand (may already be NULL if another thread in the group
     // exited concurrently and released it, e.g. after safety-valve SIGUSR1)
     // [FIX-261120-04] A sender without pids_lock (a timer thread) may be
@@ -247,6 +268,10 @@ noreturn void do_exit(int status) {
     if (exit_sighand != NULL)
         sighand_release(exit_sighand);
     struct task *leader = current->group->leader;
+
+    // The last thread of a namespace's first process: all others end now.
+    if (list_size(&current->group->threads) == 1 && pid_ns_is_init(current))
+        pid_ns_end();
 
     // reparent children
     struct task *new_parent = find_new_parent(current);
@@ -303,8 +328,10 @@ noreturn void do_exit(int status) {
                 send_signal(parent, leader->exit_signal, info);
         }
 
+        // The process exited, whichever of its threads left last: report it
+        // by its leader, as wait() does. pids_lock keeps the leader unreaped.
         if (exit_hook != NULL)
-            exit_hook(current, status);
+            exit_hook(leader, status);
     skip_zombie_notify: ;
     }
 
@@ -437,7 +464,8 @@ noreturn void do_exit_group(int status) {
 #endif
     // Leaked thread woke up after group already exited — bail silently.
     if (current->exiting) {
-        current = NULL;
+        if (!current->mm_release_deferred)
+            current = NULL;
         pthread_exit(NULL);
     }
     struct tgroup *group = current->group;
@@ -572,7 +600,7 @@ noreturn void do_exit_group(int status) {
                         hvf_kick(task);
 #endif
                         if (task->thread)
-                            pthread_kill(task->thread, SIGUSR1);
+                            pthread_kill(task->thread, platform_interrupt_signal());
                     }
                 }
                 unlock(&group->lock);
@@ -746,11 +774,9 @@ static void halt_system(int status) {
 
     // unmount all filesystems
     lock(&mounts_lock);
-    struct mount *mount, *tmp;
-    list_for_each_entry_safe(&mounts, mount, tmp, mounts) {
-        mount_remove(mount);
-    }
+    umount_all();
     unlock(&mounts_lock);
+    vsock_forget(NULL);
 #ifdef _WIN32
     px_boot_mark("unmounted");
 #endif
@@ -820,14 +846,10 @@ dword_t sys_exit_group(dword_t status) {
     do_exit_group(status << 8);
 }
 
-#define WNOHANG_ (1 << 0)
 #define WUNTRACED_ (1 << 1)
-#define WEXITED_ (1 << 2)
 #define WCONTINUED_ (1 << 3)
 #define WNOWAIT_ (1 << 24)
-#define __WALL_ (1 << 30)
 
-#define P_ALL_ 0
 #define P_PID_ 1
 #define P_PGID_ 2
 
@@ -870,6 +892,7 @@ static bool reap_if_zombie(struct task *task, struct siginfo_ *info_out, struct 
     cond_destroy(&task->group->child_exit);
     task_leave_session(task);
     list_remove(&task->group->pgroup);
+    const dword_t pgid = task->group->pgid, sid = task->group->sid;
     ish_diag_group_gone(task->group);   // [FEAT-261027-15]
     // [FIX-261114-33] Not freed here: see tgroup_retire. Read the pid before
     // task_destroy zeroes the task.
@@ -877,6 +900,8 @@ static bool reap_if_zombie(struct task *task, struct siginfo_ *info_out, struct 
     atomic_fetch_sub_explicit(&ish_live_guest_procs, 1, memory_order_relaxed);   // [T-ish-freeze-watch]
 
     task_destroy(task);
+    pid_check(pgid);
+    pid_check(sid);
     return true;
 }
 
@@ -913,6 +938,37 @@ static bool reap_if_needed(struct task *task, struct siginfo_ *info_out, struct 
     return false;
 }
 
+void pid_ns_end(void) {
+    struct pid_ns *ns = current->pid_ns;
+    ns->dead = true;
+    // Ten seconds at the most: a thread that is stuck in a call of the host's
+    // may be left behind (do_exit_group).
+    for (int round = 0; round < 200; round++) {
+        bool any = false;
+        for (pid_t_ nr = 1; nr <= MAX_PID; nr++) {
+            struct task *task = ns->ids[nr] != 0 ? pid_get_task_zombie(ns->ids[nr]) : NULL;
+            if (task == NULL || task->group == current->group || !task_is_leader(task))
+                continue;
+            if (task->zombie) {
+                if (task->parent != NULL && task->parent->group == current->group) {
+                    struct siginfo_ info;
+                    reap_if_zombie(task, &info, NULL, 0);
+                } else if (task->parent != NULL && task->parent->pid_ns != NULL && pid_ns_is_in(task->parent->pid_ns, ns)) {
+                    any = true;     // its parent ends, too, and leaves it to us
+                }
+                continue;
+            }
+            any = true;
+            if (round % 20 == 0)
+                send_process_signal_locked(task->group, SIGKILL_, SIGINFO_NIL);
+        }
+        if (!any)
+            break;
+        struct timespec wait = {0, 50 * 1000000};
+        wait_for_ignore_signals(&current->group->child_exit, &pids_lock, &wait);
+    }
+}
+
 int do_wait(int idtype, pid_t_ id, struct siginfo_ *info, struct rusage_ *rusage, int options) {
     if (idtype != P_ALL_ && idtype != P_PID_ && idtype != P_PGID_)
         return _EINVAL;
@@ -920,6 +976,12 @@ int do_wait(int idtype, pid_t_ id, struct siginfo_ *info, struct rusage_ *rusage
         return _EINVAL;
 
     lock(&pids_lock);
+    if (idtype == P_PGID_ && id == 0)
+        id = current->group->pgid;
+    else if (idtype != P_ALL_ && (id = pid_from(id)) == 0) {
+        unlock(&pids_lock);
+        return _ECHILD;
+    }
     int err;
     bool got_signal = false;
     // [T-ish-waitpid-backoff] Seconds to wait on the next fruitless expiry.
@@ -935,16 +997,16 @@ retry:
         struct task *parent;
         list_for_each_entry(&current->group->threads, parent, group_links) {
             struct task *task;
-            list_for_each_entry(&current->children, task, siblings) {
+            list_for_each_entry(&parent->children, task, siblings) {
                 if (!task_is_leader(task))
                     continue;
                 if (idtype == P_PGID_ && task->group->pgid != id)
                     continue;
                 no_children = false;
-                info->child.pid = task->pid;
+                info->child.pid = pid_nr(task->pid);
                 // Must be read before reap_if_needed: reaping runs
                 // task_destroy, which memsets the task struct.
-                info->child.uid = task->uid;
+                info->child.uid = uid_nr(task->uid);
                 if (reap_if_needed(task, info, rusage, options))
                     goto found_something;
             }
@@ -960,8 +1022,8 @@ retry:
         if (task == NULL || task->parent == NULL || task->parent->group != current->group)
             goto error;
         task = task->group->leader;
-        info->child.pid = id;
-        info->child.uid = task->uid;
+        info->child.pid = pid_nr(id);
+        info->child.uid = uid_nr(task->uid);
         if (reap_if_needed(task, info, rusage, options))
             goto found_something;
     }
@@ -1126,10 +1188,7 @@ dword_t sys_wait4(pid_t_ id, addr_t status_addr, dword_t options, addr_t rusage_
         idtype = P_ALL_;
     else {
         idtype = P_PGID_;
-        if (id == 0)
-            id = current->group->pgid;
-        else
-            id = -id;
+        id = -id;
     }
 
     struct siginfo_ info = {.child.pid = 0xbaba};

@@ -133,7 +133,7 @@ static void get_child_names(struct proc_entry *entry, unsigned long index) {
     }
 }
 
-static bool proc_ish_underlying_defaults_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+static bool proc_ish_underlying_defaults_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry) {
     get_child_names(entry, *index);
     if (entry->child_names == NULL || entry->child_names[*index] == NULL)
         return false;
@@ -143,7 +143,7 @@ static bool proc_ish_underlying_defaults_readdir(struct proc_entry *entry, unsig
     return true;
 }
 
-static bool proc_ish_defaults_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+static bool proc_ish_defaults_readdir(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry) {
     get_child_names(entry, *index);
     char *friendly_name;
     do {
@@ -277,19 +277,19 @@ static int proc_ish_show_diag(struct proc_entry *UNUSED(entry), struct proc_data
 
 struct proc_children proc_ish_children = PROC_CHILDREN({
     {"colors", .show = proc_ish_show_colors},
-    {".defaults", S_IFDIR, .readdir = proc_ish_underlying_defaults_readdir},
-    {"defaults", S_IFDIR, .readdir = proc_ish_defaults_readdir},
-    {"diag", .show = proc_ish_show_diag},
-    {"documents", .show = proc_ish_show_documents},
-    {"fakefs", .show = proc_ish_show_fakefs},
+    {".defaults", S_IFDIR, .readdir = proc_ish_underlying_defaults_readdir, .host = true},
+    {"defaults", S_IFDIR, .readdir = proc_ish_defaults_readdir, .host = true},
+    {"diag", .show = proc_ish_show_diag, .host = true},
+    {"documents", .show = proc_ish_show_documents, .host = true},
+    {"fakefs", .show = proc_ish_show_fakefs, .host = true},
 #if ISH_HVF
-    {"hvf", .show = proc_ish_show_hvf},
+    {"hvf", .show = proc_ish_show_hvf, .host = true},
 #endif
 #ifdef ISH_JIT
-    {"jit", .show = proc_ish_show_jit, .pwrite = proc_ish_write_jit},
+    {"jit", .show = proc_ish_show_jit, .pwrite = proc_ish_write_jit, .host = true},
 #endif
     {"node-prelude.js", .show = proc_ish_show_node_prelude},
-    {"poll_spin", .show = proc_ish_show_poll_spin, .pwrite = proc_ish_write_poll_spin},
+    {"poll_spin", .show = proc_ish_show_poll_spin, .pwrite = proc_ish_write_poll_spin, .host = true},
     {"version", .show = proc_ish_show_version},
-    {"xnet", .show = proc_ish_show_xnet},
+    {"xnet", .show = proc_ish_show_xnet, .host = true},
 });

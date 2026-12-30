@@ -53,8 +53,16 @@
 // latter. The effective limit lives in `anon_page_limit` below: the host
 // derives it from os_proc_available_memory() at kernel boot and installs it
 // via ish_set_anon_page_limit(), which clamps to at most this ceiling.
-// Builds whose host never calls the setter (tests, Linux) keep the ceiling.
+// Builds whose host never calls the setter keep the ceiling.
+//
+// Elsewhere no system kills the app for a fixed amount, and a page of the host's is as small as a guest's: there these pages
+// would be 512 MB, for everything that runs. The limit is half of the machine's memory then (become_first_process), which a
+// host can change, and this is only an upper bound.
+#ifdef __APPLE__
 #define ANON_MMAP_LIMIT_PAGES 131072
+#else
+#define ANON_MMAP_LIMIT_PAGES (1 << 28)
+#endif
 
 #if ANON_MMAP_LIMIT_PAGES > 0
 extern _Atomic long anon_page_count;
@@ -202,6 +210,10 @@ struct mm *mm_copy(struct mm *mm);
 void mm_retain(struct mm *mem);
 // Decrement the refcount, destroy everything in the space if 0
 void mm_release(struct mm *mem);
+// Address spaces nobody has anymore may be taken apart in the background. Before
+// saying what of theirs is still in use (a mount, a System V segment): waits for
+// those that were given up so far.
+void mm_wait_destroyed(void);
 // [T-ish-mm-diag] Tagged variant used by the three known release paths.
 void mm_release_from(struct mm *mem, const char *caller);
 

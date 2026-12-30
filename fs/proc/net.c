@@ -9,6 +9,7 @@
 #include "fs/proc.h"
 #include "fs/netlink.h"
 #include "fs/sock.h"
+#include "fs/netns.h"
 #include "kernel/task.h"
 
 // /proc/net/dev - one line per interface the host has, with the host's own
@@ -119,7 +120,7 @@ static void sys_net_if_getname(struct proc_entry *entry, char *buf) {
     strcpy(buf, sys_net_find(entry, &l) ? l.name : "?");
 }
 static struct proc_dir_entry sys_net_if = {NULL, S_IFDIR, .getname = sys_net_if_getname, .children = &sys_net_if_children};
-static bool sys_net_readdir(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
+static bool sys_net_readdir(struct proc_entry *UNUSED(entry), uint64_t *index, struct proc_entry *next_entry) {
     struct netlink_host_link *links;
     struct netlink_host_addr *addrs;
     size_t n_links, n_addrs;
@@ -132,7 +133,7 @@ static bool sys_net_readdir(struct proc_entry *UNUSED(entry), unsigned long *ind
     netlink_host_free(links, addrs);
     return more;
 }
-bool proc_readdir_none(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry);
+bool proc_readdir_none(struct proc_entry *entry, uint64_t *index, struct proc_entry *next_entry);
 struct proc_children sys_class_children = PROC_CHILDREN({
     // Empty classes: no block devices, batteries, fans or thermal zones to
     // show, but the directories exist, as psutil's sensors_* and glances expect.
@@ -141,6 +142,7 @@ struct proc_children sys_class_children = PROC_CHILDREN({
     {"net", S_IFDIR, .readdir = sys_net_readdir},
     {"power_supply", S_IFDIR, .readdir = proc_readdir_none},
     {"thermal", S_IFDIR, .readdir = proc_readdir_none},
+    {"video4linux", S_IFDIR, .readdir = sys_video_class_readdir},
 });
 
 // /proc/net/if_inet6 - the host's IPv6 addresses, in Linux's format:
@@ -253,7 +255,7 @@ static void net_sockets(net_sock_fn fn, void *arg) {
         lock(&files->lock);
         for (unsigned i = 0; i < files->size; i++) {
             struct fd *fd = files->files[i];
-            if (fd == NULL || fd->ops != &socket_fdops)
+            if (fd == NULL || fd->ops != &socket_fdops || (fd->socket.net != NULL && &fd->socket.net->ns != ns_current(NS_NET)))
                 continue;
             size_t k = 0;
             while (k < n_done && done[k] != fd)
@@ -277,7 +279,12 @@ static void net_sockets(net_sock_fn fn, void *arg) {
                 socklen_t len = sizeof(on);
                 if (getsockopt(fd->real_fd, SOL_SOCKET, SO_ACCEPTCONN, &on, &len) == 0 && on)
                     s.listening = true;
-                if (s.domain == AF_INET_ || s.domain == AF_INET6_) {
+                if (netns_apart(fd)) {
+                    netns_getsockname(fd, &s.local, &s.local_len);
+                    s.connected = netns_getpeername(fd, &s.remote, &s.remote_len) == 0;
+                    if (!s.connected)
+                        s.remote_len = 0;
+                } else if (s.domain == AF_INET_ || s.domain == AF_INET6_) {
                     s.local_len = sizeof(s.local);
                     if (getsockname(fd->real_fd, (struct sockaddr *) &s.local, &s.local_len) < 0)
                         s.local_len = 0;
@@ -535,7 +542,7 @@ struct proc_dir_entry proc_net_entries[] = {
 };
 #define PROC_NET_LEN (sizeof(proc_net_entries)/sizeof(proc_net_entries[0]))
 
-static bool proc_net_readdir(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
+static bool proc_net_readdir(struct proc_entry *UNUSED(entry), uint64_t *index, struct proc_entry *next_entry) {
     if (*index < PROC_NET_LEN) {
         *next_entry = (struct proc_entry) {&proc_net_entries[*index], *index, NULL, NULL, 0, 0};
         (*index)++;

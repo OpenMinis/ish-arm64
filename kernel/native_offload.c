@@ -39,6 +39,7 @@
 #include "kernel/fs.h"
 #include "fs/fd.h"
 #include "fs/fake-db.h"
+#include "util/hostfd.h"
 #ifdef ISH_INTERNAL
 #include "fs/fake.h"
 #else
@@ -482,7 +483,8 @@ static const char *get_guest_cwd(void) {
     if (!current->fs || !current->fs->pwd)
         return NULL;
     static char guest_cwd[MAX_PATH];
-    int err = current->fs->pwd->mount->fs->getpath(current->fs->pwd, guest_cwd);
+    FD_HELD pwd = fs_pwd(current->fs);
+    int err = pwd->mount->fs->getpath(pwd, guest_cwd);
     if (err < 0) return NULL;
     return guest_cwd;
 }
@@ -533,7 +535,8 @@ static char *get_host_cwd(void) {
     if (!current->fs || !current->fs->pwd)
         return NULL;
     char guest_cwd[MAX_PATH];
-    int err = current->fs->pwd->mount->fs->getpath(current->fs->pwd, guest_cwd);
+    FD_HELD pwd = fs_pwd(current->fs);
+    int err = pwd->mount->fs->getpath(pwd, guest_cwd);
     if (err < 0) return NULL;
 
     char *host_cwd = malloc(PATH_MAX);
@@ -644,6 +647,10 @@ static void apply_exec_semantics(const char *guest_file) {
     current->did_exec = true;
     current->undumpable = false;
     vfork_notify(current);
+    // The new program owns its descriptors: a table shared by CLONE_FILES is left
+    // to the tasks it was shared with, whose close-on-exec fds stay open. Out of
+    // memory for a copy, it goes on sharing.
+    fdtable_unshare();
     fdtable_do_cloexec(current->files);
 
     if (current->sighand) {
@@ -707,12 +714,12 @@ static int exec_handler(native_handler_func handler, const char *guest_file,
     if (guest_stdin && guest_stdin->real_fd >= 0)
         handler_stdin = guest_stdin->real_fd;
 
-    if (guest_stdout && pipe(stdout_pipe) == 0)
+    if (guest_stdout && host_pipe(stdout_pipe) == 0)
         handler_stdout = stdout_pipe[1];
     else
         stdout_pipe[0] = stdout_pipe[1] = -1;
 
-    if (guest_stderr && pipe(stderr_pipe) == 0)
+    if (guest_stderr && host_pipe(stderr_pipe) == 0)
         handler_stderr = stderr_pipe[1];
     else
         stderr_pipe[0] = stderr_pipe[1] = -1;
@@ -808,8 +815,8 @@ static int exec_posix_spawn(const char *native_path, const char *guest_file,
     int stdout_pipe[2] = {-1, -1}, stderr_pipe[2] = {-1, -1};
     int stdout_dest = stdout_fd, stderr_dest = stderr_fd;
 
-    if (stdout_fd >= 0 && pipe(stdout_pipe) == 0) {} else stdout_pipe[0] = stdout_pipe[1] = -1;
-    if (stderr_fd >= 0 && pipe(stderr_pipe) == 0) {} else stderr_pipe[0] = stderr_pipe[1] = -1;
+    if (stdout_fd >= 0 && host_pipe(stdout_pipe) == 0) {} else stdout_pipe[0] = stdout_pipe[1] = -1;
+    if (stderr_fd >= 0 && host_pipe(stderr_pipe) == 0) {} else stderr_pipe[0] = stderr_pipe[1] = -1;
 
     // posix_spawn setup
     posix_spawn_file_actions_t actions;

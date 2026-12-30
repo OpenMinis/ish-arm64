@@ -6,6 +6,9 @@
 #ifdef _WIN32
 #include <malloc.h>
 #endif
+#ifdef __ANDROID__
+#include <sys/mman.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
@@ -57,6 +60,7 @@ int stage_trace_on(void) { return 0; }
 void dump_stage_trace(void) { }
 
 __thread volatile addr_t jit_saved_pc;  // block start PC, read by signal handler
+extern __thread volatile uint64_t jit_last_host_fault;  // kernel/calls.c, set by the signal handler
 
 // PC dispatch trace: capture first N consecutive guest PCs hitting the
 // dispatch loop. Used for V8-realistic micro-bench harness. Set
@@ -578,16 +582,29 @@ struct block_chunk {
 };
 // Windows has no posix_memalign, and its aligned memory a free() of its own.
 static struct block_chunk *chunk_new(void) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PLATFORM_NT)
     return _aligned_malloc(BLOCK_CHUNK, BLOCK_CHUNK);
+#elif defined(__ANDROID__)
+    // What malloc returns has a tag in its top byte there, and the marks on
+    // links between blocks are bits 63 and 62 (fiber_ret_chain).
+    char *memory = mmap(NULL, 2 * BLOCK_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED)
+        return NULL;
+    size_t before = -(uintptr_t) memory & (BLOCK_CHUNK - 1);
+    if (before != 0)
+        munmap(memory, before);
+    munmap(memory + before + BLOCK_CHUNK, BLOCK_CHUNK - before);
+    return (struct block_chunk *) (memory + before);
 #else
     void *memory;
     return posix_memalign(&memory, BLOCK_CHUNK, BLOCK_CHUNK) == 0 ? memory : NULL;
 #endif
 }
 static void chunk_delete(struct block_chunk *chunk) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PLATFORM_NT)
     _aligned_free(chunk);
+#elif defined(__ANDROID__)
+    munmap(chunk, BLOCK_CHUNK);
 #else
     free(chunk);
 #endif
@@ -648,10 +665,42 @@ static inline unsigned arena_class(size_t size) {
     return BLOCK_FINE_CLASSES + (unsigned) ((size - BLOCK_FINE_MAX + (1 << BLOCK_COARSE_SHIFT) - 1) >> BLOCK_COARSE_SHIFT);
 }
 
+// Blocks with no chunk: throwaway ones, and those past the classes.
+#ifdef __ANDROID__   // without a tag, like chunk_new()'s
+struct lone_block {
+    size_t mapped;
+    char block[] __attribute__((aligned(16)));
+};
+static void *lone_alloc(size_t size) {
+    size += sizeof(struct lone_block);
+    struct lone_block *b = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (b == MAP_FAILED)
+        return NULL;
+    b->mapped = size;
+    return b->block;
+}
+static void lone_free(void *block) {
+    struct lone_block *b = container_of(block, struct lone_block, block);
+    munmap(b, b->mapped);
+}
+static void *lone_realloc(void *block, size_t old_size, size_t size) {
+    void *bigger = lone_alloc(size);
+    if (bigger != NULL) {
+        memcpy(bigger, block, old_size);
+        lone_free(block);
+    }
+    return bigger;
+}
+#else
+static void *lone_alloc(size_t size) { return malloc(size); }
+static void lone_free(void *block) { free(block); }
+static void *lone_realloc(void *block, size_t UNUSED(old_size), size_t size) { return realloc(block, size); }
+#endif
+
 struct fiber_block *fiber_block_alloc(struct asbestos *asbestos, size_t size) {
     struct fiber_block *block;
     if (asbestos == NULL || size > BLOCK_CLASS_MAX) {
-        block = malloc(size);
+        block = lone_alloc(size);
         if (block == NULL)
             return NULL;
         block->home_class = 0;
@@ -667,7 +716,7 @@ struct fiber_block *fiber_block_alloc(struct asbestos *asbestos, size_t size) {
 
 void fiber_block_release(struct fiber_block *block) {
     if (block->home_class == 0)
-        free(block);
+        lone_free(block);
     else
         arena_give(block, block->home_class);
 }
@@ -721,7 +770,7 @@ void asbestos_mem_drop(void *p) {
 
 struct fiber_block *fiber_block_realloc(struct fiber_block *block, size_t old_size, size_t new_size) {
     if (block->home_class == 0) {
-        struct fiber_block *bigger = realloc(block, new_size);
+        struct fiber_block *bigger = lone_realloc(block, old_size, new_size);
         if (bigger != NULL)
             bigger->home_class = 0;
         return bigger;
@@ -1747,6 +1796,9 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 atomic_fetch_add_explicit(&s_dispatch_iterations, 1, memory_order_relaxed);
         }
 
+#ifdef GUEST_ARM64
+        frame->fault_stream = 0;    // no C is called yet (save_c)
+#endif
         jit_frame = frame;
         in_jit = 1;
 #ifdef ISH_JIT
@@ -1755,7 +1807,20 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         jit_poll_ready(&frame->cpu);
 #endif
 #endif
+#if defined(ISH_JIT) && defined(GUEST_ARM64)
+        // cpu_poke() sets the flag and then looks whether this thread is in
+        // guest code; here it is the other way round, so one of the two sees
+        // the other. A poke between two runs then costs no fault.
+        bool *in_code = frame->cpu.poked_ptr + 1;
+        __atomic_store_n(in_code, true, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(frame->cpu.poked_ptr, __ATOMIC_SEQ_CST))
+            interrupt = INT_NONE;   // seen to below
+        else
+            interrupt = fiber_enter(block, frame, tlb);
+        __atomic_store_n(in_code, false, __ATOMIC_RELEASE);
+#else
         interrupt = fiber_enter(block, frame, tlb);
+#endif
         in_jit = 0;
         jit_frame = NULL;
 #if defined(ISH_JIT) && defined(GUEST_ARM64)
@@ -1790,6 +1855,28 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         // redirected PC to jit_crash_trampoline which returns INT_JIT_CRASH).
         // The signal handler already set cpu->segfault_addr, cpu->pc, etc.
         if (interrupt == INT_JIT_CRASH) {
+#ifdef GUEST_ARM64
+            // The handler had to guess the guest's address from registers. It
+            // is sure of the host's, and the TLB knows whose that is, or else
+            // the page table (which this thread has locked).
+            struct mem *mem = container_of(tlb->mmu, struct mem, mmu);
+            addr_t fault_addr;
+            bool known = tlb_find_host_addr(tlb, jit_last_host_fault, &fault_addr) ||
+                    mem_find_host_addr(mem, jit_last_host_fault, &fault_addr);
+            if (known)
+                frame->cpu.segfault_addr = fault_addr;
+            // All that is in front of the instruction is done, and nothing of
+            // it: it is to be tried again, not the block, which would add to a
+            // register or move the stack once more each time.
+            fiber_fix_fault_pc(asbestos, frame, tlb);
+            if (frame->cpu.segfault_precise_pc != 0) {
+                frame->cpu.pc = frame->cpu.segfault_precise_pc;
+                frame->cpu.segfault_precise_pc = 0;
+            }
+            // Of a file that was cut there is nothing to try again.
+            if (known && mem_page_is_lost_locked(mem, fault_addr))
+                crash_retry_count = 16;
+#endif
             // Flush all caches to get fresh host pointers.
             tlb_flush(tlb);
             memset(cache, 0, sizeof(tlb->block_cache));
@@ -2201,7 +2288,8 @@ void cpu_poke(struct cpu_state *cpu) {
     vm_poke(cpu);
 #endif
 #if defined(ISH_JIT) && defined(GUEST_ARM64)
-    jit_poll_disarm(cpu);   // native code polls instead of counting: make its next poll fault
+    if (__atomic_load_n(cpu->poked_ptr + 1, __ATOMIC_SEQ_CST))
+        jit_poll_disarm(cpu);   // native code polls instead of counting: make its next poll fault
 #endif
 }
 

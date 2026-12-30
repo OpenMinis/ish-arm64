@@ -130,18 +130,18 @@ struct stat_x86_64 {
 };
 
 struct statfsbuf {
-    long type;
-    long bsize;
+    int64_t type;
+    int64_t bsize;
     uint64_t blocks;
     uint64_t bfree;
     uint64_t bavail;
     uint64_t files;
     uint64_t ffree;
     uint64_t fsid;
-    long namelen;
-    long frsize;
-    long flags;
-    long spare[4];
+    int64_t namelen;
+    int64_t frsize;
+    int64_t flags;
+    int64_t spare[4];
 };
 
 struct statfs_ {

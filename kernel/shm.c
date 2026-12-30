@@ -12,14 +12,18 @@
 // interlock for its data directory (shmget + shmat + IPC_STAT's nattch, then
 // IPC_RMID), before the mmap'ed shared memory it actually works in.
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <assert.h>
 #include "debug.h"
 #include "kernel/calls.h"
+#include "kernel/clone.h"
+#include "kernel/ns.h"
 #include "kernel/errno.h"
 #include "kernel/task.h"
+#include "kernel/mm.h"
 #include "kernel/memory.h"
 #include "util/list.h"
 #include "util/sync.h"
@@ -82,9 +86,41 @@ struct shm_seg {
     struct list segs;
 };
 
-static lock_t shm_lock = LOCK_INITIALIZER;
-static struct list shm_segs = LIST_INITIALIZER(shm_segs);
-static int shm_next_id = 1;
+static lock_t shm_lock = LOCK_INITIALIZER;     // of all namespaces
+struct ipc_ns {
+    struct ns ns;
+    struct list segs;
+    int next_id;
+};
+static struct ipc_ns first_ipc = {
+    .ns = {.refcount = 1, .number = 4026531839u, .type = &ipc_ns_type},
+    .segs = LIST_INITIALIZER(first_ipc.segs),
+    .next_id = 1,
+};
+static struct ns *ipc_ns_copy(struct ns *UNUSED(old)) {
+    struct ipc_ns *new = calloc(1, sizeof(*new));
+    if (new == NULL)
+        return NULL;
+    ns_init(&new->ns, &ipc_ns_type);
+    list_init(&new->segs);
+    new->next_id = 1;
+    return &new->ns;
+}
+// The segments go with the namespace; who has one attached keeps the memory.
+static void ipc_ns_free(struct ns *ns) {
+    struct ipc_ns *ipc = (struct ipc_ns *) ns;
+    lock(&shm_lock);
+    struct shm_seg *seg, *tmp;
+    list_for_each_entry_safe(&ipc->segs, seg, tmp, segs) {
+        list_remove(&seg->segs);
+        data_release(seg->data);
+        free(seg);
+    }
+    unlock(&shm_lock);
+    free(ipc);
+}
+const struct ns_type ipc_ns_type = {"ipc", CLONE_NEWIPC_, &first_ipc.ns, ipc_ns_copy, ipc_ns_free};
+#define shm_ns ((struct ipc_ns *) ns_current(NS_IPC))
 
 static uint64_t seg_nattch(struct shm_seg *seg) {
     unsigned refs = atomic_load_explicit(&seg->data->refcount, memory_order_relaxed);
@@ -94,7 +130,7 @@ static uint64_t seg_nattch(struct shm_seg *seg) {
 // Segments marked for deletion with nothing attached go away.
 static void shm_gc(void) {
     struct shm_seg *seg, *tmp;
-    list_for_each_entry_safe(&shm_segs, seg, tmp, segs) {
+    list_for_each_entry_safe(&shm_ns->segs, seg, tmp, segs) {
         if (seg->rmid && atomic_load_explicit(&seg->data->refcount, memory_order_relaxed) == 1) {
             list_remove(&seg->segs);
             data_release(seg->data);   // the last reference: the host memory goes
@@ -105,7 +141,7 @@ static void shm_gc(void) {
 
 static struct shm_seg *shm_find_id(int id) {
     struct shm_seg *seg;
-    list_for_each_entry(&shm_segs, seg, segs)
+    list_for_each_entry(&shm_ns->segs, seg, segs)
         if (seg->id == id)
             return seg;
     return NULL;
@@ -113,10 +149,22 @@ static struct shm_seg *shm_find_id(int id) {
 
 static struct shm_seg *shm_find_key(int key) {
     struct shm_seg *seg;
-    list_for_each_entry(&shm_segs, seg, segs)
+    list_for_each_entry(&shm_ns->segs, seg, segs)
         if (seg->key == key && !seg->rmid)
             return seg;
     return NULL;
+}
+
+// Its mode has the bits of a file's: 4 to read, 2 to write.
+static bool shm_may(struct shm_seg *seg, unsigned want) {
+    if (root_in(ns_current(NS_IPC)->user))
+        return true;
+    unsigned bits = seg->mode;
+    if (current->euid == seg->uid || current->euid == seg->cuid)
+        bits >>= 6;
+    else if (in_group(seg->gid) || in_group(seg->cgid))
+        bits >>= 3;
+    return (bits & want) == want;
 }
 
 int_t sys_shmget(int_t key, addr_t size, int_t flags) {
@@ -131,6 +179,8 @@ int_t sys_shmget(int_t key, addr_t size, int_t flags) {
                 err = _EEXIST;
             else if (size > seg->size)
                 err = _EINVAL;
+            else if (!shm_may(seg, ((unsigned) flags >> 6 | (unsigned) flags >> 3 | (unsigned) flags) & 7))
+                err = _EACCES;
             else
                 err = seg->id;
             unlock(&shm_lock);
@@ -161,9 +211,9 @@ int_t sys_shmget(int_t key, addr_t size, int_t flags) {
         return _ENOMEM;
     }
     data->refcount = 1;   // the segment's own
-    seg->id = shm_next_id++;
-    if (shm_next_id < 0)
-        shm_next_id = 1;
+    seg->id = shm_ns->next_id++;
+    if (shm_ns->next_id < 0)
+        shm_ns->next_id = 1;
     seg->key = key;
     seg->size = size;
     seg->pages = pages;
@@ -173,7 +223,7 @@ int_t sys_shmget(int_t key, addr_t size, int_t flags) {
     seg->mode = (unsigned) flags & 0777;
     seg->cpid = current->pid;
     seg->ctime = time(NULL);
-    list_add(&shm_segs, &seg->segs);
+    list_add(&shm_ns->segs, &seg->segs);
     err = seg->id;
     unlock(&shm_lock);
     return err;
@@ -192,6 +242,10 @@ addr_t sys_shmat(int_t id, addr_t addr, int_t flags) {
     if (PGOFFSET(addr) != 0) {
         unlock(&shm_lock);
         return _EINVAL;
+    }
+    if (!shm_may(seg, flags & SHM_RDONLY_ ? 4 : 6)) {
+        unlock(&shm_lock);
+        return _EACCES;
     }
     struct mem *mem = current->mem;
     write_wrlock(&mem->lock);
@@ -232,7 +286,7 @@ int_t sys_shmdt(addr_t addr) {
     struct shm_seg *seg = NULL;
     if (pt != NULL && pt->data != NULL && pt->offset == 0) {
         struct shm_seg *s;
-        list_for_each_entry(&shm_segs, s, segs)
+        list_for_each_entry(&shm_ns->segs, s, segs)
             if (s->data == pt->data) {
                 seg = s;
                 break;
@@ -256,6 +310,8 @@ int_t sys_shmctl(int_t id, int_t cmd, addr_t buf) {
     cmd &= ~0x100;   // IPC_64, which the 64-bit ABIs do not set
     if (cmd == IPC_INFO_ || cmd == SHM_INFO_)
         return _EINVAL;   // no limits to report; ipcs does without
+    if (cmd == IPC_STAT_)
+        mm_wait_destroyed();   // shm_nattch
     lock(&shm_lock);
     struct shm_seg *seg = shm_find_id(id);
     if (seg == NULL) {
@@ -263,19 +319,27 @@ int_t sys_shmctl(int_t id, int_t cmd, addr_t buf) {
         return _EINVAL;
     }
     int err = 0;
+    if ((cmd == IPC_STAT_ || cmd == SHM_STAT_) && !shm_may(seg, 4))
+        err = _EACCES;
+    if ((cmd == IPC_SET_ || cmd == IPC_RMID_) && !root_in(ns_current(NS_IPC)->user) && current->euid != seg->uid && current->euid != seg->cuid)
+        err = _EPERM;
+    if (err < 0)
+        cmd = -1;
     switch (cmd) {
+        case -1:
+            break;
         case IPC_STAT_:
         case SHM_STAT_:
         case SHM_STAT_ANY_: {
             struct shmid64_ds_ ds = {
                 .perm = {
-                    .key = seg->key, .uid = seg->uid, .gid = seg->gid,
-                    .cuid = seg->cuid, .cgid = seg->cgid,
+                    .key = seg->key, .uid = uid_nr(seg->uid), .gid = gid_nr(seg->gid),
+                    .cuid = uid_nr(seg->cuid), .cgid = gid_nr(seg->cgid),
                     .mode = seg->mode | (seg->rmid ? SHM_DEST_ : 0),
                 },
                 .segsz = seg->size,
                 .atime = seg->atime, .dtime = seg->dtime, .ctime = seg->ctime,
-                .cpid = seg->cpid, .lpid = seg->lpid,
+                .cpid = pid_nr(seg->cpid), .lpid = pid_nr(seg->lpid),
                 .nattch = seg_nattch(seg),
             };
             if (user_put(buf, ds))
@@ -288,8 +352,13 @@ int_t sys_shmctl(int_t id, int_t cmd, addr_t buf) {
                 err = _EFAULT;
                 break;
             }
-            seg->uid = ds.perm.uid;
-            seg->gid = ds.perm.gid;
+            uid_t_ uid = uid_from(ds.perm.uid), gid = gid_from(ds.perm.gid);
+            if (uid == (uid_t_) -1 || gid == (uid_t_) -1) {
+                err = _EINVAL;
+                break;
+            }
+            seg->uid = uid;
+            seg->gid = gid;
             seg->mode = ds.perm.mode & 0777;
             seg->ctime = time(NULL);
             break;
@@ -310,6 +379,18 @@ int_t sys_shmctl(int_t id, int_t cmd, addr_t buf) {
 }
 
 #else   // 32-bit guests reach these through ipc(), which does not route here
+
+static struct ns first_ipc = {.refcount = 1, .number = 4026531839u, .type = &ipc_ns_type};
+static struct ns *ipc_ns_copy(struct ns *UNUSED(old)) {
+    struct ns *new = malloc(sizeof(*new));
+    if (new != NULL)
+        ns_init(new, &ipc_ns_type);
+    return new;
+}
+static void ipc_ns_free(struct ns *ns) {
+    free(ns);
+}
+const struct ns_type ipc_ns_type = {"ipc", CLONE_NEWIPC_, &first_ipc, ipc_ns_copy, ipc_ns_free};
 
 int_t sys_shmget(int_t key, addr_t size, int_t flags) { return _ENOSYS; }
 addr_t sys_shmat(int_t id, addr_t addr, int_t flags) { return (addr_t) _ENOSYS; }

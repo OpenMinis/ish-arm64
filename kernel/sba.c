@@ -874,6 +874,27 @@ static void zero_range(struct sba_region *r, uint64_t a, uint64_t b) {
     resync(r, a, b);
 }
 
+void *sba_place(struct mem *mem, page_t start, pages_t pages) {
+    uint64_t a = (uint64_t) start << PAGE_BITS, b = ((uint64_t) start + pages) << PAGE_BITS;
+    return mem->sba == NULL || pages == 0 || b > SBA_SPAN || b < a ? NULL : mem->sba->base + a;
+}
+
+void *sba_anon_around(struct mem *mem, page_t start, pages_t pages, uint64_t lo, uint64_t hi, struct sba_region **region) {
+    uint64_t a = (uint64_t) start << PAGE_BITS, b = ((uint64_t) start + pages) << PAGE_BITS;
+    if (lo > 0)
+        zero_range(mem->sba, a, a + lo);
+    if (a + hi < b)
+        zero_range(mem->sba, a + hi, b);
+    atomic_fetch_add(&mem->sba->refs, 1);
+    *region = mem->sba;
+    return mem->sba->base + a;
+}
+
+void sba_zero(struct mem *mem, void *host, size_t len) {
+    uint64_t a = (uint64_t) ((char *) host - mem->sba->base);
+    zero_range(mem->sba, a, a + len);
+}
+
 void *sba_anon(struct mem *mem, page_t start, pages_t pages, struct sba_region **region) {
     if (mem->sba == NULL || pages == 0)
         return NULL;
@@ -1009,13 +1030,79 @@ struct sba_fork *sba_fork_begin(struct mem *src, struct mem *dst) {
     return f;
 }
 
+#ifndef __APPLE__
+static bool is_zero(const char *page, size_t size) {
+    const uint64_t *word = (const uint64_t *) page;
+    for (size_t i = 0; i < size / sizeof(*word); i += 4)
+        if (word[i] | word[i + 1] | word[i + 2] | word[i + 3])
+            return false;
+    return true;
+}
+
+static void copy_pages(char *d, const char *s, size_t len) {
+    for (; len >= SBA_CHUNK; d += SBA_CHUNK, s += SBA_CHUNK, len -= SBA_CHUNK)
+        if (!is_zero(s, SBA_CHUNK))
+            memcpy(d, s, SBA_CHUNK);
+}
+
+// Linux has no copy-on-write copy of memory at another place: a copy, but only of what
+// was used. The child's memory is new, so all zeros, and a program may have mapped much
+// that it never touched: to read that takes a page for each, and to write it another.
+static void copy_used(const struct sba_region *from, struct sba_region *to, uint64_t lo, uint64_t hi) {
+    char *d = to->base;
+    const char *s = from->base;
+    if (from->fd >= 0) {
+        // The memfd knows, whoever put it there (the alias has page tables of its own).
+        for (uint64_t at = lo; at < hi;) {
+            off_t data = lseek(from->fd, (off_t) at, SEEK_DATA), hole = data < 0 ? -1 : lseek(from->fd, data, SEEK_HOLE);
+            if (data < 0 && errno == ENXIO)
+                break;
+            if (hole < 0) {
+                copy_pages(d + at, s + at, hi - at);
+                break;
+            }
+            if ((uint64_t) data >= hi)
+                break;
+            at = (uint64_t) data & ~(SBA_CHUNK - 1);
+            uint64_t end = ((uint64_t) hole + SBA_CHUNK - 1) & ~(SBA_CHUNK - 1);
+            copy_pages(d + at, s + at, (end > hi ? hi : end) - at);
+            at = end;
+        }
+        for (uint64_t at = lo; from->filemap != NULL && at < hi; at += SBA_CHUNK)
+            if (filemap_bit(from, at))      // a file's page in place of the memfd's
+                copy_pages(d + at, s + at, SBA_CHUNK);
+        return;
+    }
+    static _Atomic int pagemap = -2;    // -1: this host has none
+    if (pagemap == -2) {
+        int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC), none = -2;
+        if (!atomic_compare_exchange_strong(&pagemap, &none, fd) && fd >= 0)
+            close(fd);
+    }
+    while (lo < hi) {
+        uint64_t is[512];
+        size_t pages = (hi - lo) / SBA_CHUNK;
+        if (pages > sizeof(is) / sizeof(*is))
+            pages = sizeof(is) / sizeof(*is);
+        const ssize_t size = pages * sizeof(*is);
+        if (pagemap < 0 || pread(pagemap, is, size, (off_t) ((uintptr_t) (s + lo) / SBA_CHUNK * sizeof(*is))) != size) {
+            copy_pages(d + lo, s + lo, hi - lo);
+            return;
+        }
+        for (size_t i = 0; i < pages; i++, lo += SBA_CHUNK)
+            if (is[i] >> 62)    // in memory, or in the swap
+                copy_pages(d + lo, s + lo, SBA_CHUNK);
+    }
+}
+#endif
+
 static void fork_copy(struct sba_fork *f) {
     if (f->run_lo >= f->run_hi)
         return;
-    char *s = f->src->sba->base + f->run_lo, *d = f->dst->sba->base + f->run_lo;
-    size_t len = f->run_hi - f->run_lo;
     touch(f->dst->sba, f->run_lo, f->run_hi);
 #ifdef __APPLE__
+    char *s = f->src->sba->base + f->run_lo, *d = f->dst->sba->base + f->run_lo;
+    size_t len = f->run_hi - f->run_lo;
     // A copy-on-write mapping of the parent's pages. mach_vm_copy() copies
     // them outright when the alias (fastmem) shares them.
     mach_vm_address_t t = (mach_vm_address_t) d;
@@ -1025,8 +1112,7 @@ static void fork_copy(struct sba_fork *f) {
             mach_vm_copy(mach_task_self(), (mach_vm_address_t) s, len, (mach_vm_address_t) d) != KERN_SUCCESS)
         memcpy(d, s, len);
 #else
-    // Linux has no copy-on-write copy of memory at another place: a copy
-    memcpy(d, s, len);
+    copy_used(f->src->sba, f->dst->sba, f->run_lo, f->run_hi);
 #endif
     resync(f->dst->sba, f->run_lo, f->run_hi);
     f->run_lo = f->run_hi = 0;
@@ -1081,6 +1167,7 @@ struct data *sba_fork_page(struct sba_fork *f, struct data *sd, page_t page) {
         dd = malloc(sizeof(*dd));
         if (dd == NULL)
             return NULL;
+        data_origin(sd);
         *dd = *sd;
         dd->data = f->dst->sba->base + ((char *) sd->data - f->src->sba->base);
         dd->refcount = 0;

@@ -8,6 +8,7 @@
 #include "debug.h"
 #include "kernel/calls.h"
 #include "emu/interrupt.h"
+#include "emu/tlb.h"
 #include "util/signpost.h"
 #include "kernel/sctimes.h"
 #include "kernel/memory.h"
@@ -19,6 +20,8 @@
 #include "fs/dev.h"
 #include "fs/notify.h"
 #include "fs/real.h"
+#include "kernel/ns.h"
+#include "kernel/cgroup.h"
 
 // Linux never maps below vm.mmap_min_addr (64KB by default), so a read there
 // always faults natively. The read-fault recoveries below emulate reads that
@@ -170,6 +173,7 @@ static _Thread_local int stuck_pc_count = 0;
 
 void handle_interrupt(int interrupt) {
     struct cpu_state *cpu = &current->cpu;
+    current->in_kernel = true;
     if (interrupt == INT_SYSCALL) {
         ISH_SIGNPOST_SCOPE_BEGIN(syscall, "syscall", _sc_spid);
 #if defined(GUEST_X86_64)
@@ -239,16 +243,23 @@ void handle_interrupt(int interrupt) {
                     case 45:  // recvfrom
                     case 46:  // sendmsg
                     case 47:  // recvmsg
+                    case 2:   // open: of a FIFO, which waits for the other side
+                    case 257: // openat
+                    case 73:  // flock
                         current->syscall_restartable = true;
+                        break;
+                    case 72:  // fcntl
+                        current->syscall_restartable = _a1 == 7;   // F_SETLKW
                         break;
                 }
             }
             // rt_sigreturn restored rax with the rest of the registers
             if (syscall_num != 15) {
                 // As on arm64: most syscalls return a 32-bit value, so a
-                // 32-bit errno with a zero top half gets sign-extended.
+                // 32-bit errno with a zero top half gets sign-extended. Not
+                // lseek's, which has all 64 bits: there it is a position.
                 uint32_t low32 = (uint32_t) result;
-                if ((result >> 32) == 0 && (int32_t) low32 >= -4095 && (int32_t) low32 < 0)
+                if (syscall_num != 8 && (result >> 32) == 0 && (int32_t) low32 >= -4095 && (int32_t) low32 < 0)
                     cpu->rax = (uint64_t) (int64_t) (int32_t) low32;
                 else
                     cpu->rax = (uint64_t) result;
@@ -308,7 +319,14 @@ void handle_interrupt(int interrupt) {
                     case 319: // epoll_pwait
                     case 3:   // read
                     case 4:   // write
+                    case 5:   // open: of a FIFO, which waits for the other side
+                    case 295: // openat
+                    case 143: // flock
                         current->syscall_restartable = true;
+                        break;
+                    case 55:  // fcntl
+                    case 221: // fcntl64
+                        current->syscall_restartable = _a1 == 7 || _a1 == 14;   // F_SETLKW, F_SETLKW64
                         break;
                 }
             }
@@ -430,6 +448,17 @@ void handle_interrupt(int interrupt) {
                         case 98:  // futex: only an untimed wait
                             current->syscall_restartable = _a3 == 0;
                             break;
+                        case 29:  // ioctl: a device's, waiting for a buffer or an event
+                        case 437: // openat2
+                        case 67:  // pread64
+                        case 68:  // pwrite64
+                        case 69:  // preadv
+                        case 70:  // pwritev
+                        case 71:  // sendfile
+                        case 76:  // splice
+                        case 243: // recvmmsg
+                        case 269: // sendmmsg
+                        case 278: // getrandom
                         case 63:  // read
                         case 64:  // write
                         case 65:  // readv
@@ -442,7 +471,12 @@ void handle_interrupt(int interrupt) {
                         case 207: // recvfrom
                         case 211: // sendmsg
                         case 212: // recvmsg
+                        case 56:  // openat: of a FIFO, which waits for the other side
+                        case 32:  // flock
                             current->syscall_restartable = true;
+                            break;
+                        case 25:  // fcntl
+                            current->syscall_restartable = _a1 == 7;   // F_SETLKW
                             break;
                         default:
                             current->syscall_restartable = false;
@@ -465,8 +499,10 @@ void handle_interrupt(int interrupt) {
                     // become 0x00000000FFFFFFF2 instead of 0xFFFFFFFFFFFFFFF2.
                     // Detect this: if low 32 bits are a valid errno (0xFFFFF001-0xFFFFFFFF)
                     // but upper 32 bits are 0, sign-extend the 32-bit value.
+                    // Not for lseek (62), which returns all 64 bits: there it
+                    // is a position in the last 4095 bytes below 4 GB.
                     uint32_t low32 = (uint32_t)result;
-                    if ((result >> 32) == 0 && (int32_t)low32 >= -4095 && (int32_t)low32 < 0) {
+                    if (syscall_num != 62 && (result >> 32) == 0 && (int32_t)low32 >= -4095 && (int32_t)low32 < 0) {
                         // 32-bit errno from dword_t-returning syscall — sign-extend
                         cpu->regs[0] = (uint64_t)(int64_t)(int32_t)low32;
                     } else {
@@ -529,6 +565,16 @@ void handle_interrupt(int interrupt) {
             do_exit(current->group->group_exit_code);
 #endif
         ISH_SIGNPOST_SCOPE_END(syscall, "syscall", _sc_spid);
+#ifdef GUEST_ARM64
+    } else if (interrupt == INT_GPF && mem_page_is_lost(current->mem, cpu->pc)) {
+        // the instruction itself
+        force_signal(SIGBUS_, (struct siginfo_) {.code = BUS_ADRERR_, .fault.addr = cpu->pc});
+#endif
+    } else if (interrupt == INT_GPF && mem_page_is_lost(current->mem, cpu->segfault_addr)) {
+#ifdef GUEST_ARM64
+        gpf_use_precise_pc(cpu);
+#endif
+        force_signal(SIGBUS_, (struct siginfo_) {.code = BUS_ADRERR_, .fault.addr = cpu->segfault_addr});
     } else if (interrupt == INT_GPF) {
         if (ish_exec_trace())
             fprintf(stderr, "INT_GPF pid=%d pc=0x%llx fault=0x%llx write=%d\n",
@@ -536,7 +582,39 @@ void handle_interrupt(int interrupt) {
                     (unsigned long long)cpu->pc,
                     (unsigned long long)cpu->segfault_addr,
                     cpu->segfault_was_write);
+#if defined(GUEST_ARM64)
+        // A page that is there and may not be touched at all: nothing below has a better idea.
+        if (mem_no_access(current->mem, cpu->segfault_addr)) {
+            struct siginfo_ refused = {.code = SEGV_ACCERR_, .fault.addr = cpu->segfault_addr};
+            force_signal(SIGSEGV_, refused);
+            goto gpf_handled;
+        }
+#endif
 #ifdef GUEST_ARM64
+        if (guest_misaligned) {
+            // an atomic across 16 bytes (emu/tlb.c)
+            guest_misaligned = false;
+            gpf_use_precise_pc(cpu);
+            force_signal(SIGBUS_, (struct siginfo_) {.code = BUS_ADRALN_, .fault.addr = cpu->segfault_addr});
+            goto gpf_handled;
+        }
+        if ((cpu->pc & 3) != 0) {
+            // a jump to where no instruction can begin
+            force_signal(SIGBUS_, (struct siginfo_) {.code = BUS_ADRALN_, .fault.addr = cpu->pc});
+            goto gpf_handled;
+        }
+#ifdef ENGINE_DYNARMIC
+        // This engine asks the kernel for the page before it gives up (stacks have grown, reservations are
+        // filled, copies made), and reports the instruction, the address and the registers as hardware
+        // does. So this is what Linux would raise a signal for: the guesses below, which map a page or
+        // skip the load, are for an engine that knows less.
+        struct siginfo_ info = {
+            .code = mem_segv_reason(current->mem, cpu->segfault_addr),
+            .fault.addr = cpu->segfault_addr,
+        };
+        force_signal(SIGSEGV_, info);
+        goto gpf_handled;
+#endif
         // Instruction-fetch fault: if the guest PC itself points to
         // unmapped memory, the JIT could not even read an instruction
         // to compile. This leaves segfault_addr stale from an earlier
@@ -588,6 +666,7 @@ void handle_interrupt(int interrupt) {
                         (unsigned long long)cpu->regs[29]);
             }
             do_exit_group(SIGSEGV_);
+            current->in_kernel = false;
             return;
         }
 #endif
@@ -1412,7 +1491,7 @@ void handle_interrupt(int interrupt) {
                     stuck_pc_count = 0;
             }
 #endif
-            deliver_signal(current, segv, info);
+            force_signal(segv, info);
         }
 #ifdef GUEST_ARM64
         gpf_handled:;
@@ -1468,7 +1547,7 @@ void handle_interrupt(int interrupt) {
             .code = SI_KERNEL_,
             .fault.addr = ill_ip,
         };
-        deliver_signal(current, verdict == TRAP_KILL ? SIGKILL_ : SIGILL_, info);
+        force_signal(verdict == TRAP_KILL ? SIGKILL_ : SIGILL_, info);
     } else if (interrupt == INT_BREAKPOINT) {
 #ifdef GUEST_ARM64
         {
@@ -1581,6 +1660,9 @@ void handle_interrupt(int interrupt) {
             wait_for_ignore_signals(&group->stopped_cond, &group->lock, NULL);
         unlock(&group->lock);
     }
+    if (current->cgroup != NULL && cgroup_is_paused())
+        cgroup_pause();
+    current->in_kernel = false;
 }
 
 void dump_maps(void) {
@@ -1656,14 +1738,14 @@ static inline int fast_fstat64(struct cpu_state *cpu) {
     addr_t statbuf_addr = (addr_t)cpu->regs[1];
 
     // Quick validation: fd must be valid
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL)
         return -1;  // Fall back to slow path
 
     // Fast path condition: fd is realfs (not adhoc, not procfs, etc.)
     // An adhoc descriptor (a pipe: its stat is fd->stat, inode included)
     // takes the slow path
-    if (fd->ops != &realfs_fdops || is_adhoc_fd(fd))
+    if (fd->ops != &realfs_fdops || is_adhoc_fd(fd) || fd->mount == NULL || fd->mount->fs->fstat != realfs_fstat)
         return -1;  // Fall back to slow path
 
     // Direct host fstat call (bypass generic layers)
@@ -1702,8 +1784,8 @@ static inline int fast_fstat64(struct cpu_state *cpu) {
     arm64stat.ino = fake_stat.inode;
     arm64stat.mode = fake_stat.mode;
     arm64stat.nlink = fake_stat.nlink;
-    arm64stat.uid = fake_stat.uid;
-    arm64stat.gid = fake_stat.gid;
+    arm64stat.uid = uid_nr(fake_stat.uid);
+    arm64stat.gid = gid_nr(fake_stat.gid);
     arm64stat.rdev = fake_stat.rdev;
     arm64stat.__pad1 = 0;
     arm64stat.size = fake_stat.size;
@@ -1736,7 +1818,7 @@ static inline int fast_read(struct cpu_state *cpu) {
     if (size > 4096)
         return -1;
 
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL || fd->ops != &realfs_fdops)
         return -1;
 
@@ -1773,7 +1855,7 @@ static inline int fast_write(struct cpu_state *cpu) {
     if (size > 4096)
         return -1;
 
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL || fd->ops != &realfs_fdops)
         return -1;
 

@@ -28,6 +28,7 @@
 #include "fs/dev.h"
 #include "fs/inode.h"
 #include "fs/real.h"
+#include "platform/platform.h"
 #define ISH_INTERNAL
 #include "fs/fake.h"
 #include "util/strl.h"
@@ -51,6 +52,7 @@ static int fd_host_path(int fd, char *buf) {
     return fcntl(fd, F_GETPATH, buf);
 #endif
 }
+#include "fs/fake-links.h"
 
 // TODO document database
 
@@ -339,8 +341,15 @@ static void bind_mount_join(char *out, size_t out_size, const char *a, const cha
  * suppression is no-op until fakefs_set_rootfs_data_path() is called by
  * the host. */
 bool fakefs_bind_mount_resolve_path(const char *resolved, char *out_path, size_t out_size) {
-    for (int i = 0; i < FAKEFS_MAX_BIND_MOUNTS; i++) {
-        if (!g_bind_mounts[i].active)
+    return fakefs_bind_mount_resolve_path_via(-1, resolved, out_path, out_size);
+}
+
+bool fakefs_bind_mount_resolve_path_via(int slot, const char *resolved,
+                                        char *out_path, size_t out_size) {
+    /* The fd's own mount first (pass -1), then every mount in order. */
+    for (int pass = -1; pass < FAKEFS_MAX_BIND_MOUNTS; pass++) {
+        int i = pass < 0 ? slot : pass;
+        if (i < 0 || i >= FAKEFS_MAX_BIND_MOUNTS || !g_bind_mounts[i].active)
             continue;
         int hlen = g_bind_mounts[i].host_path_len;
         /* Skip mounts that contain the rootfs — reverse-mapping a
@@ -404,10 +413,12 @@ bool fakefs_bind_mount_translate_path(const char *path, char *out_path, size_t o
  * can map the same guest path to different host files per fs_context. */
 /* [FIX-261119-LP-W] 1: under a bind, `out_path` is the host path; 0: not
  * under a bind; _ENAMETOOLONG: under a bind, but the host path does not
- * fit `out_size` - callers fail the call with it, never use a cut path. */
+ * fit `out_size` - callers fail the call with it, never use a cut path.
+ * `out_slot` (or NULL): which bind mount it is, -1 for the hook's. */
 static int bind_translate(const char *path, char *out_path,
-                          size_t out_size, bool *out_via_hook) {
+                          size_t out_size, bool *out_via_hook, int *out_slot) {
     if (out_via_hook != NULL) *out_via_hook = false;
+    if (out_slot != NULL) *out_slot = -1;
     /* Normalize: if path lacks leading /, prepend it for comparison.
      * Bind mount table always stores paths with leading /. */
     char normalized[MAX_PATH];
@@ -442,6 +453,7 @@ static int bind_translate(const char *path, char *out_path,
                          cmp_path, i, out_size - 1);
                 return _ENAMETOOLONG;
             }
+            if (out_slot != NULL) *out_slot = i;
             return 1;
         }
     }
@@ -454,7 +466,7 @@ static int bind_translate(const char *path, char *out_path,
  * finds and no host call accepts - never as a cut path. */
 static bool bind_mount_translate_path_ex(const char *path, char *out_path,
                                          size_t out_size, bool *out_via_hook) {
-    int r = bind_translate(path, out_path, out_size, out_via_hook);
+    int r = bind_translate(path, out_path, out_size, out_via_hook, NULL);
     if (r < 0) {
         bind_mount_path_too_long(out_path, out_size);
         return true;
@@ -589,7 +601,7 @@ static inode_t bind_mount_ensure_inode_mode(struct fakefs_db *fs, struct mount *
     struct stat host_stat;
     char host_abs[PATH_MAX];
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs, sizeof(host_abs), NULL);
+    int tr = bind_translate(path, host_abs, sizeof(host_abs), NULL, NULL);
     if (tr < 0)
         return 0;
     if (tr > 0) {
@@ -720,7 +732,8 @@ static struct fd *fakefs_open_(struct mount *mount, const char *path, int flags,
     struct fd *fd;
     bool via_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook);
+    int bind_slot = -1;
+    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook, &bind_slot);
     if (tr < 0)
         return ERR_PTR(tr);
     bool via_bind = tr > 0;
@@ -740,7 +753,7 @@ static struct fd *fakefs_open_(struct mount *mount, const char *path, int flags,
          * the guest's mode, so the host file's own bits are the mode: create
          * it with what the guest asked for (already umasked). Static bind
          * mounts keep 0666, their mode lives in meta.db. */
-        int fd_no = open(host_abs, real_flags, via_hook ? (mode & 07777) : 0666);
+        int fd_no = open(host_abs, real_flags | O_CLOEXEC, via_hook ? (mode & 07777) : 0666);
         if (fd_no < 0) {
             return ERR_PTR(errno_map());
         }
@@ -757,6 +770,7 @@ static struct fd *fakefs_open_(struct mount *mount, const char *path, int flags,
         fd->real_fd = fd_no;
         fd->dir = NULL;
         fd->fake_via_bind = !via_hook;
+        fd->bind_mount = bind_slot + 1;
     } else {
         // A path meta.db doesn't have can only be created: no host open to
         // find out it isn't there (searches for modules, libraries and
@@ -769,7 +783,9 @@ static struct fd *fakefs_open_(struct mount *mount, const char *path, int flags,
             if (inode == 0)
                 return ERR_PTR(_ENOENT);
         }
-        fd = realfs.open(mount, path, flags, 0666);
+        // A name in "links" is a symbolic link to the host. Whether it is one to
+        // the guest was looked at already.
+        fd = realfs.open(mount, path, fs->links != NULL ? flags & ~O_NOFOLLOW_ : flags, 0666);
         if (IS_ERR(fd))
             return fd;
     }
@@ -891,8 +907,8 @@ static int fakefs_link(struct mount *mount, const char *src, const char *dst) {
     char host_src[PATH_MAX], host_dst[PATH_MAX];
     bool src_hook = false, dst_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int src_tr = bind_translate(src, host_src, sizeof(host_src), &src_hook);
-    int dst_tr = bind_translate(dst, host_dst, sizeof(host_dst), &dst_hook);
+    int src_tr = bind_translate(src, host_src, sizeof(host_src), &src_hook, NULL);
+    int dst_tr = bind_translate(dst, host_dst, sizeof(host_dst), &dst_hook, NULL);
     if (src_tr < 0)
         return src_tr;
     if (dst_tr < 0)
@@ -915,9 +931,15 @@ static int fakefs_link(struct mount *mount, const char *src, const char *dst) {
     // outside fs->lock (git makes a hard link per object), under the locks of
     // both paths
     struct path_lock pl = path_lock2(src, dst);
-    int err = realfs.link(mount, src, dst);
+    bool links = fs->links != NULL;    // see fs/fake-links.h
+    int err = links ? 0 : realfs.link(mount, src, dst);
     if (err == 0) {
         db_begin_write(fs);
+        if (links && (err = fake_links_link(mount, src, dst)) < 0) {
+            db_rollback(fs);
+            path_unlock(fs, pl);
+            return err;
+        }
         bool linked = path_link(fs, src, dst);
         db_commit(fs);
         if (!linked) {
@@ -1222,7 +1244,7 @@ static int fakefs_unlink(struct mount *mount, const char *path) {
     char host_abs[PATH_MAX];
     bool via_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook);
+    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook, NULL);
     if (tr < 0)
         return tr;
     bool via_bind = tr > 0;
@@ -1302,7 +1324,7 @@ static int fakefs_rmdir(struct mount *mount, const char *path) {
     char host_abs[PATH_MAX];
     bool via_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook);
+    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook, NULL);
     if (tr < 0)
         return tr;
     bool via_bind = tr > 0;
@@ -1370,8 +1392,8 @@ static int fakefs_rename(struct mount *mount, const char *src, const char *dst) 
     char host_src[PATH_MAX], host_dst[PATH_MAX];
     bool src_hook = false, dst_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int src_tr = bind_translate(src, host_src, sizeof(host_src), &src_hook);
-    int dst_tr = bind_translate(dst, host_dst, sizeof(host_dst), &dst_hook);
+    int src_tr = bind_translate(src, host_src, sizeof(host_src), &src_hook, NULL);
+    int dst_tr = bind_translate(dst, host_dst, sizeof(host_dst), &dst_hook, NULL);
     if (src_tr < 0)
         return src_tr;
     if (dst_tr < 0)
@@ -1509,7 +1531,7 @@ static int fakefs_symlink(struct mount *mount, const char *target, const char *l
     if (!link_bind)
         pl = path_lock(link);
     // create a file containing the target
-    int fd = openat(mount->root_fd, fix_path(link), O_WRONLY | O_CREAT | O_EXCL, 0666);
+    int fd = openat(mount->root_fd, fix_path(link), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
     if (fd < 0) {
         int err = errno_map();
         if (!link_bind)
@@ -1549,7 +1571,8 @@ static int fakefs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev
     if (bind_mount_translate_path(path, host_chk, sizeof(host_chk)) && bind_mount_is_path_too_long(host_chk))
         return _ENAMETOOLONG;
     mode_t_ real_mode = 0666;
-    if (S_ISBLK(mode) || S_ISCHR(mode) || S_ISSOCK(mode))
+    // A named pipe is only a name, too: fs/fifo.h.
+    if (S_ISBLK(mode) || S_ISCHR(mode) || S_ISSOCK(mode) || S_ISFIFO(mode))
         real_mode |= S_IFREG;
     else
         real_mode |= mode & S_IFMT;
@@ -1571,12 +1594,13 @@ static int fakefs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev
     stat.rdev = 0;
     if (S_ISBLK(mode) || S_ISCHR(mode))
         stat.rdev = dev;
-    if (path_get_inode(fs, path) == 0)
+    err = path_get_inode(fs, path) != 0 ? _EEXIST : 0;
+    if (err == 0)
         path_create(fs, path, &stat);
     db_commit(fs);
     if (!under_bind)
         path_unlock(fs, pl);
-    return 0;
+    return err;
 }
 
 /* [FIX-261119-LP-W] A meta.db row that says "folder" where the host has a
@@ -1612,7 +1636,7 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
     char host_abs[PATH_MAX];
     bool via_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook);
+    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook, NULL);
     if (tr < 0) {
         ISH_SIGNPOST_SCOPE_END(fs, "fakefs_stat", _fs_spid);
         return tr;
@@ -1723,6 +1747,10 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
         // a slow disk. The row and the file go together if the path still is
         // that inode afterwards; if it was replaced meanwhile, once more with
         // the lock.
+        if (fake_links_has(fs, inode)) {
+            err = fake_links_stat(mount, inode, fake_stat);
+            goto have_stat;
+        }
         db_commit(fs);
         err = realfs.stat(mount, path, fake_stat);
         db_begin_read(fs);
@@ -1735,6 +1763,7 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
             inode = now;
             err = realfs.stat(mount, path, fake_stat);
         }
+have_stat:;
         db_commit(fs);
         host_mode = fake_stat->mode;
     }
@@ -1759,6 +1788,11 @@ static int fakefs_fstat(struct fd *fd, struct statbuf *fake_stat) {
     int err = realfs.fstat(fd, fake_stat);
     if (err < 0)
         return err;
+    if (!fd->fake_via_hook && fake_links_has(fs, fd->fake_inode)) {
+        db_begin_read(fs);
+        fake_stat->nlink = fake_links_count(fs, fd->fake_inode);
+        db_commit(fs);
+    }
     // [T-ish-hook-fd-meta] fake_inode of a hook-routed fd is the host inode.
     // Looking it up in meta.db found whatever unrelated row happened to carry
     // that number: a file in /var/minis/workspace whose host inode matched
@@ -1877,7 +1911,7 @@ static int fakefs_setattr(struct mount *mount, const char *path, struct attr att
     char host_abs_chk[PATH_MAX];
     bool _via_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs_chk, sizeof(host_abs_chk), &_via_hook);
+    int tr = bind_translate(path, host_abs_chk, sizeof(host_abs_chk), &_via_hook, NULL);
     if (tr < 0)
         return tr;
     if (tr > 0 && _via_hook) {
@@ -1990,7 +2024,7 @@ static int fakefs_mkdir(struct mount *mount, const char *path, mode_t_ mode) {
     char host_abs[PATH_MAX];
     bool via_hook = false;
     /* [FIX-261119-LP-W] A host path that does not fit is an error, never a cut path. */
-    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook);
+    int tr = bind_translate(path, host_abs, sizeof(host_abs), &via_hook, NULL);
     if (tr < 0)
         return tr;
     bool via_bind = tr > 0;
@@ -2029,7 +2063,7 @@ static int fakefs_mkdir(struct mount *mount, const char *path, mode_t_ mode) {
 
 static ssize_t file_readlink(struct mount *mount, const char *path, char *buf, size_t bufsize) {
     // broken symlinks can't be included in an iOS app or else Xcode craps out
-    int fd = openat(mount->root_fd, fix_path(path), O_RDONLY);
+    int fd = openat(mount->root_fd, fix_path(path), O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return errno_map();
     int err = read(fd, buf, bufsize);
@@ -2043,7 +2077,8 @@ static ssize_t fakefs_readlink(struct mount *mount, const char *path, char *buf,
     struct fakefs_db *fs = &mount->fakefs;
     db_begin_read(fs);
     struct ish_stat ishstat;
-    if (!path_read_stat(fs, path, &ishstat, NULL)) {
+    inode_t inode;
+    if (!path_read_stat(fs, path, &ishstat, &inode)) {
         db_rollback(fs);
         return _ENOENT;
     }
@@ -2051,7 +2086,8 @@ static ssize_t fakefs_readlink(struct mount *mount, const char *path, char *buf,
         db_rollback(fs);
         return _EINVAL;
     }
-    ssize_t err = realfs.readlink(mount, path, buf, bufsize);
+    // One with several names may be a symbolic link of the host's, into "links".
+    ssize_t err = fake_links_has(fs, inode) ? _EINVAL : realfs.readlink(mount, path, buf, bufsize);
     if (err == _EINVAL)
         err = file_readlink(mount, path, buf, bufsize);
     db_commit(fs);
@@ -2134,7 +2170,7 @@ retry:
     bool entry_via_hook = false;
     /* [FIX-261119-LP-W] An entry whose host path does not fit cannot be
      * looked at: skipped, as an entry with no inode is below. */
-    if (bind_translate(entry_path, host_check, sizeof(host_check), &entry_via_hook) < 0)
+    if (bind_translate(entry_path, host_check, sizeof(host_check), &entry_via_hook, NULL) < 0)
         goto retry;
     if (entry_via_hook) {
         return res;
@@ -2234,7 +2270,7 @@ static int create_relative_symlink(int root_fd, const char *host_link,
 /* Recursively remove a directory tree relative to dir_fd.
  * Handles non-empty directories that unlinkat(AT_REMOVEDIR) can't delete. */
 static void remove_tree_at(int dir_fd, const char *path) {
-    int fd = openat(dir_fd, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    int fd = openat(dir_fd, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         /* Not a directory or doesn't exist — try plain unlink */
         unlinkat(dir_fd, path, 0);
@@ -2413,6 +2449,7 @@ int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_o
                 g_bind_mounts[i].active = false;
                 return _EINVAL;
             }
+            bind_link_record(&g_fakefs_mount->fakefs, host_link);
             return 0;
         }
     }
@@ -2446,6 +2483,7 @@ int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_o
                 g_bind_mounts[i].active = false;
                 return _EINVAL;
             }
+            bind_link_record(&g_fakefs_mount->fakefs, host_link);
 
             /* Verify the symlink was created correctly */
             char readbuf[PATH_MAX];
@@ -2503,12 +2541,54 @@ int fakefs_bind_unmount(const char *linux_path) {
             char host_link[PATH_MAX];
             snprintf(host_link, sizeof(host_link), "%s", fix_path(linux_path));
             unlinkat(g_fakefs_mount->root_fd, host_link, 0);
+            bind_link_forget(&g_fakefs_mount->fakefs, host_link);
 
             return 0;
         }
     }
 
     return _ENOENT;
+}
+
+/* A bind mount's host link outlives the process that made it: with nothing
+ * mounted there, it still shows the host folder at the old guest path. Its
+ * target is relative, so once iOS moves the app's container (an update or
+ * reinstall changes its path), the link of the old container's path reaches
+ * the new container's folder, and deleting a file by an old path, as the
+ * Flutter tool does with the outputs of earlier builds, deletes the live one.
+ * So a mount removes the recorded links, and the host binds its folders again.
+ *
+ * Several ish processes may share a rootfs, and a link another one made may be
+ * in use. Each holds a shared lock on bind.lock, next to meta.db, from its
+ * mount until it umounts or exits; only one that finds nobody else there removes links,
+ * and a process starting meanwhile waits for it. The lock is the host's, so a
+ * crash releases it. On iOS the app is alone, and must not hold a file lock in
+ * its shared container: it would be killed for it when suspended. */
+static void remove_stale_bind_links(struct mount *mount, const char *db_path) {
+    int lock_fd = -1;
+    if (!FAKEFS_SOLE_PROCESS) {
+        char lock_path[PATH_MAX];
+        int dir_len = (int) (strrchr(db_path, '/') - db_path);
+        if (snprintf(lock_path, sizeof(lock_path), "%.*s/bind.lock", dir_len, db_path) >= (int) sizeof(lock_path))
+            return;
+        mount->fakefs.bind_lock = lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        if (lock_fd < 0)
+            return;
+
+        if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
+            while (flock(lock_fd, LOCK_SH) < 0 && errno == EINTR)
+                continue;
+            return;
+        }
+    }
+
+    if (bind_links_remove(&mount->fakefs, mount->root_fd) != SQLITE_OK)
+        printk("fakefs: could not remove the links of earlier bind mounts\n");
+
+    if (!FAKEFS_SOLE_PROCESS) {
+        while (flock(lock_fd, LOCK_SH) < 0 && errno == EINTR)
+            continue;
+    }
 }
 
 static int fakefs_mount(struct mount *mount) {
@@ -2526,9 +2606,16 @@ static int fakefs_mount(struct mount *mount) {
     if (err < 0)
         return err;
 
+    fake_links_probe(mount);
     err = fake_db_init(&mount->fakefs, db_path, mount->root_fd);
     if (err < 0)
         return err;
+    err = fake_links_init(mount);
+    if (err < 0)
+        return err;
+
+    mount->fakefs.bind_lock = -1;
+    remove_stale_bind_links(mount, db_path);
 
     /* Store global reference for bind mount API */
     g_fakefs_mount = mount;
@@ -2538,10 +2625,13 @@ static int fakefs_mount(struct mount *mount) {
 }
 
 static int fakefs_umount(struct mount *mount) {
+    fake_links_deinit(mount);
     int err = fake_db_deinit(&mount->fakefs);
     if (err != SQLITE_OK) {
         printk("sqlite failed to close: %d\n", err);
     }
+    if (mount->fakefs.bind_lock >= 0)
+        close(mount->fakefs.bind_lock);
     /* return realfs.umount(mount); */
     return 0;
 }
@@ -2551,11 +2641,21 @@ static void fakefs_inode_orphaned(struct mount *mount, ino_t inode) {
     db_begin_write(fs);
     inode_try_cleanup(fs, inode);
     inode_clear_orphan(fs, inode);
+    bool gone = fake_links_has(fs, inode) && fake_links_count(fs, inode) == 0;
     db_commit(fs);
+    if (gone)
+        fake_links_remove(fs, inode);
+}
+
+static int fakefs_getpath(struct fd *fd, char *buf) {
+    if (fd->mount->fakefs.links != NULL && !fd->fake_via_hook && fake_links_getpath(fd->mount, fd, buf))
+        return 0;
+    return realfs_getpath(fd, buf);
 }
 
 const struct fs_ops fakefs = {
     .name = "fake", .magic = 0x66616b65,
+    .flags = FS_KEEPS_NAMES_,
     .mount = fakefs_mount,
     .umount = fakefs_umount,
     .statfs = realfs_statfs,
@@ -2573,7 +2673,7 @@ const struct fs_ops fakefs = {
     .flock = realfs_flock,
     .setattr = fakefs_setattr,
     .fsetattr = fakefs_fsetattr,
-    .getpath = realfs_getpath,
+    .getpath = fakefs_getpath,
     .utime = fakefs_utime,
     .futime = realfs_futime,
 
@@ -2586,7 +2686,7 @@ const struct fs_ops fakefs = {
 bool fakefs_bind_mount_translate_path(const char *path, char *out_path, size_t out_size) {
     /* [FIX-261119-LP-W] Too long for `out_path`: no host path (out_path is
      * left empty), so a caller cannot use a cut one. */
-    return bind_translate(path, out_path, out_size, NULL) > 0;
+    return bind_translate(path, out_path, out_size, NULL, NULL) > 0;
 }
 
 /* ===== Bind-mount file change notifications =====

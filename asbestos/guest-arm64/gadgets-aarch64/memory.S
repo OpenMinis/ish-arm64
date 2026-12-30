@@ -3446,6 +3446,8 @@ stxp_c_segfault:
     add x9, x23, #1
     ldr x13, [x12, x23, lsl #3]   // exp_lo
     ldr x14, [x12, x9, lsl #3]    // exp_hi
+    cmp x9, #31                   // x30 goes with xzr
+    csel x14, xzr, x14, eq
     b 2f
 1:  mov x13, #0
     mov x14, #0
@@ -3456,6 +3458,8 @@ stxp_c_segfault:
     add x10, x25, #1
     ldr x15, [x12, x25, lsl #3]   // des_lo
     ldr x16, [x12, x10, lsl #3]   // des_hi
+    cmp x10, #31
+    csel x16, xzr, x16, eq
     b 4f
 3:  mov x15, #0
     mov x16, #0
@@ -3487,6 +3491,8 @@ stxp_c_segfault:
     b.eq 5f
     add x10, x23, #1
     str x20, [x9, x23, lsl #3]
+    cmp x10, #31
+    b.eq 5f
     str x21, [x9, x10, lsl #3]
 5:  gret
 
@@ -3518,6 +3524,8 @@ atomic_casp_segfault:
     add x9, x12, x23, lsl #3      // &Ws
     ldr w13, [x9]                 // exp_lo (Ws, zero-extended)
     ldr w15, [x9, #8]            // exp_hi (W(s+1))
+    cmp x23, #30                  // w30 goes with wzr
+    csel w15, wzr, w15, eq
     orr x13, x13, x15, lsl #32
     b 2f
 1:  mov x13, #0
@@ -3528,6 +3536,8 @@ atomic_casp_segfault:
     add x10, x12, x25, lsl #3     // &Wt
     ldr w14, [x10]               // des_lo (Wt)
     ldr w15, [x10, #8]          // des_hi (W(t+1))
+    cmp x25, #30
+    csel w15, wzr, w15, eq
     orr x14, x14, x15, lsl #32
     b 4f
 3:  mov x14, #0
@@ -3544,9 +3554,9 @@ atomic_casp_segfault:
     mov w19, w0
     restore_c
     mov _addr, x24
-    cbnz w19, atomic_casp_segfault
     ldr x20, [sp]                 // old packed value
-    add sp, sp, #16
+    add sp, sp, #16               // (before the way out below, which needs it as it was)
+    cbnz w19, atomic_casp_segfault
 
     // Write old value back into Ws, W(s+1) (32-bit writes zero the top half)
     cmp x23, #31
@@ -3554,6 +3564,8 @@ atomic_casp_segfault:
     add x9, _cpu, #CPU_x0
     add x9, x9, x23, lsl #3       // &Ws
     str w20, [x9]                 // Ws = old_lo
+    cmp x23, #30
+    b.eq 5f
     lsr x20, x20, #32
     str w20, [x9, #8]           // W(s+1) = old_hi
 5:  gret

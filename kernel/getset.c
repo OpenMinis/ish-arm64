@@ -1,21 +1,25 @@
+#include <string.h>
 #include "kernel/calls.h"
 #include "kernel/task.h"
 #include "kernel/personality.h"
+#include "kernel/ns.h"
 
 pid_t_ sys_getpid() {
     STRACE("getpid()");
-    return current->tgid;
+    return pid_nr(current->tgid);
 }
 pid_t_ sys_gettid() {
     STRACE("gettid()");
-    return current->pid;
+    return pid_nr(current->pid);
 }
 pid_t_ sys_getppid() {
     STRACE("getppid()");
     pid_t_ ppid;
     lock(&pids_lock);
+    // The parent process: a child forked from a thread other than the
+    // group leader has that thread as its parent, whose tid is no process.
     if (current->parent != NULL)
-        ppid = current->parent->pid;
+        ppid = pid_nr(current->parent->tgid);
     else
         ppid = 0;
     unlock(&pids_lock);
@@ -24,34 +28,41 @@ pid_t_ sys_getppid() {
 
 dword_t sys_getuid32() {
     STRACE("getuid32()");
-    return current->uid;
+    return uid_nr(current->uid);
 }
 dword_t sys_getuid() {
     STRACE("getuid()");
-    return current->uid & 0xffff;
+    return uid_nr(current->uid) & 0xffff;
 }
 
 dword_t sys_geteuid32() {
     STRACE("geteuid32()");
-    return current->euid;
+    return uid_nr(current->euid);
 }
 dword_t sys_geteuid() {
     STRACE("geteuid()");
-    return current->euid & 0xffff;
+    return uid_nr(current->euid) & 0xffff;
 }
 
 // setpriv, su and services that drop root set PR_SET_KEEPCAPS, change the user
 // first and the groups after it.
+static bool has_uid_0(void) {
+    return is_uid_0(current->uid) || is_uid_0(current->euid) || is_uid_0(current->suid);
+}
 static void uid_changed(bool was_root) {
-    bool root = current->uid == 0 || current->euid == 0 || current->suid == 0;
-    if (was_root && !root && current->keepcaps)
-        current->kept_setid = true;
+    if (was_root && !has_uid_0()) {
+        current->ns_root = false;
+        if (current->keepcaps)
+            current->kept_setid = true;
+    }
 }
 
 int_t sys_setuid(uid_t_ uid) {
     STRACE("setuid(%d)", uid);
+    if ((uid = uid_from(uid)) == (uid_t_) -1)
+        return _EINVAL;
     if (may_setid()) {
-        bool was_root = current->uid == 0 || current->euid == 0 || current->suid == 0;
+        bool was_root = has_uid_0();
         current->uid = current->suid = current->euid = uid;
         uid_changed(was_root);
         return 0;
@@ -64,6 +75,10 @@ int_t sys_setuid(uid_t_ uid) {
 
 dword_t sys_setresuid(uid_t_ ruid, uid_t_ euid, uid_t_ suid) {
     STRACE("setresuid(%d, %d, %d)", ruid, euid, suid);
+    uid_t_ *const ids[] = {&ruid, &euid, &suid};
+    for (int i = 0; i < 3; i++)
+        if (*ids[i] != (uid_t_) -1 && (*ids[i] = uid_from(*ids[i])) == (uid_t_) -1)
+            return _EINVAL;
     if (!may_setid()) {
         if (ruid != (uid_t) -1 && ruid != current->uid && ruid != current->euid && ruid != current->suid)
             return _EPERM;
@@ -73,7 +88,7 @@ dword_t sys_setresuid(uid_t_ ruid, uid_t_ euid, uid_t_ suid) {
             return _EPERM;
     }
 
-    bool was_root = current->uid == 0 || current->euid == 0 || current->suid == 0;
+    bool was_root = has_uid_0();
     if (ruid != (uid_t) -1)
         current->uid = ruid;
     if (euid != (uid_t) -1)
@@ -86,11 +101,11 @@ dword_t sys_setresuid(uid_t_ ruid, uid_t_ euid, uid_t_ suid) {
 
 int_t sys_getresuid(addr_t ruid_addr, addr_t euid_addr, addr_t suid_addr) {
     STRACE("getresuid(%#x, %#x, %#x)", ruid_addr, euid_addr, suid_addr);
-    if (user_put(ruid_addr, current->uid))
+    if (user_put(ruid_addr, (dword_t) {uid_nr(current->uid)}))
         return _EFAULT;
-    if (user_put(euid_addr, current->euid))
+    if (user_put(euid_addr, (dword_t) {uid_nr(current->euid)}))
         return _EFAULT;
-    if (user_put(suid_addr, current->suid))
+    if (user_put(suid_addr, (dword_t) {uid_nr(current->suid)}))
         return _EFAULT;
     return 0;
 }
@@ -101,24 +116,26 @@ int_t sys_setreuid(uid_t_ ruid, uid_t_ euid) {
 
 dword_t sys_getgid32() {
     STRACE("getgid32()");
-    return current->gid;
+    return gid_nr(current->gid);
 }
 dword_t sys_getgid() {
     STRACE("getgid()");
-    return current->gid & 0xffff;
+    return gid_nr(current->gid) & 0xffff;
 }
 
 dword_t sys_getegid32() {
     STRACE("getegid32()");
-    return current->egid;
+    return gid_nr(current->egid);
 }
 dword_t sys_getegid() {
     STRACE("getegid()");
-    return current->egid & 0xffff;
+    return gid_nr(current->egid) & 0xffff;
 }
 
 int_t sys_setgid(uid_t_ gid) {
     STRACE("setgid(%d)", gid);
+    if ((gid = gid_from(gid)) == (uid_t_) -1)
+        return _EINVAL;
     if (may_setid()) {
         current->gid = current->sgid = gid;
     } else {
@@ -131,6 +148,10 @@ int_t sys_setgid(uid_t_ gid) {
 
 dword_t sys_setresgid(uid_t_ rgid, uid_t_ egid, uid_t_ sgid) {
     STRACE("setresgid(%d, %d, %d)", rgid, egid, sgid);
+    uid_t_ *const ids[] = {&rgid, &egid, &sgid};
+    for (int i = 0; i < 3; i++)
+        if (*ids[i] != (uid_t_) -1 && (*ids[i] = gid_from(*ids[i])) == (uid_t_) -1)
+            return _EINVAL;
     if (!may_setid()) {
         if (rgid != (uid_t) -1 && rgid != current->gid && rgid != current->egid && rgid != current->sgid)
             return _EPERM;
@@ -151,11 +172,11 @@ dword_t sys_setresgid(uid_t_ rgid, uid_t_ egid, uid_t_ sgid) {
 
 int_t sys_getresgid(addr_t rgid_addr, addr_t egid_addr, addr_t sgid_addr) {
     STRACE("getresgid(%#x, %#x, %#x)", rgid_addr, egid_addr, sgid_addr);
-    if (user_put(rgid_addr, current->gid))
+    if (user_put(rgid_addr, (dword_t) {gid_nr(current->gid)}))
         return _EFAULT;
-    if (user_put(egid_addr, current->egid))
+    if (user_put(egid_addr, (dword_t) {gid_nr(current->egid)}))
         return _EFAULT;
-    if (user_put(sgid_addr, current->sgid))
+    if (user_put(sgid_addr, (dword_t) {gid_nr(current->sgid)}))
         return _EFAULT;
     return 0;
 }
@@ -172,19 +193,29 @@ int_t sys_getgroups(dword_t size, addr_t list) {
         return _EINVAL;
     for (unsigned i = 0; i < current->ngroups; i++)
         STRACE(" %d", current->groups[i]);
-    if (user_write(list, current->groups, current->ngroups * sizeof(uid_t_)))
+    dword_t groups[MAX_GROUPS];
+    for (unsigned i = 0; i < current->ngroups; i++)
+        groups[i] = gid_nr(current->groups[i]);
+    if (user_write(list, groups, current->ngroups * sizeof(groups[0])))
         return _EFAULT;
     return current->ngroups;
 }
 
 int_t sys_setgroups(dword_t size, addr_t list) {
     STRACE("setgroups(%d, %#x)", size, list);
+    if (!may_setgroups())
+        return _EPERM;
     if (size > MAX_GROUPS)
         return _EINVAL;
-    if (user_read(list, current->groups, size * sizeof(uid_t_)))
+    uid_t_ groups[MAX_GROUPS];
+    if (user_read(list, groups, size * sizeof(uid_t_)))
         return _EFAULT;
-    for (unsigned i = 0; i < size; i++)
-        STRACE(" %d", current->groups[i]);
+    for (unsigned i = 0; i < size; i++) {
+        STRACE(" %d", groups[i]);
+        if ((groups[i] = gid_from(groups[i])) == (uid_t_) -1)
+            return _EINVAL;
+    }
+    memcpy(current->groups, groups, size * sizeof(uid_t_));
     current->ngroups = size;
     return 0;
 }
@@ -207,9 +238,9 @@ int_t sys_capget(addr_t header_addr, addr_t data_addr) {
     if (data_addr == 0)
         return 0;
     struct { dword_t effective, permitted, inheritable; } data[2] = {{0}};
-    if (current->euid == 0)
+    if (is_root_here())
         data[0].effective = ROOT_CAPS;
-    if (current->euid == 0 || current->uid == 0 || current->kept_setid)
+    if (is_root_here() || is_uid_0(current->uid) || current->kept_setid)
         data[0].permitted = ROOT_CAPS;
     if (user_write(data_addr, data, sizeof(data[0]) * sets))
         return _EFAULT;
@@ -217,11 +248,14 @@ int_t sys_capget(addr_t header_addr, addr_t data_addr) {
 }
 int_t sys_capset(addr_t header_addr, addr_t data_addr) {
     STRACE("capset(%#x, %#x)", header_addr, data_addr);
-    // only what outlived setuid can be given up; root is who has uid 0
+    // only what outlived setuid can be given up, and what one has in a new user
+    // namespace; root is who has uid 0
     struct { dword_t effective, permitted, inheritable; } data;
-    if (current->kept_setid) {
+    if (current->kept_setid || current->ns_root) {
         if (user_get(data_addr, data))
             return _EFAULT;
+        if (data.effective == 0)
+            current->ns_root = false;
         if (!(data.permitted & (1 << CAP_SETGID_ | 1 << CAP_SETUID_)))
             current->kept_setid = false;
     }
@@ -248,10 +282,10 @@ int_t sys_personality(dword_t persona) {
 uid_t_ sys_setfsuid(uid_t_ uid) {
     STRACE("setfsuid(%d)", uid);
     (void) uid;
-    return current->euid;
+    return uid_nr(current->euid);
 }
 uid_t_ sys_setfsgid(uid_t_ gid) {
     STRACE("setfsgid(%d)", gid);
     (void) gid;
-    return current->egid;
+    return gid_nr(current->egid);
 }

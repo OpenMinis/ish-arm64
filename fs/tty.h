@@ -1,6 +1,7 @@
 #ifndef TTY_H
 #define TTY_H
 
+#include "fs/devices.h"
 #include "kernel/fs.h"
 #include "fs/dev.h"
 
@@ -19,6 +20,10 @@ struct termios_ {
     dword_t lflags;
     byte_t line;
     byte_t cc[19];
+};
+struct termios2_ {
+    struct termios_ old;
+    dword_t ispeed, ospeed;
 };
 
 #define VINTR_ 0
@@ -64,10 +69,20 @@ struct termios_ {
 #define TCSETS_ 0x5402
 #define TCSETSW_ 0x5403
 #define TCSETSF_ 0x5404
+#define TCSBRK_ 0x5409
+#define TCXONC_ 0x540a
 #define TCFLSH_ 0x540b
+#define TCSBRKP_ 0x5425
+#define TIOCGSID_ 0x5429
+// The same with struct termios2_, which newer C libraries use
+#define TCGETS2_ 0x802c542a
+#define TCSETS2_ 0x402c542b
+#define TCSETSW2_ 0x402c542c
+#define TCSETSF2_ 0x402c542d
 #define TIOCSCTTY_ 0x540e
 #define TIOCGPGRP_ 0x540f
 #define TIOCSPGRP_ 0x5410
+#define TIOCOUTQ_ 0x5411
 #define TIOCGWINSZ_ 0x5413
 #define TIOCSWINSZ_ 0x5414
 #define TIOCPKT_ 0x5420
@@ -84,6 +99,7 @@ struct tty_driver {
     int major;
     struct tty **ttys;
     unsigned limit;
+    struct devpts *pts;     // of a pair: the mount it is in, NULL for the first (fs/pty.c)
 };
 
 #define DEFINE_TTY_DRIVER(name, driver_ops, _major, size) \
@@ -93,10 +109,13 @@ struct tty_driver {
 struct tty_driver_ops {
     int (*init)(struct tty *tty);
     int (*open)(struct tty *tty);
+    // The last descriptor of it is closed. With ttys_lock.
     int (*close)(struct tty *tty);
     int (*write)(struct tty *tty, const void *buf, size_t len, bool blocking);
     int (*ioctl)(struct tty *tty, int cmd, void *arg);
     void (*cleanup)(struct tty *tty);
+    // It is freed, and its place is empty.
+    void (*gone)(struct tty_driver *driver);
 };
 
 // indexed by major number
@@ -108,6 +127,7 @@ struct tty {
     struct tty_driver *driver;
     bool hung_up;
     bool ever_opened;
+    bool wrote_cr;  // of a newline's "\r\n" there was only room for the first
 
 #define TTY_BUF_SIZE 4096
     char buf[TTY_BUF_SIZE];
@@ -136,7 +156,7 @@ struct tty {
     // only locks fds, to keep the lock order
     lock_t fds_lock;
 
-    // this never nests with itself, except in pty_is_half_closed_master
+    // Of a pair, the master's comes first.
     lock_t lock;
 
     union {
@@ -153,10 +173,16 @@ struct tty {
     };
 };
 
+// To the other side of a pair (tty_driver_ops.write).
+int pty_write(struct tty *tty, const void *buf, size_t len, bool blocking);
 // if blocking, may return _EINTR, otherwise, may return _EAGAIN
 ssize_t tty_input(struct tty *tty, const char *input, size_t len, bool blocking);
+// Both with tty->lock, which they let go of meanwhile.
 void tty_set_winsize(struct tty *tty, struct winsize_ winsize);
 void tty_hangup(struct tty *tty);
+// The process that led a session is gone (with pids_lock): what it left in front gets SIGHUP, and the terminal is free.
+struct tgroup;
+void tty_leader_exits(struct tgroup *group);
 
 // public for the benefit of ptys
 struct tty *tty_get(struct tty_driver *driver, int type, int num);
@@ -169,6 +195,9 @@ extern struct dev_ops tty_dev;
 extern struct dev_ops ptmx_dev;
 
 int ptmx_open(struct fd *fd);
+// Terminal `num` of the devpts that fd is in.
+struct tty *pty_slave_get(struct fd *fd, int num);
+static inline bool tty_is_master(struct tty *tty) { return tty->driver->major == TTY_PSEUDO_MASTER_MAJOR; }
 // Should call with a driver declared *without* DEFINE_TTY_DRIVER, as it overwrites the ttys field.
 struct tty *pty_open_fake(struct tty_driver *driver);
 
