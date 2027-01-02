@@ -18,7 +18,10 @@
 //   - inodes: st_ino is a 64-bit hash of that path, st_dev one value per mount;
 //   - permissions are forced: directories 0555, files 0444 (0755 / 0644 on
 //     a writable mount) — never an x bit, so nothing on a netfs mount can be
-//     executed (and mmap is not offered);
+//     executed;
+//   - mmap shows a local copy taken at the time; a shared mapping of a file
+//     open for writing is refused (ENODEV);
+//   - a file is created only in a directory that exists (ENOENT);
 //   - while the host's writable() says no, every write-type operation
 //     returns EROFS; otherwise writes go to a local staging file and the
 //     whole file is handed to put() on close / fsync (see "Writes" below);

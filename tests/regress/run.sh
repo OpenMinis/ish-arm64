@@ -153,6 +153,20 @@ else
         status=1
     fi
 
+    # mprotect must not make a shared mapping of a read-only file writable.
+    echo
+    echo "########## rights of file mappings ##########"
+    if "$CC_GUEST" -static -O0 -Wall -o "$GUEST_ROOT/tmp/regress_mmap_file_rights" \
+            tests/regress/regress_mmap_file_rights.c; then
+        out=$("$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_mmap_file_rights 2>/dev/null)
+        echo "$out"
+        echo "$out" | grep -Eq '^[0-9]+ passed, 0 failed$' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_mmap_file_rights"
+    else
+        echo "failed to build regress_mmap_file_rights" >&2
+        status=1
+    fi
+
     # Thousands of 1MB anonymous mappings beyond the low 4GB: the high
     # address space is handed out at page granularity, not a 512GB subtree
     # per mapping (cc1 on a big parser.c got ENOMEM after 512 of them).

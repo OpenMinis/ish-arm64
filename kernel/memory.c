@@ -2240,6 +2240,14 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
             int prot = PROT_READ;
             if (flags & P_WRITE) prot |= PROT_WRITE;
             if (mprotect(data, real_page_size, prot) < 0) {
+#ifndef _WIN32
+                // A shared page of a file open for reading only: EACCES, as
+                // Linux says. A copy would take the writes for good.
+                if ((flags & P_WRITE) && (old_flags & P_SHARED)) {
+                    entry->flags = old_flags;
+                    return errno_map();
+                }
+#endif
                 // A private file page the host maps read-only (a read view on
                 // Windows) cannot be made writable in place; copy it on the
                 // first write, as a private mapping should.

@@ -366,7 +366,29 @@ void mm_release(struct mm *mm) {
 }
 
 #define MMAP_HINT_REDIRECT_BUDGET 512   // > Go's 128 arena hints, < tcmalloc's 1000 attempts
-static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd_t fd_no, qword_t offset) {
+// The file a mapping of fd_no shows, with a reference of its own; NULL for an
+// anonymous one. Before the address space is locked: a file on a network
+// mount is fetched here (fd_ops.mmap_file).
+static struct fd *mmap_file_get(dword_t prot, dword_t flags, fd_t fd_no) {
+    if (flags & MMAP_ANONYMOUS)
+        return NULL;
+    struct fd *fd = f_get_retained(fd_no);
+    if (fd == NULL)
+        return ERR_PTR(_EBADF);
+    struct fd *file = fd;
+    if (fd->flags & O_PATH_) {
+        file = ERR_PTR(_EBADF);
+    } else if (fd->ops->mmap_file != NULL) {
+        file = fd->ops->mmap_file(fd, prot, flags);
+    } else if (fd->ops->mmap == NULL) {
+        file = ERR_PTR(_ENODEV);
+    }
+    if (file != fd)
+        fd_close(fd);
+    return file;
+}
+
+static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, struct fd *fd, fd_t fd_no, qword_t offset) {
     int err;
     pages_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
     if (!pages) return _EINVAL;
@@ -542,12 +564,6 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
             return err;
         }
     } else {
-        // fd must be valid
-        struct fd *fd = f_get_io(fd_no);
-        if (fd == NULL)
-            return _EBADF;
-        if (fd->ops->mmap == NULL)
-            return _ENODEV;
         if ((err = fd->ops->mmap(fd, current->mem, page, pages, offset, prot, flags)) < 0)
             return err;
         struct pt_entry *first = mem_pt(current->mem, page);
@@ -643,10 +659,15 @@ static addr_t mmap_common(addr_t addr, dword_t len, dword_t prot, dword_t flags,
     if (fast != MMAP_FAST_NO)
         return fast;
 #endif
+    struct fd *file = mmap_file_get(prot, flags, fd_no);
+    if (IS_ERR(file))
+        return PTR_ERR(file);
     write_wrlock(&current->mem->lock);
     mem_retired_release(current->mem);
-    addr_t res = do_mmap(addr, len, prot, flags, fd_no, offset);
+    addr_t res = do_mmap(addr, len, prot, flags, file, fd_no, offset);
     write_wrunlock(&current->mem->lock);
+    if (file != NULL)
+        fd_close(file);
     return res;
 }
 
@@ -674,10 +695,15 @@ addr_t sys_mmap64(addr_t addr, addr_t len, dword_t prot, dword_t flags, fd_t fd_
     if (fast != MMAP_FAST_NO)
         return fast;
 #endif
+    struct fd *file = mmap_file_get(prot, flags, fd_no);
+    if (IS_ERR(file))
+        return PTR_ERR(file);
     write_wrlock(&current->mem->lock);
     mem_retired_release(current->mem);
-    addr_t res = do_mmap(addr, len, prot, flags, fd_no, offset);
+    addr_t res = do_mmap(addr, len, prot, flags, file, fd_no, offset);
     write_wrunlock(&current->mem->lock);
+    if (file != NULL)
+        fd_close(file);
     return res;
 }
 #endif

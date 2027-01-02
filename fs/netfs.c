@@ -2,6 +2,7 @@
 // says so) read-write. See fs/netfs.h for the contract; the design is
 // docs/internal/network-mount-design.md §3-A in the Minis app repository.
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -560,6 +561,9 @@ struct netfs_file {
     // be kept here and applied after the upload instead of failing ENOENT.
     struct list staged_link;
     bool staged_listed;
+    // [FIX-270102-04] What a mapping of this file shows (netfs_mmap_file), got
+    // with the first one; snapshot_lock.
+    struct fd *snapshot;
     uint64_t handle;    // the mount's, for matching a path to this file
     int pending_mode;   // -1: none
 };
@@ -571,7 +575,8 @@ extern const struct fd_ops netfs_fdops;
 
 // An unlinked temp file in $TMPDIR: nothing is left behind, whatever
 // happens to the process.
-static int stage_create(void) {
+// *ro_fd, if asked for: the same file, open for reading only.
+static int stage_create(int *ro_fd) {
     const char *dir = getenv("TMPDIR");
     if (dir == NULL || dir[0] == '\0')
         dir = "/tmp";
@@ -583,6 +588,12 @@ static int stage_create(void) {
     int fd = mkstemp(tmpl);
     if (fd < 0)
         return errno_map();
+    if (ro_fd != NULL && (*ro_fd = open(tmpl, O_RDONLY)) < 0) {
+        int err = errno_map();
+        close(fd);
+        unlink(tmpl);
+        return err;
+    }
     unlink(tmpl);
     return fd;
 }
@@ -731,6 +742,22 @@ fail:
     return ERR_PTR(err);
 }
 
+// 0 when the folder path is in exists.
+static int parent_check(struct mount *mount, const char *path) {
+    char dir[MAX_PATH];
+    strncpy(dir, path, sizeof(dir) - 1);
+    dir[sizeof(dir) - 1] = '\0';
+    char *slash = strrchr(dir, '/');
+    if (slash == NULL || slash == dir)
+        return 0;   // the mount's own root
+    *slash = '\0';
+    struct netfs_host_attr attr;
+    int err = host_stat_as(mount, dir, &attr, true);
+    if (err < 0)
+        return err;
+    return attr.is_dir ? 0 : _ENOTDIR;
+}
+
 // [FEAT-261125-NETMOUNT-RW] A file opened for writing (the mount is
 // writable): staged locally, uploaded on close / fsync.
 static struct fd *netfs_open_for_write(struct mount *mount, const char *path, int flags) {
@@ -772,7 +799,17 @@ static struct fd *netfs_open_for_write(struct mount *mount, const char *path, in
         err = _EISDIR;
         goto fail;
     }
-    file->stage_fd = stage_create();
+    if (!exists) {
+        // [FIX-270102-04] The folder has to be there. The upload makes missing
+        // ones on its own (rclone's WebDAV PUT), so a write into a folder that
+        // does not exist succeeded, and the folder stayed unseen for a while:
+        // git tries the write first and makes the folder only when that says
+        // ENOENT, then found it both there and not.
+        err = parent_check(mount, path);
+        if (err < 0)
+            goto fail;
+    }
+    file->stage_fd = stage_create(NULL);
     if (file->stage_fd < 0) {
         err = file->stage_fd;
         file->stage_fd = -1;
@@ -1013,7 +1050,7 @@ static int netfs_truncate_path(struct mount *mount, const char *path, off_t_ siz
         return _EISDIR;
     if (file.attr.size == (uint64_t) size)
         return 0;
-    file.stage_fd = stage_create();
+    file.stage_fd = stage_create(NULL);
     if (file.stage_fd < 0)
         return file.stage_fd;
     file.expect = (struct netfs_host_expect) {
@@ -1359,6 +1396,8 @@ static int netfs_close(struct fd *fd) {
     }
     realfs_flock_proxy_close(fd);
     stage_close(file);
+    if (file->snapshot != NULL)
+        fd_close(file->snapshot);   // mappings of it hold their own
     if (file->entries != NULL) {
         struct netfs_host_ops ops;
         if (host_get(&ops))
@@ -1369,6 +1408,183 @@ static int netfs_close(struct fd *fd) {
     free(file);
     fd->fs_data = NULL;
     return err;
+}
+
+// MARK: - mmap [FIX-270102-04] (OpenMinis#716)
+//
+// A mapping shows a local copy of the file, taken when it is made: what git
+// (packs, its index), linkers, dlopen and everything else that maps a file
+// to read it need. A private mapping may be written - that never reaches the
+// file anyway.
+//
+// A shared mapping of a file that is open for writing stays refused (ENODEV,
+// as FUSE does with direct_io): nothing here could carry what is stored into
+// it to the server, or what others write into it, and SQLite's WAL index,
+// LMDB and bbolt depend on both. They report the error; with a copy they
+// would lose data.
+//
+// The copy is a file of its own with a host descriptor for reading only, so
+// it outlives close() of the descriptor and mprotect() cannot make a shared
+// mapping writable. Programs are still not executed from here: exec looks for
+// .mmap, which stays unset.
+
+struct netfs_snapshot {
+    char path[MAX_PATH];   // for /proc/<pid>/maps
+};
+
+static ssize_t snapshot_pread(struct fd *fd, void *buf, size_t size, off_t off) {
+    ssize_t n = pread(fd->real_fd, buf, size, off);
+    return n < 0 ? errno_map() : n;
+}
+
+static int snapshot_close(struct fd *fd) {
+    if (fd->real_fd >= 0)
+        close(fd->real_fd);
+    free(fd->fs_data);
+    fd->fs_data = NULL;
+    return 0;
+}
+
+static const struct fd_ops snapshot_fdops = {
+    .pread = snapshot_pread,
+    .mmap = realfs_mmap,
+    .close = snapshot_close,
+};
+
+static int snapshot_getpath(struct fd *fd, char *buf) {
+    strcpy(buf, ((struct netfs_snapshot *) fd->fs_data)->path);
+    return 0;
+}
+
+// Not the netfs mount: a mapping does not keep that from being unmounted.
+static const struct fs_ops snapshot_fs = {
+    .getpath = snapshot_getpath,
+};
+static struct mount snapshot_mount = {
+    .fs = &snapshot_fs,
+    .point = "",
+};
+
+// Wraps host_fd (taken over, also on failure).
+static struct fd *snapshot_wrap(struct fd *of, int host_fd) {
+    struct netfs_snapshot *snap = calloc(1, sizeof(*snap));
+    struct fd *fd = snap != NULL ? fd_create(&snapshot_fdops) : NULL;
+    if (fd == NULL) {
+        free(snap);
+        close(host_fd);
+        return ERR_PTR(_ENOMEM);
+    }
+    if (generic_getpath(of, snap->path) < 0)
+        strcpy(snap->path, "[netfs]");
+    fd->fs_data = snap;
+    fd->real_fd = host_fd;
+    fd->type = S_IFREG;
+    mount_retain(&snapshot_mount);
+    fd->mount = &snapshot_mount;
+    return fd;
+}
+
+// The file's content in a new local file. Read like read() does, in the host's
+// pieces, which it keeps: git maps the same packs in every command. ESTALE
+// when the file is not the one that was opened any more - its size, which the
+// program goes by, would be another one's.
+static int snapshot_fill(struct fd *fd, int to) {
+    struct netfs_file *file = fd->fs_data;
+    if (file->attr.size > NETFS_STAGE_FETCH_LIMIT)
+        return _EFBIG;
+    size_t cap = 1 << 20;
+    char *buf = malloc(cap);
+    if (buf == NULL)
+        return _ENOMEM;
+    int err = 0;
+    uint64_t at = 0;
+    while (at < file->attr.size) {
+        ssize_t n = netfs_pread(fd, buf, cap, (off_t) at);
+        if (n <= 0) {
+            err = n < 0 ? (int) n : _ESTALE;   // shorter now
+            break;
+        }
+        for (ssize_t done = 0; done < n;) {
+            ssize_t w = pwrite(to, buf + done, (size_t) (n - done), (off_t) at + done);
+            if (w < 0 && errno == EINTR)
+                continue;
+            if (w <= 0) {
+                err = w < 0 ? errno_map() : _EIO;
+                break;
+            }
+            done += w;
+        }
+        if (err < 0)
+            break;
+        at += (uint64_t) n;
+    }
+    free(buf);
+    if (err < 0)
+        return err;
+    struct netfs_host_attr now;
+    err = host_stat(fd->mount, file->path, &now);
+    if (err < 0)
+        return err == _ENOENT ? _ESTALE : err;
+    if (now.is_dir || now.size != file->attr.size || now.mtime_sec != file->attr.mtime_sec ||
+            now.mtime_nsec != file->attr.mtime_nsec)
+        return _ESTALE;
+    return 0;
+}
+
+static lock_t snapshot_lock = LOCK_INITIALIZER;
+
+static struct fd *netfs_mmap_file(struct fd *fd, int prot, int flags) {
+    struct netfs_file *file = fd->fs_data;
+    if (file->attr.is_dir)
+        return ERR_PTR(_ENODEV);
+    if (file->accmode == O_WRONLY_)
+        return ERR_PTR(_EACCES);
+    if (file->stage_fd >= 0) {
+        if (flags & MMAP_SHARED)
+            return ERR_PTR(_ENODEV);
+        // What this descriptor has written, not what the server has.
+        int host_fd = dup(file->stage_fd);
+        return host_fd < 0 ? ERR_PTR(errno_map()) : snapshot_wrap(fd, host_fd);
+    }
+    if ((flags & MMAP_SHARED) && (prot & P_WRITE))
+        return ERR_PTR(_EACCES);
+
+    lock(&snapshot_lock);
+    struct fd *snap = file->snapshot;
+    if (snap != NULL)
+        fd_retain(snap);
+    unlock(&snapshot_lock);
+    if (snap != NULL)
+        return snap;
+
+    int ro_fd = -1;
+    int err = stage_create(&ro_fd);
+    if (err < 0)
+        return ERR_PTR(err);
+    int to = err;
+    err = snapshot_fill(fd, to);
+    close(to);
+    NETFS_TRACE("mmap %s size=%llu -> %d", file->path, (unsigned long long) file->attr.size, err);
+    if (err < 0) {
+        close(ro_fd);
+        return ERR_PTR(err);
+    }
+    snap = snapshot_wrap(fd, ro_fd);
+    if (IS_ERR(snap))
+        return snap;
+    // Two threads may have taken one each: the first stays.
+    struct fd *extra = NULL;
+    lock(&snapshot_lock);
+    if (file->snapshot == NULL) {
+        file->snapshot = fd_retain(snap);
+    } else {
+        extra = snap;
+        snap = fd_retain(file->snapshot);
+    }
+    unlock(&snapshot_lock);
+    if (extra != NULL)
+        fd_close(extra);
+    return snap;
 }
 
 const struct fd_ops netfs_fdops = {
@@ -1383,8 +1599,9 @@ const struct fd_ops netfs_fdops = {
     .telldir = netfs_telldir,
     .seekdir = netfs_seekdir,
     .close = netfs_close,
-    // No mmap: the kernel answers ENODEV, and exec of an ELF file here fails
-    // with an error (a script runs: its interpreter reads it).
+    .mmap_file = netfs_mmap_file,
+    // No mmap: exec of an ELF file here fails with an error (a script runs:
+    // its interpreter reads it).
 };
 
 // MARK: - Mounting from the host

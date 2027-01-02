@@ -245,6 +245,11 @@ struct fd_ops {
 
     // map the file
     int (*mmap)(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off_t offset, int prot, int flags);
+    // For a file that has to be got first: what to map in its place, as a new
+    // reference, or an error. Called by mmap(2) only, without the address
+    // space's lock, so it may take its time. Where this is set and mmap is
+    // not, the file can be mapped but not executed (kernel/exec.c).
+    struct fd *(*mmap_file)(struct fd *fd, int prot, int flags);
 
     // returns a bitmask of operations that won't block
     int (*poll)(struct fd *fd);
